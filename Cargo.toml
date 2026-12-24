@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/slate-core",
+    "crates/slate-win32",
+    "crates/slate-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-channel = "2.5"
+crossbeam-channel = "0.5"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+raw-window-handle = "0.6"
+slate-core = { path = "crates/slate-core" }
+slate-win32 = { path = "crates/slate-win32" }
+windows = "0.62"

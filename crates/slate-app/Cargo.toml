@@ -1,0 +1,20 @@
+[package]
+name = "slate-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "slate-app"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+crossbeam-channel.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+raw-window-handle.workspace = true
+slate-core.workspace = true
+slate-win32.workspace = true
