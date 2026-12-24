@@ -1,24 +1,36 @@
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod audio;
+pub mod audio_fft;
 pub mod battery;
 pub mod desktop;
 pub mod display;
 pub mod elevated;
 pub(crate) mod http;
+pub mod media;
 pub mod network;
 pub mod telemetry;
 pub mod tray;
 
+pub use audio::AudioController;
+pub use audio_fft::{VisualizerEngine, VisualizerSnapshot};
 pub use battery::{BatteryMonitor, cycle_power_mode, read_power_mode, set_power_mode};
 pub use desktop::{DesktopDebugStats, DesktopWidgetPin, repin_all_widgets};
 pub use display::{DisplayProbe, ensure_per_monitor_dpi_v2};
 pub use elevated::{DnsApplyError, apply_dns_command, apply_dns_direct, is_process_elevated};
+pub use media::MediaEngine;
 pub use network::{NetworkMonitor, icmp_ping_ipv4};
 pub use telemetry::{TelemetryEngine, system_boot_unix_secs};
 pub use tray::{SystemTray, TrayEvent};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use std::ffi::c_void;
+
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, S_FALSE, S_OK};
+use windows::Win32::System::Com::{
+    COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 
 /// Shared RAII wrapper for owned Win32 kernel `HANDLE`s.
 pub(crate) struct OwnedHandle(pub(crate) HANDLE);
@@ -34,6 +46,64 @@ impl Drop for OwnedHandle {
         if self.is_valid() {
             // SAFETY: `self.0` is an owned Win32 kernel handle.
             let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Shared RAII wrapper for COM task-allocator memory (`CoTaskMemFree`).
+pub(crate) struct OwnedCoTaskMem(pub(crate) *mut c_void);
+
+impl Drop for OwnedCoTaskMem {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by COM (`GetId`, `GetMixFormat`, `PropVariantToStringAlloc`, etc.).
+            unsafe { CoTaskMemFree(Some(self.0)) };
+        }
+    }
+}
+
+/// RAII guard for COM MTA initialization on a dedicated worker thread.
+pub(crate) struct ComInitGuard {
+    should_uninit: bool,
+}
+
+impl ComInitGuard {
+    pub(crate) fn init_mta() -> Self {
+        // SAFETY: balanced by `CoUninitialize` in `Drop` when init returns `S_OK` or `S_FALSE`.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self {
+            should_uninit: hr == S_OK || hr == S_FALSE,
+        }
+    }
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: matches successful `CoInitializeEx` on the same thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// RAII guard for WinRT MTA initialization on a dedicated worker thread.
+pub(crate) struct RoInitGuard {
+    should_uninit: bool,
+}
+
+impl RoInitGuard {
+    pub(crate) fn init_mta() -> Self {
+        // SAFETY: balanced by `RoUninitialize` in `Drop` only when `RoInitialize` succeeds.
+        let ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+        Self { should_uninit: ok }
+    }
+}
+
+impl Drop for RoInitGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: matches successful `RoInitialize` on the same thread.
+            unsafe { RoUninitialize() };
         }
     }
 }

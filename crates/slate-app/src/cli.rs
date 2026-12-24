@@ -1,15 +1,16 @@
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jiff::Zoned;
 use slate_core::{
     Config, SensorProvider, UsageTracker, default_cache_dir, default_config_path,
-    inspect_rainmeter_dir, mask_ipv4,
+    format_duration_ms, inspect_rainmeter_dir, mask_ipv4, render_ascii_bars,
 };
 use slate_win32::{
-    BatteryMonitor, NetworkMonitor, TelemetryEngine, apply_dns_command,
-    telemetry::disk_raw_map, system_boot_unix_secs,
+    AudioController, BatteryMonitor, MediaEngine, NetworkMonitor, TelemetryEngine,
+    VisualizerEngine, apply_dns_command, system_boot_unix_secs, telemetry::disk_raw_map,
 };
 
 pub enum CliAction {
@@ -19,6 +20,8 @@ pub enum CliAction {
         provider_override: Option<SensorProvider>,
         debug_sensors: bool,
     },
+    DumpMedia { ticks: u32 },
+    DumpVisualizer { seconds: u32 },
     ApplyDns {
         adapter: String,
         mode: String,
@@ -43,6 +46,8 @@ fn parse_provider(raw: &str) -> Option<SensorProvider> {
 pub fn parse_cli(args: &[String]) -> CliAction {
     let mut i = 1usize;
     let mut dump_ticks: Option<u32> = None;
+    let mut dump_media_ticks: Option<u32> = None;
+    let mut dump_vis_secs: Option<u32> = None;
     let mut provider_override: Option<SensorProvider> = None;
     let mut debug_sensors = false;
     let mut debug_desktop = false;
@@ -84,6 +89,28 @@ pub fn parse_cli(args: &[String]) -> CliAction {
                 }
                 dump_ticks = Some(ticks);
             }
+            "--dump-media" => {
+                let mut ticks = 5u32;
+                if let Some(next) = args.get(i + 1)
+                    && let Ok(parsed) = next.parse::<u32>()
+                    && parsed >= 1
+                {
+                    ticks = parsed;
+                    i += 1;
+                }
+                dump_media_ticks = Some(ticks);
+            }
+            "--dump-visualizer" => {
+                let mut secs = 15u32;
+                if let Some(next) = args.get(i + 1)
+                    && let Ok(parsed) = next.parse::<u32>()
+                    && parsed >= 1
+                {
+                    secs = parsed;
+                    i += 1;
+                }
+                dump_vis_secs = Some(secs);
+            }
             "--apply-dns" => {
                 let Some(adapter) = args.get(i + 1) else {
                     return CliAction::UsageError(
@@ -119,7 +146,11 @@ pub fn parse_cli(args: &[String]) -> CliAction {
         i += 1;
     }
 
-    if let Some(ticks) = dump_ticks {
+    if let Some(ticks) = dump_media_ticks {
+        CliAction::DumpMedia { ticks }
+    } else if let Some(seconds) = dump_vis_secs {
+        CliAction::DumpVisualizer { seconds }
+    } else if let Some(ticks) = dump_ticks {
         CliAction::DumpTelemetry {
             ticks,
             provider_override,
@@ -487,5 +518,170 @@ pub fn run_dry_run_migrate(skin_dir: &PathBuf) -> i32 {
         }
     }
     println!("No files were modified.");
+    0
+}
+
+pub fn run_dump_media(ticks: u32) -> i32 {
+    let cache_dir = default_cache_dir();
+    println!(
+        "SlateHUD media dump ({ticks} ticks @ 1 Hz) | cache={}",
+        cache_dir.display()
+    );
+
+    let media = MediaEngine::start(cache_dir);
+    let audio = match AudioController::start() {
+        Ok(ctrl) => Some(ctrl),
+        Err(err) => {
+            eprintln!("[audio] Core Audio unavailable: {err:#}");
+            None
+        }
+    };
+
+    // Give the WinRT SMTC worker a moment to fetch initial sessions & thumbnail.
+    thread::sleep(Duration::from_millis(450));
+
+    for tick in 1..=ticks {
+        let snap = media.snapshot();
+        println!("\n--- Tick {tick}/{ticks} ---");
+        println!(
+            "Player: {} ({}) | locked={} | sessions={}",
+            if snap.player_name.is_empty() {
+                "none"
+            } else {
+                &snap.player_name
+            },
+            if snap.player_id.is_empty() {
+                "-"
+            } else {
+                &snap.player_id
+            },
+            snap.locked,
+            snap.session_count
+        );
+        if !snap.sessions.is_empty() {
+            for (idx, s) in snap.sessions.iter().enumerate() {
+                println!(
+                    "  [{idx}] {} ({}) | playing={} music={} current={}",
+                    s.friendly_name, s.id, s.playing, s.is_music, s.is_current
+                );
+            }
+        }
+        println!(
+            "Track: {} - {} | Album: {}",
+            snap.artist,
+            snap.title,
+            if snap.album.is_empty() {
+                "-"
+            } else {
+                &snap.album
+            }
+        );
+        println!(
+            "State: {} | Timeline: {} / {} ({}%) | Shuffle={} Repeat={} | Caps(prev={},pp={},next={},seek={},shuf={},rep={})",
+            snap.state.as_str(),
+            format_duration_ms(snap.position_ms),
+            format_duration_ms(snap.duration_ms),
+            snap.progress_pct,
+            snap.shuffle,
+            snap.repeat.as_str(),
+            snap.caps.previous,
+            snap.caps.play_pause,
+            snap.caps.next,
+            snap.caps.seek,
+            snap.caps.shuffle,
+            snap.caps.repeat
+        );
+        let cover_str = snap
+            .cover_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let accent_str = snap
+            .cover_accent
+            .map(|[r, g, b]| format!("rgb({r},{g},{b})"))
+            .unwrap_or_else(|| "none".to_string());
+        println!("Cover: {cover_str} | Accent: {accent_str}");
+
+        if let Some(ref ctrl) = audio {
+            let ep = ctrl.state();
+            println!(
+                "Audio: {} | Volume: {}% | Muted: {}",
+                ep.device_name,
+                ep.volume_percent(),
+                ep.muted
+            );
+        } else {
+            println!("Audio: unavailable");
+        }
+
+        if tick < ticks {
+            thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    0
+}
+
+pub fn run_dump_visualizer(seconds: u32) -> i32 {
+    let mut battery_mon = BatteryMonitor::new();
+    let batt = battery_mon.poll();
+    let on_battery = batt.has_battery && !batt.on_ac;
+
+    println!(
+        "SlateHUD visualizer dump ({seconds} s) | on_battery={on_battery} | Test: play -> pause (Idle after 2s, drops loopback) -> resume"
+    );
+
+    let engine = VisualizerEngine::start(on_battery, true);
+    thread::sleep(Duration::from_millis(120));
+    let start = Instant::now();
+    let duration = Duration::from_secs(u64::from(seconds));
+    let mut last_mode = None;
+    let mut last_loopback = None;
+    let mut last_device = String::new();
+    let mut last_battery_check = Instant::now();
+
+    while start.elapsed() < duration {
+        if last_battery_check.elapsed() >= Duration::from_secs(2) {
+            last_battery_check = Instant::now();
+            let b = battery_mon.poll();
+            engine.set_power_state(b.has_battery && !b.on_ac, true);
+        }
+
+        let snap = engine.snapshot();
+        if last_mode != Some(snap.mode)
+            || last_loopback != Some(snap.loopback_active)
+            || last_device != snap.device_name
+        {
+            if last_mode.is_some() {
+                println!();
+            }
+            println!(
+                "[{:5.2}s] MODE={} LOOPBACK={} FPS={:?} SR={}Hz DEV={}",
+                start.elapsed().as_secs_f64(),
+                snap.mode.as_str(),
+                if snap.loopback_active { "CAP" } else { "OFF" },
+                snap.target_fps,
+                snap.sample_rate,
+                snap.device_name
+            );
+            last_mode = Some(snap.mode);
+            last_loopback = Some(snap.loopback_active);
+            last_device = snap.device_name.clone();
+        }
+
+        let bars = render_ascii_bars(&snap.bands);
+        print!(
+            "\r[{:5.1}s] {:9} {} peak={:.4} [{}]",
+            start.elapsed().as_secs_f64(),
+            snap.mode.as_str(),
+            if snap.loopback_active { "CAP" } else { "OFF" },
+            snap.peak,
+            bars
+        );
+        let _ = io::stdout().flush();
+
+        thread::sleep(Duration::from_millis(60));
+    }
+    println!();
     0
 }

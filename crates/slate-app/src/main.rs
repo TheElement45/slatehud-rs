@@ -68,6 +68,12 @@ fn main() {
                 debug_sensors,
             ));
         }
+        cli::CliAction::DumpMedia { ticks } => {
+            std::process::exit(cli::run_dump_media(ticks));
+        }
+        cli::CliAction::DumpVisualizer { seconds } => {
+            std::process::exit(cli::run_dump_visualizer(seconds));
+        }
         cli::CliAction::ApplyDns {
             adapter,
             mode,
