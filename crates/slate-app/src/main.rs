@@ -74,6 +74,15 @@ fn main() {
         cli::CliAction::DumpVisualizer { seconds } => {
             std::process::exit(cli::run_dump_visualizer(seconds));
         }
+        cli::CliAction::ScanApps { auto_import } => {
+            std::process::exit(cli::run_scan_apps(auto_import));
+        }
+        cli::CliAction::ScanGames { no_network } => {
+            std::process::exit(cli::run_scan_games(no_network));
+        }
+        cli::CliAction::DumpNotes => {
+            std::process::exit(cli::run_dump_notes());
+        }
         cli::CliAction::ApplyDns {
             adapter,
             mode,

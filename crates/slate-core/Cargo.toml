@@ -8,7 +8,9 @@ publish.workspace = true
 # Strictly ZERO Win32 or gpui dependencies.
 [dependencies]
 anyhow.workspace = true
+hex = "0.4.3"
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11.3"
 toml.workspace = true

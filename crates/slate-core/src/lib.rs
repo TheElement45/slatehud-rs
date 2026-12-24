@@ -1,13 +1,27 @@
 #![forbid(unsafe_code)]
 
+pub mod apps;
 pub mod config;
 pub mod display;
+pub mod games;
 pub mod media;
 pub mod migrate;
+pub mod notes;
 pub mod telemetry;
 pub mod usage;
 pub mod visualizer;
 
+pub use apps::{
+    APP_MAX_FAVORITES, AppCatalog, AppCategory, AppEntry, AppShortcutRow,
+    DOTNET_TICKS_UNIX_OFFSET, ImportLedger, UrlShortcutInfo, app_icon_cache_hash, app_shortcut_key,
+    build_app_entries, categorize_app, enforce_app_favorite_cap, expand_env_vars,
+    format_apps_preferences, format_shortcuts_csv, has_unsafe_shortcut_chars,
+    is_allowed_app_target_ext, is_app_game_launcher_name, is_app_noise_name,
+    is_eligible_app_url_target, is_excluded_app_target_exe, is_uwp_appsfolder_target,
+    load_app_catalog, normalize_dir_key, ordered_app_favorites, parse_icon_location,
+    parse_shortcuts_csv, parse_url_shortcut_ini, save_app_catalog, save_apps_preferences,
+    sha256_hex,
+};
 pub use config::{
     Config, ConfigLoader, DiskDisplayMode, DiskIoScale, LayoutPlacement, OpacityPreset, Rgba,
     SensorProvider, StatCardStyle, ThemeId, ThemePalette, TrafficScale, UiScale,
@@ -17,6 +31,24 @@ pub use display::{
     CaptureOverlayInfo, DisplayEvent, DisplaySnapshot, FullscreenDebouncer, FullscreenReason,
     FullscreenState, MonitorInfo, MonitorKind, PixelRect, frame_covers_monitor,
     is_ignored_capture_overlay, pick_monitor_for_rect,
+};
+pub use games::{
+    CandidateExe, EPIC_CATALOG_CACHE_MAX_BYTES, EXCLUDED_INSTALL_DIRS,
+    EXCLUDED_TOP_LEVEL_GAME_FOLDERS, EpicManifest, GAME_DEFAULT_FAVORITE_LIMIT, GAME_MAX_RECENT,
+    GENRE_CACHE_VERSION, GENRE_TTL_CATEGORIZED_SECS, GENRE_TTL_NEGATIVE_SECS, GameCatalog,
+    GameCategory, GameOverrideRule, GameRecord, GameSourceKind, GameTargetChoice, GenreCache,
+    GenreCacheEntry, HoyoGameInfo, PlatformEntry, ResolvedOverride, SourceScanResult,
+    SteamManifest, apply_game_override, categorize_game_by_title, choose_game_target,
+    clamp_favorite_limit, clean_game_title, clean_steam_title, format_game_favorites,
+    format_game_preferences, game_icon_cache_hash, game_id, is_excluded_game_exe,
+    is_excluded_game_source, is_excluded_icon_exe, is_excluded_steam_title, is_game_uri,
+    is_platform_shortcut, is_play_script, load_game_catalog, load_recent_games, match_hoyo_exe,
+    match_hoyo_folder, merge_game_sources, parse_epic_catalog_cache_json,
+    parse_epic_launch_url_identity, parse_epic_v1_item_json, parse_epic_v2_installations_jsonl,
+    parse_excluded_drives, parse_game_overrides_rules, parse_launcher_ini_target,
+    parse_steam_appmanifest_acf, parse_steam_library_folders_vdf, parse_steam_store_category_json,
+    parse_steamspy_category_json, push_recent_game, resolve_metadata_category, save_game_catalog,
+    save_game_favorites, save_game_preferences, save_recent_games, score_game_exe, source_id,
 };
 pub use media::{
     ARTWORK_HTTP_TIMEOUT_MS, ARTWORK_MAX_REDIRECTS, AudioEndpointState, COVER_CACHE_KEEP_NEWEST,
@@ -39,6 +71,12 @@ pub use migrate::{
     MigrationReport, NotesPageSummary, inspect_rainmeter_dir, merge_history_csv_max,
     parse_apps_preferences, parse_game_favorites, parse_game_overrides, parse_game_preferences,
     parse_history_csv, parse_notes_page_bytes,
+};
+pub use notes::{
+    NOTES_DEFAULT_RESET_HOUR, NOTES_PAGE_COUNT, NOTES_ROWS_PER_PAGE, NOTES_SCHEMA_VERSION,
+    NoteItem, NotePage, NotesDocument, NotesRolloverReport, NotesSource, NotesStore,
+    default_data_dir, default_notes_path, import_legacy_notes_dir, load_notes_readonly, notes_day,
+    notes_undo_path, parse_legacy_notes_page_bytes,
 };
 pub use telemetry::{
     BatterySnapshot, CpuSnapshot, DiskDriveSnapshot, DiskIoSnapshot, DnsInfo, DnsMode,

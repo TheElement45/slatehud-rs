@@ -1,3 +1,4 @@
+use std::fs;
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::thread;
@@ -5,12 +6,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jiff::Zoned;
 use slate_core::{
-    Config, SensorProvider, UsageTracker, default_cache_dir, default_config_path,
-    format_duration_ms, inspect_rainmeter_dir, mask_ipv4, render_ascii_bars,
+    AppCategory, Config, GameCategory, GameSourceKind, NotesStore, SensorProvider, UsageTracker,
+    default_cache_dir, default_config_path, default_notes_path, format_duration_ms,
+    inspect_rainmeter_dir, load_notes_readonly, mask_ipv4, notes_day, render_ascii_bars,
 };
 use slate_win32::{
-    AudioController, BatteryMonitor, MediaEngine, NetworkMonitor, TelemetryEngine,
-    VisualizerEngine, apply_dns_command, system_boot_unix_secs, telemetry::disk_raw_map,
+    AppScanOptions, AudioController, BatteryMonitor, GameScanOptions, MediaEngine, NetworkMonitor,
+    TelemetryEngine, VisualizerEngine, apply_dns_command, read_legacy_scan_settings, scan_apps,
+    scan_games, system_boot_unix_secs, telemetry::disk_raw_map,
 };
 
 pub enum CliAction {
@@ -22,6 +25,9 @@ pub enum CliAction {
     },
     DumpMedia { ticks: u32 },
     DumpVisualizer { seconds: u32 },
+    ScanApps { auto_import: bool },
+    ScanGames { no_network: bool },
+    DumpNotes,
     ApplyDns {
         adapter: String,
         mode: String,
@@ -48,6 +54,11 @@ pub fn parse_cli(args: &[String]) -> CliAction {
     let mut dump_ticks: Option<u32> = None;
     let mut dump_media_ticks: Option<u32> = None;
     let mut dump_vis_secs: Option<u32> = None;
+    let mut scan_apps_flag = false;
+    let mut apps_auto_import = false;
+    let mut scan_games_flag = false;
+    let mut games_no_network = false;
+    let mut dump_notes_flag = false;
     let mut provider_override: Option<SensorProvider> = None;
     let mut debug_sensors = false;
     let mut debug_desktop = false;
@@ -59,6 +70,24 @@ pub fn parse_cli(args: &[String]) -> CliAction {
             }
             "--debug-sensors" => {
                 debug_sensors = true;
+            }
+            "--scan-apps" => {
+                scan_apps_flag = true;
+            }
+            "--no-import" => {
+                apps_auto_import = false;
+            }
+            "--import" => {
+                apps_auto_import = true;
+            }
+            "--scan-games" => {
+                scan_games_flag = true;
+            }
+            "--no-network" => {
+                games_no_network = true;
+            }
+            "--dump-notes" => {
+                dump_notes_flag = true;
             }
             "--provider" => {
                 let Some(val) = args.get(i + 1) else {
@@ -146,7 +175,17 @@ pub fn parse_cli(args: &[String]) -> CliAction {
         i += 1;
     }
 
-    if let Some(ticks) = dump_media_ticks {
+    if scan_apps_flag {
+        CliAction::ScanApps {
+            auto_import: apps_auto_import,
+        }
+    } else if scan_games_flag {
+        CliAction::ScanGames {
+            no_network: games_no_network,
+        }
+    } else if dump_notes_flag {
+        CliAction::DumpNotes
+    } else if let Some(ticks) = dump_media_ticks {
         CliAction::DumpMedia { ticks }
     } else if let Some(seconds) = dump_vis_secs {
         CliAction::DumpVisualizer { seconds }
@@ -684,4 +723,328 @@ pub fn run_dump_visualizer(seconds: u32) -> i32 {
     }
     println!();
     0
+}
+
+fn default_legacy_rainmeter_skin_dir() -> Option<PathBuf> {
+    let profile = std::env::var_os("USERPROFILE")?;
+    let p = PathBuf::from(profile).join(r"Documents\Rainmeter\Skins\SlateHUD");
+    p.is_dir().then_some(p)
+}
+
+pub fn run_scan_apps(auto_import: bool) -> i32 {
+    let mut opts = AppScanOptions::default();
+    opts.auto_import = auto_import;
+
+    if let Some(skin_dir) = default_legacy_rainmeter_skin_dir() {
+        let settings = read_legacy_scan_settings(&skin_dir.join("@Resources"));
+        if let Some(gf) = settings.games_folder {
+            opts.games_folder = gf;
+        }
+        opts.extra_game_folders = settings.extra_games_folders;
+        opts.excluded_drives = settings.excluded_drives;
+        opts.xxmi_launcher = settings.xxmi_launcher;
+        opts.desktop_tidy = settings.desktop_tidy;
+
+        let csv = skin_dir.join(r"Apps\Shortcuts.csv");
+        if csv.is_file() {
+            opts.shortcuts_csv_path = Some(csv);
+        }
+        let prefs = skin_dir.join(r"Apps\Preferences.txt");
+        if prefs.is_file() {
+            opts.preferences_path = Some(prefs);
+        }
+    }
+
+    match scan_apps(&opts) {
+        Ok(report) => {
+            let total_icons = report.icon_hits + report.icon_fallbacks;
+            let hit_pct = if total_icons > 0 {
+                (report.icon_hits as f64 / total_icons as f64) * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "=== Apps Hub Scan ({} ms) | auto_import={} ===",
+                report.elapsed_ms, auto_import
+            );
+            println!(
+                "Total apps: {} | Hidden: {} | Imported: {} | Rolled back: {}",
+                report.apps.len(),
+                report.apps.iter().filter(|a| a.hidden).count(),
+                report.imported_count,
+                report.rolled_back
+            );
+            print!("By category:");
+            for &cat in AppCategory::ALL {
+                let count = report.counts_by_category.get(&cat).copied().unwrap_or(0);
+                print!(" {}={count}", cat.as_str());
+            }
+            println!();
+            println!(
+                "Favorites ({}/8): {}",
+                report.favorite_keys.len(),
+                report
+                    .favorite_keys
+                    .iter()
+                    .filter_map(|k| report.apps.iter().find(|a| &a.key == k))
+                    .map(|a| a.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            println!(
+                "Icons: {}/{} hit ({:.1}%) | fallbacks={} | cache={}",
+                report.icon_hits,
+                total_icons,
+                hit_pct,
+                report.icon_fallbacks,
+                report.icon_cache_dir.display()
+            );
+            if !report.warnings.is_empty() {
+                println!("Warnings ({}):", report.warnings.len());
+                for w in &report.warnings {
+                    println!("  - {w}");
+                }
+            }
+            0
+        }
+        Err(err) => {
+            eprintln!("Apps scan failed: {err:#}");
+            1
+        }
+    }
+}
+
+pub fn run_scan_games(no_network: bool) -> i32 {
+    let mut opts = GameScanOptions::default();
+    opts.no_network = no_network;
+
+    if let Some(skin_dir) = default_legacy_rainmeter_skin_dir() {
+        let settings = read_legacy_scan_settings(&skin_dir.join("@Resources"));
+        if let Some(gf) = settings.games_folder {
+            opts.games_root = gf;
+        }
+        opts.extra_game_roots = settings.extra_games_folders;
+        opts.excluded_drives = settings.excluded_drives;
+        opts.xxmi_launcher = settings.xxmi_launcher;
+        opts.favorite_limit = settings.game_favorite_limit;
+
+        let ov = skin_dir.join(r"Games\Overrides.txt");
+        if ov.is_file() {
+            opts.overrides_path = Some(ov);
+        }
+        let favs = skin_dir.join(r"Games\Favorites.txt");
+        if favs.is_file() {
+            opts.favorites_path = Some(favs);
+        }
+        let prefs = skin_dir.join(r"Games\Preferences.txt");
+        if prefs.is_file() {
+            opts.preferences_path = Some(prefs);
+        }
+        let recent = skin_dir.join(r"Games\Recent.txt");
+        if recent.is_file() {
+            opts.recent_path = Some(recent);
+        }
+    }
+
+    match scan_games(&opts) {
+        Ok(report) => {
+            let total_icons = report.icon_hits + report.icon_fallbacks;
+            let hit_pct = if total_icons > 0 {
+                (report.icon_hits as f64 / total_icons as f64) * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "=== Game Hub Scan ({} ms) | no_network={} ===",
+                report.elapsed_ms, no_network
+            );
+            println!(
+                "Total games: {} | Available: {} | Hidden: {} | Overrides applied: {}",
+                report.games.len(),
+                report.games.iter().filter(|g| g.available).count(),
+                report.games.iter().filter(|g| g.hidden).count(),
+                report.overrides_applied
+            );
+            print!("By source:");
+            for kind in [
+                GameSourceKind::Steam,
+                GameSourceKind::Epic,
+                GameSourceKind::HoYo,
+                GameSourceKind::Standalone,
+                GameSourceKind::Desktop,
+            ] {
+                let count = report.counts_by_source.get(&kind).copied().unwrap_or(0);
+                print!(" {}={count}", kind.as_str());
+            }
+            println!();
+            print!("By category:");
+            for cat in [
+                GameCategory::Rpg,
+                GameCategory::Action,
+                GameCategory::Strategy,
+                GameCategory::Other,
+            ] {
+                let count = report.counts_by_category.get(&cat).copied().unwrap_or(0);
+                print!(" {}={count}", cat.as_str());
+            }
+            println!();
+            println!("Platforms / Rail ({}):", report.platforms.len());
+            for p in &report.platforms {
+                let icon_status = if p.icon_is_fallback {
+                    "fallback"
+                } else {
+                    "cached"
+                };
+                println!(
+                    "  - {:18} available={:<5} icon={}",
+                    p.title, p.available, icon_status
+                );
+            }
+            let fav_titles: Vec<String> = report
+                .favorites
+                .iter()
+                .map(|id| {
+                    report
+                        .games
+                        .iter()
+                        .find(|g| g.id.eq_ignore_ascii_case(id))
+                        .map(|g| g.title.clone())
+                        .or_else(|| {
+                            report
+                                .platforms
+                                .iter()
+                                .find(|p| p.id.eq_ignore_ascii_case(id))
+                                .map(|p| p.title.clone())
+                        })
+                        .unwrap_or_else(|| id.clone())
+                })
+                .collect();
+            println!(
+                "Favorites ({}/{}): {}",
+                report.favorites.len(),
+                opts.favorite_limit,
+                fav_titles.join(", ")
+            );
+            println!(
+                "Icons: {}/{} hit ({:.1}%) | fallbacks={} | cache={}",
+                report.icon_hits,
+                total_icons,
+                hit_pct,
+                report.icon_fallbacks,
+                report.icon_cache_dir.display()
+            );
+            if !report.warnings.is_empty() {
+                println!("Warnings ({}):", report.warnings.len());
+                for w in &report.warnings {
+                    println!("  - {w}");
+                }
+            }
+            0
+        }
+        Err(err) => {
+            eprintln!("Game scan failed: {err:#}");
+            1
+        }
+    }
+}
+
+pub fn run_dump_notes() -> i32 {
+    let cfg = Config::load_or_default(&default_config_path()).unwrap_or_default();
+    let local_now = Zoned::now();
+    let today = notes_day(cfg.daily_reset_hour, &local_now);
+    let notes_path = default_notes_path();
+    let legacy_dir = default_legacy_rainmeter_skin_dir().map(|d| d.join(r"Notes\Data"));
+
+    let (doc, source) = match load_notes_readonly(&notes_path, legacy_dir.as_deref()) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("Failed to inspect notes: {err:#}");
+            return 1;
+        }
+    };
+
+    let rollover = doc.preview_rollover(&today);
+    println!(
+        "=== Notes Dump (read-only) | source={} | active_page={} | reset_hour={:02}:00 | day={} ===",
+        source.as_str(),
+        doc.active_page,
+        cfg.daily_reset_hour,
+        today
+    );
+    println!(
+        "Rollover preview: initialized_days={} reset_completed={}",
+        rollover.initialized_days, rollover.reset_completed
+    );
+
+    for page in &doc.pages {
+        println!(
+            "\n[Page {}] {} (items={}, done={}, daily={})",
+            page.page,
+            page.title,
+            page.non_empty_count(),
+            page.completed_count(),
+            page.daily_count()
+        );
+        for (i, item) in page.items.iter().enumerate() {
+            let mark = if item.completed { "x" } else { " " };
+            let daily = if item.daily {
+                format!(" [DAILY day={}]", if item.daily_day.is_empty() { "-" } else { &item.daily_day })
+            } else {
+                String::new()
+            };
+            let text = if item.text.is_empty() {
+                "<empty>"
+            } else {
+                &item.text
+            };
+            println!("  {}. [{mark}] {text}{daily}", i + 1);
+        }
+    }
+
+    // Isolated round-trip test in temp dir (never touches Rainmeter or live notes.json).
+    let tmp_dir = std::env::temp_dir().join(format!("slatehud_notes_cli_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let tmp_json = tmp_dir.join("notes.json");
+    let test_res = (|| -> anyhow::Result<()> {
+        let mut store = NotesStore::load_or_import(tmp_json.clone(), None, cfg.daily_reset_hour, &local_now)?;
+        store.edit(1, 1, "Daily check-in", &local_now)?;
+        store.toggle_daily(1, 1, &local_now)?;
+        store.toggle(1, 1)?;
+        store.edit(1, 2, "One-time done", &local_now)?;
+        store.toggle(1, 2)?;
+        let cleared = store.clear_completed(1)?;
+        anyhow::ensure!(cleared == 1, "expected 1 cleared one-time item, got {cleared}");
+        anyhow::ensure!(
+            store.document().pages[0].items[0].text == "Daily check-in",
+            "daily task must survive clear_completed"
+        );
+        anyhow::ensure!(store.undo()?, "undo swap should succeed");
+        anyhow::ensure!(
+            store.document().pages[0].items[1].text == "One-time done",
+            "undo should restore cleared one-time task"
+        );
+        anyhow::ensure!(store.undo()?, "redo swap should succeed");
+        anyhow::ensure!(
+            store.document().pages[0].items[1].is_empty(),
+            "second undo should swap back"
+        );
+        let reloaded = NotesStore::load_or_import(tmp_json, None, cfg.daily_reset_hour, &local_now)?;
+        anyhow::ensure!(
+            reloaded.document() == store.document(),
+            "persisted JSON round-trip mismatch"
+        );
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    match test_res {
+        Ok(()) => {
+            println!("\nRound-trip self-test: PASS (edit, daily, clear_completed, undo swap, JSON reload)");
+            0
+        }
+        Err(err) => {
+            eprintln!("\nRound-trip self-test: FAIL: {err:#}");
+            1
+        }
+    }
 }

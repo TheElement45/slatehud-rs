@@ -81,7 +81,7 @@ pub struct MigrationReport {
 }
 
 /// Decodes UTF-16 LE/BE, UTF-8 BOM, or plain UTF-8 bytes cleanly into native Rust `String`.
-fn decode_text_bytes(bytes: &[u8]) -> Result<(String, &'static str), String> {
+pub(crate) fn decode_text_bytes(bytes: &[u8]) -> Result<(String, &'static str), String> {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         let rest = &bytes[2..];
         if rest.len() % 2 != 0 {

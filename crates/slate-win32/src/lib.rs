@@ -8,8 +8,11 @@ pub mod desktop;
 pub mod display;
 pub mod elevated;
 pub(crate) mod http;
+pub mod icons;
+pub mod launcher;
 pub mod media;
 pub mod network;
+pub mod scanners;
 pub mod telemetry;
 pub mod tray;
 
@@ -19,8 +22,19 @@ pub use battery::{BatteryMonitor, cycle_power_mode, read_power_mode, set_power_m
 pub use desktop::{DesktopDebugStats, DesktopWidgetPin, repin_all_widgets};
 pub use display::{DisplayProbe, ensure_per_monitor_dpi_v2};
 pub use elevated::{DnsApplyError, apply_dns_command, apply_dns_direct, is_process_elevated};
+pub use icons::{
+    ICON_CACHE_GC_MAX_AGE_SECS, ICON_SIZE_PX, ensure_fallback_icon, extract_icon_png_atomic,
+    gc_icon_cache,
+};
+pub use launcher::{launch_app_or_uri, open_folder, pick_game_target_exe, reveal_in_explorer};
 pub use media::MediaEngine;
 pub use network::{NetworkMonitor, icmp_ping_ipv4};
+pub use scanners::{
+    AppScanOptions, AppScanReport, GameScanOptions, GameScanReport, LegacyScanSettings,
+    LnkShortcutInfo, apply_desktop_tidy, default_desktop_dir, default_public_desktop_dir,
+    read_legacy_scan_settings, read_lnk_shortcut, reapply_desktop_tidy_on_startup,
+    rollback_copied_shortcuts, scan_apps, scan_games,
+};
 pub use telemetry::{TelemetryEngine, system_boot_unix_secs};
 pub use tray::{SystemTray, TrayEvent};
 
@@ -28,7 +42,7 @@ use std::ffi::c_void;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, S_FALSE, S_OK};
 use windows::Win32::System::Com::{
-    COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 
@@ -62,7 +76,7 @@ impl Drop for OwnedCoTaskMem {
     }
 }
 
-/// RAII guard for COM MTA initialization on a dedicated worker thread.
+/// RAII guard for COM initialization on a worker or dialog thread.
 pub(crate) struct ComInitGuard {
     should_uninit: bool,
 }
@@ -71,6 +85,14 @@ impl ComInitGuard {
     pub(crate) fn init_mta() -> Self {
         // SAFETY: balanced by `CoUninitialize` in `Drop` when init returns `S_OK` or `S_FALSE`.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self {
+            should_uninit: hr == S_OK || hr == S_FALSE,
+        }
+    }
+
+    pub(crate) fn init_sta() -> Self {
+        // SAFETY: balanced by `CoUninitialize` in `Drop` when init returns `S_OK` or `S_FALSE`.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         Self {
             should_uninit: hr == S_OK || hr == S_FALSE,
         }
