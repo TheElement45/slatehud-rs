@@ -7,3 +7,8 @@ publish.workspace = true
 
 # Strictly ZERO Win32 or gpui dependencies.
 [dependencies]
+anyhow.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true

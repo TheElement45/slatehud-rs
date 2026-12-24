@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cards;
+mod cli;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -53,7 +54,41 @@ fn widget_window_options(x: f32, y: f32, width: f32, height: f32) -> WindowOptio
 }
 
 fn main() {
-    let debug_desktop = std::env::args().any(|arg| arg == "--debug-desktop");
+    let args: Vec<String> = std::env::args().collect();
+    let debug_desktop = match cli::parse_cli(&args) {
+        cli::CliAction::RunGui { debug_desktop } => debug_desktop,
+        cli::CliAction::DumpTelemetry {
+            ticks,
+            provider_override,
+            debug_sensors,
+        } => {
+            std::process::exit(cli::run_dump_telemetry(
+                ticks,
+                provider_override,
+                debug_sensors,
+            ));
+        }
+        cli::CliAction::ApplyDns {
+            adapter,
+            mode,
+            primary,
+            secondary,
+        } => {
+            std::process::exit(cli::run_apply_dns(
+                &adapter,
+                &mode,
+                primary.as_deref(),
+                secondary.as_deref(),
+            ));
+        }
+        cli::CliAction::DryRunMigrate { skin_dir } => {
+            std::process::exit(cli::run_dry_run_migrate(&skin_dir));
+        }
+        cli::CliAction::UsageError(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    };
     ensure_per_monitor_dpi_v2();
 
     if debug_desktop {

@@ -15,6 +15,7 @@ async-channel.workspace = true
 crossbeam-channel.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+jiff.workspace = true
 raw-window-handle.workspace = true
 slate-core.workspace = true
 slate-win32.workspace = true
