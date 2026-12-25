@@ -1,6 +1,18 @@
 /target/
+*.pdb
+*.log
 *.tmp
 *.bak
 *.swp
+
+# Local agent workspace rules
+.agent/
+
+# Exported local SlateHUD configs
+slatehud-config*.json
+
+# OS & IDE clutter
 .DS_Store
 Thumbs.db
+Desktop.ini
+.vscode/

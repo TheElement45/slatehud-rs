@@ -10,6 +10,9 @@ members = [
 version = "1.2.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/TheElement45/slatehud-rs"
+readme = "README.md"
+description = "Native Windows desktop telemetry & widget suite built in Rust + GPUI with zero idle overhead."
 publish = false
 
 [workspace.dependencies]

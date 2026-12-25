@@ -10,7 +10,7 @@ Native Windows Rust desktop suite (9 frameless transparent `gpui` widget cards, 
 | `crates/slate-app` | `#![forbid(unsafe_code)]` | `gpui` UI shell, 9 card views, shared popup menu, `InlineTextInput`, `SettingsView`, CLI diagnostics, and `--apply-dns` entrypoint. Depends on `slate-core` + `slate-win32`. |
 
 ## Build, Test & Deploy (Offline MSVC)
-Run inside a Visual Studio x64 Developer shell (with `vcvars64.bat` loaded so MSVC linker and Windows SDK `rc.exe` are available; `crates/slate-app/build.rs` prefers Windows Kits `10.0.26100.0\x64\rc.exe` or `PATH` / `WindowsSdkDir`):
+Run inside a Visual Studio MSVC Developer Prompt (x64, so the MSVC linker and Windows SDK `rc.exe` are available; `crates/slate-app/build.rs` checks `PATH`, `WindowsSdkDir`/`WindowsSDKVersion`, and installed Windows Kits `10.*\x64\rc.exe`):
 
 ```powershell
 # 1. Run unit tests (current baseline: 70 tests, 0 warnings)

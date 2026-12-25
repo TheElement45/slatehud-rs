@@ -3,6 +3,9 @@ name = "slate-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description.workspace = true
 publish.workspace = true
 
 # Strictly ZERO Win32 or gpui dependencies.
