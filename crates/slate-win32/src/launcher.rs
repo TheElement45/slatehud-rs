@@ -16,18 +16,12 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::{ComInitGuard, OwnedCoTaskMem, pwstr_to_string};
 
-/// Launches an app, shortcut, executable, or URI via `ShellExecuteW("open", ...)`.
-/// Never elevates and never shells out to `powershell.exe`, `cmd.exe`, or `wmic.exe`.
-pub fn launch_app_or_uri(
+fn shell_execute_open_sync(
     target: &str,
     args: Option<&str>,
     working_dir: Option<&str>,
 ) -> Result<()> {
-    let trimmed = target.trim();
-    if trimmed.is_empty() {
-        bail!("launch target cannot be empty");
-    }
-    let target_w = HSTRING::from(trimmed);
+    let target_w = HSTRING::from(target);
     let args_w = args
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -50,39 +44,67 @@ pub fn launch_app_or_uri(
     };
     let code = inst.0 as isize;
     if code <= 32 {
-        bail!("ShellExecuteW failed for '{trimmed}' (code {code})");
+        bail!("ShellExecuteW failed for '{target}' (code {code})");
     }
     Ok(())
 }
 
-/// Opens a folder directly in Windows Explorer via `ShellExecuteW`.
+/// Runs a blocking Win32 shell launch on a short-lived STA COM worker thread so
+/// `ShellExecuteW` never pumps a nested Win32 message loop while `gpui` holds `App`.
+fn spawn_shell_launch(label: String, work: impl FnOnce() -> Result<()> + Send + 'static) -> Result<()> {
+    std::thread::Builder::new()
+        .name("slate-shell-launch".to_string())
+        .spawn(move || {
+            let _com = ComInitGuard::init_sta();
+            if let Err(err) = work() {
+                eprintln!("[launcher] {label}: {err:#}");
+            }
+        })
+        .context("failed to spawn slate-shell-launch thread")?;
+    Ok(())
+}
+
+/// Launches an app, shortcut, executable, or URI via `ShellExecuteW("open", ...)` on a
+/// background STA thread. Never elevates and never shells out to `powershell.exe`, `cmd.exe`, or `wmic.exe`.
+pub fn launch_app_or_uri(
+    target: &str,
+    args: Option<&str>,
+    working_dir: Option<&str>,
+) -> Result<()> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        bail!("launch target cannot be empty");
+    }
+    let target_owned = trimmed.to_string();
+    let args_owned = args.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let dir_owned = working_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let label = format!("open '{target_owned}'");
+    spawn_shell_launch(label, move || {
+        shell_execute_open_sync(
+            &target_owned,
+            args_owned.as_deref(),
+            dir_owned.as_deref(),
+        )
+    })
+}
+
+/// Opens a folder directly in Windows Explorer via `ShellExecuteW` on a background STA thread.
 pub fn open_folder(path: &Path) -> Result<()> {
     launch_app_or_uri(&path.to_string_lossy(), None, None)
 }
 
-/// Reveals a file or folder in Explorer using `explorer.exe /select,"<path>"` (no PowerShell).
+/// Reveals a file or folder in Explorer using `explorer.exe /select,"<path>"` on a
+/// background STA thread (no PowerShell).
 pub fn reveal_in_explorer(path: &Path) -> Result<()> {
+    let path_display = path.display().to_string();
     let arg = format!("/select,\"{}\"", path.to_string_lossy());
-    let arg_w = HSTRING::from(arg);
-    // SAFETY: permitted Explorer launch via `ShellExecuteW`.
-    let inst = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            w!("explorer.exe"),
-            PCWSTR(arg_w.as_ptr()),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    let code = inst.0 as isize;
-    if code <= 32 {
-        bail!(
-            "Explorer reveal failed for '{}' (code {code})",
-            path.display()
-        );
-    }
-    Ok(())
+    let label = format!("reveal '{path_display}'");
+    spawn_shell_launch(label, move || {
+        shell_execute_open_sync("explorer.exe", Some(&arg), None)
+    })
 }
 
 /// Native Win32 `IFileOpenDialog` EXE/script picker replacing `SetGameTarget.ps1`.

@@ -460,10 +460,19 @@ impl Render for NowPlayingCardView {
             "\u{E8EE}"
         };
 
-        let transport_icon = |id: &'static str, glyph: &'static str, active: bool, tip: &'static str| {
-            let fg = if active { active_accent } else { colors.secondary };
+        let transport_icon = |id: &'static str,
+                              glyph: &'static str,
+                              active: bool,
+                              enabled: bool,
+                              tip: String| {
+            let fg = if active && enabled {
+                active_accent
+            } else {
+                colors.secondary
+            };
             div()
                 .id(id)
+                .relative()
                 .w(px(22.0 * scale))
                 .h(px(22.0 * scale))
                 .rounded(px(99.0))
@@ -473,13 +482,34 @@ impl Render for NowPlayingCardView {
                 .font_family(FONT_ICON)
                 .text_size(px(10.5 * scale))
                 .text_color(fg)
-                .cursor_pointer()
-                .hover(move |s| {
-                    s.bg(colors.tile_hover_surface())
-                        .text_color(colors.primary)
+                .when(!enabled, |d| d.opacity(0.35))
+                .when(enabled, |d| {
+                    d.cursor_pointer().hover(move |s| {
+                        s.bg(colors.tile_hover_surface())
+                            .text_color(colors.primary)
+                    })
                 })
                 .tooltip(TextTooltip::factory(tip, colors))
                 .child(glyph)
+        };
+
+        let shuffle_supported = media.can_shuffle;
+        let repeat_supported = media.can_repeat;
+        let shuffle_tip = if !shuffle_supported {
+            format!("Shuffle not supported by {player_label} (Windows SMTC)")
+        } else if media.shuffle {
+            "Shuffle: On (click to turn off)".to_string()
+        } else {
+            "Shuffle: Off (click to turn on)".to_string()
+        };
+        let repeat_tip = if !repeat_supported {
+            format!("Repeat not supported by {player_label} (Windows SMTC)")
+        } else {
+            match media.repeat {
+                RepeatMode::Off => "Repeat: Off (click for All)".to_string(),
+                RepeatMode::List => "Repeat: All (click for One)".to_string(),
+                RepeatMode::Track => "Repeat: One (click for Off)".to_string(),
+            }
         };
 
         let dev_name = if audio.device_name.is_empty() {
@@ -878,29 +908,35 @@ impl Render for NowPlayingCardView {
                                     "np-btn-shuffle",
                                     "\u{E8B1}",
                                     media.shuffle,
-                                    "Toggle shuffle",
+                                    shuffle_supported,
+                                    shuffle_tip,
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    move |_, _, cx| {
+                                .when(shuffle_supported, |btn| {
+                                    btn.on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                         cx.stop_propagation();
                                         st_shuf
                                             .borrow()
                                             .media_engine
                                             .send_command(MediaCommand::ToggleShuffle);
-                                    },
-                                ),
+                                    })
+                                }),
                             )
                         })
                         .child(
-                            transport_icon("np-btn-prev", "\u{E892}", false, "Previous track")
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    st_prev
-                                        .borrow()
-                                        .media_engine
-                                        .send_command(MediaCommand::Prev);
-                                }),
+                            transport_icon(
+                                "np-btn-prev",
+                                "\u{E892}",
+                                false,
+                                true,
+                                "Previous track".to_string(),
+                            )
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                cx.stop_propagation();
+                                st_prev
+                                    .borrow()
+                                    .media_engine
+                                    .send_command(MediaCommand::Prev);
+                            }),
                         )
                         .child(
                             div()
@@ -936,33 +972,60 @@ impl Render for NowPlayingCardView {
                                 .child(pp_glyph),
                         )
                         .child(
-                            transport_icon("np-btn-next", "\u{E893}", false, "Next track")
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    st_next
-                                        .borrow()
-                                        .media_engine
-                                        .send_command(MediaCommand::Next);
-                                }),
+                            transport_icon(
+                                "np-btn-next",
+                                "\u{E893}",
+                                false,
+                                true,
+                                "Next track".to_string(),
+                            )
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                cx.stop_propagation();
+                                st_next
+                                    .borrow()
+                                    .media_engine
+                                    .send_command(MediaCommand::Next);
+                            }),
                         )
                         .when(show_shuf_rep, |d| {
+                            let is_repeat_one = repeat_supported && media.repeat == RepeatMode::Track;
                             d.child(
                                 transport_icon(
                                     "np-btn-repeat",
                                     rep_glyph,
                                     media.repeat != RepeatMode::Off,
-                                    "Cycle repeat mode",
+                                    repeat_supported,
+                                    repeat_tip,
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    move |_, _, cx| {
+                                .when(is_repeat_one, |btn| {
+                                    btn.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(-1.0 * scale))
+                                            .right(px(-1.0 * scale))
+                                            .w(px(9.0 * scale))
+                                            .h(px(9.0 * scale))
+                                            .rounded(px(99.0))
+                                            .bg(active_accent)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .font_family(FONT_TEXT)
+                                            .text_size(px(6.6 * scale))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(colors.card_fill)
+                                            .child("1"),
+                                    )
+                                })
+                                .when(repeat_supported, |btn| {
+                                    btn.on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                         cx.stop_propagation();
                                         st_rep
                                             .borrow()
                                             .media_engine
                                             .send_command(MediaCommand::CycleRepeat);
-                                    },
-                                ),
+                                    })
+                                }),
                             )
                         }),
                 )

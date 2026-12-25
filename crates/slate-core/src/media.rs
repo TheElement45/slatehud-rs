@@ -139,6 +139,8 @@ pub struct MediaSnapshot {
     pub session_count: usize,
     pub sessions: Vec<MediaSessionInfo>,
     pub caps: MediaControlsCaps,
+    pub can_shuffle: bool,
+    pub can_repeat: bool,
     pub shuffle: bool,
     pub repeat: RepeatMode,
 }
@@ -167,6 +169,8 @@ impl MediaSnapshot {
             session_count: 0,
             sessions: Vec::new(),
             caps: MediaControlsCaps::default(),
+            can_shuffle: false,
+            can_repeat: false,
             shuffle: false,
             repeat: RepeatMode::Off,
         }

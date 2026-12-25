@@ -201,6 +201,17 @@ fn run_telemetry_worker(
                 let _ = usage.reset(scope, kind, now_unix, &local_now);
                 continue;
             }
+            Ok(WorkerCommand::FlushAndOpenCsv(path)) => {
+                let _ = usage.flush(true, now_unix_secs());
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if !path.exists() {
+                    let _ = std::fs::write(&path, b"");
+                }
+                let _ = slate_win32::launch_app_or_uri(&path.to_string_lossy(), None, None);
+                continue;
+            }
             Ok(WorkerCommand::CyclePowerMode) => {
                 let _ = cycle_power_mode();
                 continue;

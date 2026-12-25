@@ -865,34 +865,58 @@ impl Drop for MediaEngine {
     }
 }
 
+fn read_shuffle_active(
+    pb_info: Option<&windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackInfo>,
+) -> bool {
+    pb_info
+        .and_then(|pb| pb.IsShuffleActive().ok())
+        .and_then(|r| r.Value().ok())
+        .unwrap_or(false)
+}
+
+fn read_repeat_mode(
+    pb_info: Option<&windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackInfo>,
+) -> RepeatMode {
+    pb_info
+        .and_then(|pb| pb.AutoRepeatMode().ok())
+        .and_then(|r| r.Value().ok())
+        .map(|m| match m {
+            MediaPlaybackAutoRepeatMode::Track => RepeatMode::Track,
+            MediaPlaybackAutoRepeatMode::List => RepeatMode::List,
+            _ => RepeatMode::Off,
+        })
+        .unwrap_or(RepeatMode::Off)
+}
+
 fn execute_media_command(
     cmd: MediaCommand,
     mgr: Option<&GlobalSystemMediaTransportControlsSessionManager>,
     cache_dir: &Path,
     pref: &mut PlayerPreference,
     artwork: &Arc<Mutex<ArtworkState>>,
-) {
+) -> bool {
     if matches!(cmd, MediaCommand::RefetchCover) {
         artwork.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
-        return;
+        return false;
     }
     if matches!(cmd, MediaCommand::ResetPlayer) {
         let _ = reset_player_pref(cache_dir);
         *pref = PlayerPreference::default();
-        return;
+        return false;
     }
 
     let Some(mgr) = mgr else {
-        return;
+        return false;
     };
     let (Some(session), infos, raw_sessions) = select_best_session(mgr, pref) else {
-        return;
+        return false;
     };
     let active_id = session
         .SourceAppUserModelId()
         .map(|h| h.to_string())
         .unwrap_or_default();
 
+    let mut poll_state_change = false;
     match cmd {
         MediaCommand::PlayPause => {
             if let Ok(op) = session.TryTogglePlayPauseAsync() {
@@ -921,33 +945,45 @@ fn execute_media_command(
             }
         }
         MediaCommand::ToggleShuffle => {
-            let currently_on = session
-                .GetPlaybackInfo()
-                .and_then(|pb| pb.IsShuffleActive())
-                .and_then(|r| r.Value())
-                .unwrap_or(false);
-            if let Ok(op) = session.TryChangeShuffleActiveAsync(!currently_on) {
-                let _ = await_op(&op, SMTC_ASYNC_TIMEOUT);
+            let pb = session.GetPlaybackInfo().ok();
+            let next_shuffle = !read_shuffle_active(pb.as_ref());
+            match session.TryChangeShuffleActiveAsync(next_shuffle) {
+                Ok(op) => match await_op(&op, SMTC_ASYNC_TIMEOUT) {
+                    Ok(true) => poll_state_change = true,
+                    Ok(false) => {
+                        eprintln!("[media] ToggleShuffle({next_shuffle}) rejected by '{active_id}'");
+                    }
+                    Err(err) => {
+                        eprintln!("[media] ToggleShuffle({next_shuffle}) failed for '{active_id}': {err:#}");
+                    }
+                },
+                Err(err) => {
+                    eprintln!("[media] TryChangeShuffleActiveAsync failed for '{active_id}': {err:#}");
+                }
             }
         }
         MediaCommand::CycleRepeat => {
-            let current = session
-                .GetPlaybackInfo()
-                .and_then(|pb| pb.AutoRepeatMode())
-                .and_then(|r| r.Value())
-                .map(|m| match m {
-                    MediaPlaybackAutoRepeatMode::Track => RepeatMode::Track,
-                    MediaPlaybackAutoRepeatMode::List => RepeatMode::List,
-                    _ => RepeatMode::Off,
-                })
-                .unwrap_or(RepeatMode::Off);
-            let next_mode = match current.next() {
+            let pb = session.GetPlaybackInfo().ok();
+            let current = read_repeat_mode(pb.as_ref());
+            let next_repeat = current.next();
+            let next_mode = match next_repeat {
                 RepeatMode::List => MediaPlaybackAutoRepeatMode::List,
                 RepeatMode::Track => MediaPlaybackAutoRepeatMode::Track,
                 RepeatMode::Off => MediaPlaybackAutoRepeatMode::None,
             };
-            if let Ok(op) = session.TryChangeAutoRepeatModeAsync(next_mode) {
-                let _ = await_op(&op, SMTC_ASYNC_TIMEOUT);
+            match session.TryChangeAutoRepeatModeAsync(next_mode) {
+                Ok(op) => match await_op(&op, SMTC_ASYNC_TIMEOUT) {
+                    Ok(true) => poll_state_change = true,
+                    Ok(false) => {
+                        eprintln!("[media] CycleRepeat({next_repeat:?}) rejected by '{active_id}'");
+                    }
+                    Err(err) => {
+                        eprintln!("[media] CycleRepeat({next_repeat:?}) failed for '{active_id}': {err:#}");
+                    }
+                },
+                Err(err) => {
+                    eprintln!("[media] TryChangeAutoRepeatModeAsync failed for '{active_id}': {err:#}");
+                }
             }
         }
         MediaCommand::NextPlayer => {
@@ -1007,6 +1043,7 @@ fn execute_media_command(
         }
         MediaCommand::RefetchCover | MediaCommand::ResetPlayer => unreachable!(),
     }
+    poll_state_change
 }
 
 fn build_snapshot(
@@ -1181,21 +1218,8 @@ fn build_snapshot(
             .and_then(|c| c.IsRepeatEnabled().ok())
             .unwrap_or(false),
     };
-    let shuffle = pb_info
-        .as_ref()
-        .and_then(|pb| pb.IsShuffleActive().ok())
-        .and_then(|r| r.Value().ok())
-        .unwrap_or(false);
-    let repeat = pb_info
-        .as_ref()
-        .and_then(|pb| pb.AutoRepeatMode().ok())
-        .and_then(|r| r.Value().ok())
-        .map(|m| match m {
-            MediaPlaybackAutoRepeatMode::Track => RepeatMode::Track,
-            MediaPlaybackAutoRepeatMode::List => RepeatMode::List,
-            _ => RepeatMode::Off,
-        })
-        .unwrap_or(RepeatMode::Off);
+    let shuffle = read_shuffle_active(pb_info.as_ref());
+    let repeat = read_repeat_mode(pb_info.as_ref());
 
     // Artwork extraction & iTunes fallback.
     let now_secs = clock_start.elapsed().as_secs_f64();
@@ -1333,6 +1357,8 @@ fn build_snapshot(
         session_count: all_infos.len(),
         sessions: dedup_session_infos(&all_infos),
         caps,
+        can_shuffle: caps.shuffle,
+        can_repeat: caps.repeat,
         shuffle,
         repeat,
     })
@@ -1361,9 +1387,12 @@ fn media_worker(
     let mut session_guard: Option<SessionEventGuard> = None;
     let mut last_published: Option<MediaSnapshot> = None;
     let mut follow_up = false;
+    let mut state_poll_retries: u8 = 0;
 
     loop {
         let mut shutdown = false;
+        let mut cmd_requested_state_poll = false;
+        let prev_shuf_rep = last_published.as_ref().map(|s| (s.shuffle, s.repeat));
         while let Ok(msg) = cmd_rx.try_recv() {
             match msg {
                 WorkerCmd::Shutdown => {
@@ -1371,19 +1400,24 @@ fn media_worker(
                     break;
                 }
                 WorkerCmd::Command(cmd) => {
-                    execute_media_command(
+                    if execute_media_command(
                         cmd,
                         mgr_guard.as_ref().map(|g| &g.mgr),
                         &cache_dir,
                         &mut pref,
                         &artwork,
-                    );
+                    ) {
+                        cmd_requested_state_poll = true;
+                    }
                     follow_up = true;
                 }
             }
         }
         if shutdown {
             break;
+        }
+        if cmd_requested_state_poll {
+            state_poll_retries = 4;
         }
 
         if mgr_guard.is_none()
@@ -1421,6 +1455,14 @@ fn media_worker(
 
         let is_playing = snap.state == PlaybackState::Playing;
         let missing_duration = is_playing && snap.duration_ms == 0;
+        let cur_shuf_rep = (snap.shuffle, snap.repeat);
+        if state_poll_retries > 0 {
+            if prev_shuf_rep.is_some_and(|prev| prev != cur_shuf_rep) {
+                state_poll_retries = 0;
+            } else {
+                state_poll_retries = state_poll_retries.saturating_sub(1);
+            }
+        }
         if last_published.as_ref() != Some(&snap) {
             *shared.lock().unwrap_or_else(|e| e.into_inner()) = snap.clone();
             if events_tx.try_send(snap.clone()).is_ok() {
@@ -1438,7 +1480,9 @@ fn media_worker(
             let _ = gc_cover_cache(&cover_dir, active.as_deref(), SystemTime::now());
         }
 
-        let delay = if follow_up {
+        let delay = if state_poll_retries > 0 {
+            Duration::from_millis(100)
+        } else if follow_up {
             Duration::from_millis(150)
         } else if missing_duration {
             Duration::from_millis(500)

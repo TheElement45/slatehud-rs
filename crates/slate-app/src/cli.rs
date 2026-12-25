@@ -625,13 +625,15 @@ pub fn run_dump_media(ticks: u32) -> i32 {
             }
         );
         println!(
-            "State: {} | Timeline: {} / {} ({}%) | Shuffle={} Repeat={} | Caps(prev={},pp={},next={},seek={},shuf={},rep={})",
+            "State: {} | Timeline: {} / {} ({}%) | Shuffle={} (can_shuffle={}) Repeat={} (can_repeat={}) | Caps(prev={},pp={},next={},seek={},shuf={},rep={})",
             snap.state.as_str(),
             format_duration_ms(snap.position_ms),
             format_duration_ms(snap.duration_ms),
             snap.progress_pct,
             snap.shuffle,
+            snap.can_shuffle,
             snap.repeat.as_str(),
+            snap.can_repeat,
             snap.caps.previous,
             snap.caps.play_pause,
             snap.caps.next,

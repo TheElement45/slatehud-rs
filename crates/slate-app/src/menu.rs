@@ -162,7 +162,11 @@ impl Render for ContextMenuView {
                                 let close = Rc::clone(&close);
                                 cx.defer(move |cx| {
                                     close(cx);
-                                    cb(cx);
+                                    // Run action on a subsequent defer turn so `remove_window()`
+                                    // finishes tearing down the popup HWND first.
+                                    cx.defer(move |cx| {
+                                        cb(cx);
+                                    });
                                 });
                             })
                             .child(

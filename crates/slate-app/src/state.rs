@@ -42,6 +42,7 @@ pub enum WorkerCommand {
     UpdateConfig(Config),
     RefreshWan,
     ResetUsage(UsageScope, UsageResetKind),
+    FlushAndOpenCsv(PathBuf),
     CyclePowerMode,
     Shutdown,
 }
@@ -520,10 +521,19 @@ impl AppState {
     }
 
     pub fn open_csv_log(&self, path: PathBuf) {
-        if !path.exists() {
-            let _ = fs::write(&path, b"");
+        if self
+            .worker_tx
+            .try_send(WorkerCommand::FlushAndOpenCsv(path.clone()))
+            .is_err()
+        {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if !path.exists() {
+                let _ = fs::write(&path, b"");
+            }
+            let _ = launch_app_or_uri(&path.to_string_lossy(), None, None);
         }
-        let _ = launch_app_or_uri(&path.to_string_lossy(), None, None);
     }
 
     /// Updates decaying auto-scale traffic peaks smoothly across ticks (0.94/s gentle decay).

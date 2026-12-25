@@ -682,18 +682,130 @@ pub fn pill_badge(
         .child(label.into())
 }
 
+pub const TOOLTIP_MAX_LINE_CHARS: usize = 42;
+
+fn push_wrapped_token(
+    word: &str,
+    limit: usize,
+    indent: &str,
+    current: &mut String,
+    current_len: &mut usize,
+    out: &mut Vec<String>,
+) {
+    let word_len = word.chars().count();
+    let indent_chars = indent.chars().count();
+    if current.is_empty() {
+        if indent_chars > 0 && indent_chars + word_len <= limit {
+            current.push_str(indent);
+            current.push_str(word);
+            *current_len = indent_chars + word_len;
+            return;
+        }
+        if word_len <= limit {
+            current.push_str(word);
+            *current_len = word_len;
+            return;
+        }
+        let chars: Vec<char> = word.chars().collect();
+        let mut start = 0usize;
+        if indent_chars > 0 && indent_chars < limit {
+            let first_len = limit - indent_chars;
+            let first: String = chars[..first_len.min(chars.len())].iter().collect();
+            out.push(format!("{indent}{first}"));
+            start = first_len.min(chars.len());
+        }
+        while start < chars.len() {
+            let end = (start + limit).min(chars.len());
+            let piece: String = chars[start..end].iter().collect();
+            if end == chars.len() {
+                *current = piece;
+                *current_len = end - start;
+            } else {
+                out.push(piece);
+            }
+            start = end;
+        }
+        return;
+    }
+
+    if *current_len + 1 + word_len <= limit {
+        current.push(' ');
+        current.push_str(word);
+        *current_len += 1 + word_len;
+        return;
+    }
+
+    out.push(std::mem::take(current));
+    *current_len = 0;
+    if word_len <= limit {
+        current.push_str(word);
+        *current_len = word_len;
+    } else {
+        let chars: Vec<char> = word.chars().collect();
+        let mut start = 0usize;
+        while start < chars.len() {
+            let end = (start + limit).min(chars.len());
+            let piece: String = chars[start..end].iter().collect();
+            if end == chars.len() {
+                *current = piece;
+                *current_len = end - start;
+            } else {
+                out.push(piece);
+            }
+            start = end;
+        }
+    }
+}
+
+/// Pre-wraps tooltip text so every visual line renders with `whitespace_nowrap()`
+/// and explicit height, preventing Taffy `MinContent` single-line height collisions.
+pub fn wrap_tooltip_lines(text: &str, max_chars: usize) -> Vec<String> {
+    let limit = max_chars.max(1);
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end();
+        if line.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        if line.chars().count() <= limit {
+            out.push(line.to_string());
+            continue;
+        }
+
+        let trimmed_start = line.trim_start();
+        let indent_raw = &line[..line.len() - trimmed_start.len()];
+        let indent = if indent_raw.chars().count() <= 6 {
+            indent_raw
+        } else {
+            ""
+        };
+
+        let mut current = String::new();
+        let mut current_len = 0usize;
+        for (idx, word) in trimmed_start.split_whitespace().enumerate() {
+            let word_indent = if idx == 0 { indent } else { "" };
+            push_wrapped_token(word, limit, word_indent, &mut current, &mut current_len, &mut out);
+        }
+        if !current.is_empty() {
+            out.push(current);
+        }
+    }
+    out
+}
+
 /// Shared tooltip view styled to match the active SlateHUD theme.
 pub struct TextTooltip {
-    text: String,
+    lines: Vec<String>,
     colors: ThemeColors,
 }
 
 impl TextTooltip {
     pub fn factory(text: impl Into<String>, colors: ThemeColors) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-        let text = text.into();
+        let lines = wrap_tooltip_lines(&text.into(), TOOLTIP_MAX_LINE_CHARS);
         move |_window, cx| {
-            let text = text.clone();
-            cx.new(|_| Self { text, colors }).into()
+            let lines = lines.clone();
+            cx.new(|_| Self { lines, colors }).into()
         }
     }
 }
@@ -712,18 +824,17 @@ impl Render for TextTooltip {
             .border_color(self.colors.card_stroke)
             .font_family(FONT_TEXT)
             .text_size(px(11.0))
-            .line_height(px(15.0))
+            .line_height(px(16.0))
             .text_color(self.colors.text)
-            .max_w(px(260.0))
-            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .children(self.text.lines().map(|line| {
+            .children(self.lines.iter().map(|line| {
                 div()
-                    .whitespace_normal()
-                    .line_height(px(15.0))
-                    .child(line.to_string())
+                    .whitespace_nowrap()
+                    .line_height(px(16.0))
+                    .min_h(px(16.0))
+                    .child(line.clone())
             }))
     }
 }
@@ -803,5 +914,51 @@ mod tests {
         assert!(max.muted.a >= high.muted.a);
         // Daylight input surface is soft cool tint, not solid pure white (1.0, 1.0, 1.0).
         assert!(glass_preset.input_fill.l < 0.96);
+    }
+
+    #[test]
+    fn tooltip_wraps_long_lines_ipv6_and_keeps_short_lines() {
+        let audio_tip = "Output: Headphones (CX31993+MAX97220 HiFiAudio)\nClick: switch output device\nMiddle-click: mute / unmute";
+        let wrapped = wrap_tooltip_lines(audio_tip, TOOLTIP_MAX_LINE_CHARS);
+        assert_eq!(
+            wrapped,
+            vec![
+                "Output: Headphones (CX31993+MAX97220",
+                "HiFiAudio)",
+                "Click: switch output device",
+                "Middle-click: mute / unmute",
+            ]
+        );
+        assert!(wrapped.iter().all(|l| l.chars().count() <= TOOLTIP_MAX_LINE_CHARS));
+
+        let ipv6_short_indented = "Active DNS:\n  2606:4700:4700::1111\n  2001:4860:4860:0000:0000:0000:0000:8888";
+        let ipv6_wrapped = wrap_tooltip_lines(ipv6_short_indented, TOOLTIP_MAX_LINE_CHARS);
+        assert_eq!(
+            ipv6_wrapped,
+            vec![
+                "Active DNS:",
+                "  2606:4700:4700::1111",
+                "  2001:4860:4860:0000:0000:0000:0000:8888",
+            ]
+        );
+
+        let ipv6_unbroken = "DNS: 2001:0db8:85a3:0000:0000:8a2e:0370:7334,2606:4700:4700:0000:0000:0000:0000:1111";
+        let broken = wrap_tooltip_lines(ipv6_unbroken, TOOLTIP_MAX_LINE_CHARS);
+        assert_eq!(broken.len(), 3);
+        assert_eq!(broken[0], "DNS:");
+        assert!(broken.iter().all(|l| l.chars().count() <= TOOLTIP_MAX_LINE_CHARS));
+        assert_eq!(
+            format!("{}{}", broken[1], broken[2]),
+            "2001:0db8:85a3:0000:0000:8a2e:0370:7334,2606:4700:4700:0000:0000:0000:0000:1111"
+        );
+
+        assert_eq!(
+            wrap_tooltip_lines("Open This PC", TOOLTIP_MAX_LINE_CHARS),
+            vec!["Open This PC"]
+        );
+        assert_eq!(
+            wrap_tooltip_lines("Line 1\n\nLine 3", TOOLTIP_MAX_LINE_CHARS),
+            vec!["Line 1", "", "Line 3"]
+        );
     }
 }
