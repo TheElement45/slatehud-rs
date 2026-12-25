@@ -26,14 +26,15 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Registry::{
     HKEY, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
-    RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{
     GPS_DEFAULT, IPropertyStore, SHGetPropertyStoreFromParsingName,
 };
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_PublicDesktop, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
-    SLGP_RAWPATH, ShellLink,
+    FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_PublicDesktop,
+    IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath, SLGP_RAWPATH, ShellLink,
 };
 use windows::core::{GUID, HSTRING, Interface as _, PCWSTR};
 
@@ -196,6 +197,22 @@ pub fn default_public_desktop_dir() -> Option<PathBuf> {
     known_folder_path(&FOLDERID_PublicDesktop)
 }
 
+/// Resolves the current user's Start Menu Programs folder (`FOLDERID_Programs`).
+pub fn default_user_start_menu_programs_dir() -> Option<PathBuf> {
+    known_folder_path(&FOLDERID_Programs).or_else(|| {
+        std::env::var_os("APPDATA")
+            .map(|p| PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs"))
+    })
+}
+
+/// Resolves the shared All Users Start Menu Programs folder (`FOLDERID_CommonPrograms`).
+pub fn default_common_start_menu_programs_dir() -> Option<PathBuf> {
+    known_folder_path(&FOLDERID_CommonPrograms).or_else(|| {
+        std::env::var_os("ProgramData")
+            .map(|p| PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs"))
+    })
+}
+
 fn known_folder_path(folder_id: &GUID) -> Option<PathBuf> {
     // SAFETY: returned PWSTR is freed immediately via `OwnedCoTaskMem`.
     let pwstr = unsafe { SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None) }.ok()?;
@@ -216,6 +233,46 @@ pub fn file_mtime_dotnet_ticks(path: &Path) -> i64 {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| (d.as_nanos() / 100) as i64 + DOTNET_TICKS_UNIX_OFFSET)
         .unwrap_or(0)
+}
+
+/// Enumerates direct child subkey names under `root\subkey` (empty if key is missing/unreadable).
+pub(crate) fn list_reg_subkeys(root: HKEY, subkey: &str) -> Vec<String> {
+    let sub_w = HSTRING::from(subkey);
+    let mut hkey = HKEY::default();
+    // SAFETY: `hkey` is wrapped in `OwnedHKey` when open succeeds.
+    if unsafe { RegOpenKeyExW(root, &sub_w, Some(0), KEY_READ, &mut hkey) } != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let key = OwnedHKey(hkey);
+    let mut out = Vec::new();
+    let mut buf = [0u16; 260];
+    let mut index = 0u32;
+    loop {
+        let mut name_len = buf.len() as u32;
+        // SAFETY: `buf` is valid for `name_len` UTF-16 code units; optional output pointers are `None`.
+        let status = unsafe {
+            RegEnumKeyExW(
+                key.0,
+                index,
+                Some(windows::core::PWSTR(buf.as_mut_ptr())),
+                &mut name_len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            break;
+        }
+        let len = (name_len as usize).min(buf.len());
+        let name = String::from_utf16_lossy(&buf[..len]);
+        if !name.is_empty() {
+            out.push(name);
+        }
+        index += 1;
+    }
+    out
 }
 
 /// Reads a `REG_SZ` or `REG_EXPAND_SZ` string value safely.

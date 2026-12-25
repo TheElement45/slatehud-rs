@@ -43,14 +43,15 @@ pub use instance::{
     start_menu_shortcut_path,
 };
 pub use launcher::{
-    launch_app_or_uri, open_folder, pick_config_export_json, pick_config_import_json,
-    pick_game_target_exe, reveal_in_explorer,
+    launch_app_or_uri, open_folder, pick_app_target, pick_config_export_json,
+    pick_config_import_json, pick_game_target_exe, pick_manual_game_target, reveal_in_explorer,
 };
 pub use media::MediaEngine;
 pub use network::{NetworkMonitor, icmp_ping_ipv4};
 pub use scanners::{
     AppScanOptions, AppScanReport, GameScanOptions, GameScanReport, LegacyScanSettings,
-    LnkShortcutInfo, apply_desktop_tidy, default_desktop_dir, default_public_desktop_dir,
+    LnkShortcutInfo, apply_desktop_tidy, default_common_start_menu_programs_dir,
+    default_desktop_dir, default_public_desktop_dir, default_user_start_menu_programs_dir,
     read_legacy_scan_settings, read_lnk_shortcut, reapply_desktop_tidy_on_startup,
     rollback_copied_shortcuts, scan_apps, scan_games,
 };

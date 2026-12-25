@@ -4,6 +4,32 @@ All notable changes to **SlateHUD (`slatehud-rs`)** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-25
+
+### Added
+- **Apps Hub `Auto` Start Menu discovery & `AppsSourceMode`:** Automatically falls back to recursive Start Menu Programs discovery (`Auto`) when `Desktop\Apps` is empty and no `Shortcuts.csv` exists, plus explicit `AppsFolder` / `Both` modes and noise filtering.
+- **Native `+ Add App` & `apps-manual.json`:** Off-thread `IFileOpenDialog` picker (`pick_app_target` with `FOS_NODEREFERENCELINKS`), `%LOCALAPPDATA%\SlateHUD\Data\apps-manual.json` persistence, header `+ Add` button, and right-click **Remove app** (`cx.defer`-safe).
+- **Native `+ Add Game` & `games-manual.json`:** Off-thread `IFileOpenDialog` picker (`pick_manual_game_target` with `FOS_NODEREFERENCELINKS`), `%LOCALAPPDATA%\SlateHUD\Data\games-manual.json` persistence, `GameRecord::is_manual`, header `+ Add` button beside `SCAN`, and right-click **Remove game** (`cx.defer`-safe).
+- **Native scanners for 5 major game launchers** (zero new crates, pure-Rust parsers, fault-isolated per source):
+  - **Riot Games (`riot:<product>`):** `RiotClientInstalls.json` + `HKCU\...\Uninstall\Riot Game *` launching via `RiotClientServices.exe --launch-product=<p> --launch-patchline=<pl>` (or direct client exe if patchline is unknown).
+  - **GOG Galaxy (`gog:<id>`):** `HKLM\SOFTWARE\WOW6432Node\GOG.com\Games\*` with exe/path validation.
+  - **Ubisoft Connect (`ubisoft:<id>`):** `HKLM\SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs\*` paired with `Uplay Install <id>` metadata and `uplay://launch/<id>/0`.
+  - **Battle.net (`battlenet:<slug>`):** Blizzard uninstall `--uid` scanning (excluding the Battle.net client) with `battlenet://<product_code>` URI mapping and client/exe fallback.
+  - **Xbox / Microsoft Store (`xbox:<id>`):** Pure-Rust `Content\MicrosoftGame.config` parser (with `ms-resource:` folder-name fallback) across non-excluded fixed drives, resolving `shell:AppsFolder\<PFN>!<ExecId>` via AppModel Repository packages or falling back to the direct exe.
+- **Dynamic Platform Rail:** Expands launcher detection to Steam, Epic, Riot, GOG, Ubisoft, Battle.net, Xbox, HoYoPlay, XXMI, Discord, and Open Games Folder, showing **only** installed/available launchers and wrapping cleanly beyond 8 icons.
+
+### Changed
+- Bumped `GAME_CATALOG_VERSION` to `3` so existing installs automatically discover newly supported launchers and refresh the dynamic platform rail on first launch.
+- `merge_game_sources` deduplicates `Standalone` folder installs against available launcher-managed installs (keeping launcher records canonical) and merges `games-manual.json` without duplicates.
+- Updated `run_scan_games` (`--scan-games`) to report counts across all new `GameSourceKind` variants.
+
+### Fixed
+- Extracted UWP `explorer.exe shell:AppsFolder\...` icon arguments for Start Menu app shortcuts.
+- Preserved `presentation_override = true` for saved game category overrides across rescans and unrelated preference edits.
+- Isolated individual malformed Steam `appmanifest_*.acf` files so healthy Steam games continue scanning.
+- Added `DiscordPTB` / `DiscordCanary` fallbacks for Discord icon discovery and checked `C:\Program Files\HoYoPlay\launcher.exe` plus extra game roots.
+- Sanitized embedded pipes and newlines in `format_game_override_rule` so `Games/Overrides.txt` rules remain valid.
+
 ## [1.2.0] - 2026-12-25
 
 ### Added

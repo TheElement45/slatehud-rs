@@ -65,6 +65,8 @@ enum ShellEvent {
     ConfigReloaded(Config),
     DnsFeedback(String),
     ConfigDialog(ConfigDialogResult),
+    AppPicked(Result<Option<std::path::PathBuf>, String>),
+    ManualGamePicked(Result<Option<std::path::PathBuf>, String>),
 }
 
 fn extract_win32_hwnd(window: &Window) -> Option<isize> {
@@ -439,12 +441,16 @@ pub fn run_shell(debug_desktop: bool) {
     let (cfg_tx, cfg_rx) = bounded::<Config>(8);
     let (dns_fb_tx, dns_fb_rx) = bounded::<String>(8);
     let (config_dialog_tx, config_dialog_rx) = bounded::<ConfigDialogResult>(4);
+    let (app_pick_tx, app_pick_rx) = bounded::<Result<Option<std::path::PathBuf>, String>>(4);
+    let (game_pick_tx, game_pick_rx) = bounded::<Result<Option<std::path::PathBuf>, String>>(4);
     let (apps_scan_tx, apps_scan_rx) = bounded::<AppScanReport>(4);
     let (games_scan_tx, games_scan_rx) = bounded::<GameScanReport>(4);
 
     let telemetry_poll_ms_atomic = Arc::new(AtomicU32::new(cfg.telemetry_poll_ms));
     let slow_poll_on_battery_atomic = Arc::new(AtomicBool::new(cfg.slow_poll_on_battery));
     let config_dialog_open = Arc::new(AtomicBool::new(false));
+    let app_dialog_open = Arc::new(AtomicBool::new(false));
+    let game_dialog_open = Arc::new(AtomicBool::new(false));
 
     let worker_handle = {
         let cfg_clone = cfg.clone();
@@ -558,6 +564,14 @@ pub fn run_shell(debug_desktop: bool) {
                         Ok(r) => ShellEvent::ConfigDialog(r),
                         Err(_) => break,
                     },
+                    recv(app_pick_rx) -> msg => match msg {
+                        Ok(r) => ShellEvent::AppPicked(r),
+                        Err(_) => break,
+                    },
+                    recv(game_pick_rx) -> msg => match msg {
+                        Ok(r) => ShellEvent::ManualGamePicked(r),
+                        Err(_) => break,
+                    },
                 };
                 if bridge_tx.send_blocking(ev).is_err() {
                     break;
@@ -616,6 +630,8 @@ pub fn run_shell(debug_desktop: bool) {
                 dns_status_note: None,
                 config_backup_status: None,
                 config_dialog_open: Arc::clone(&config_dialog_open),
+                app_dialog_open: Arc::clone(&app_dialog_open),
+                game_dialog_open: Arc::clone(&game_dialog_open),
                 telemetry_poll_ms_atomic: Arc::clone(&telemetry_poll_ms_atomic),
                 slow_poll_on_battery_atomic: Arc::clone(&slow_poll_on_battery_atomic),
                 media: initial_media,
@@ -638,6 +654,8 @@ pub fn run_shell(debug_desktop: bool) {
                 worker_tx: worker_tx.clone(),
                 dns_feedback_tx: dns_fb_tx.clone(),
                 config_dialog_tx: config_dialog_tx.clone(),
+                app_pick_tx: app_pick_tx.clone(),
+                game_pick_tx: game_pick_tx.clone(),
                 apps_scan_tx: apps_scan_tx.clone(),
                 games_scan_tx: games_scan_tx.clone(),
                 tray: Rc::clone(&tray),
@@ -1067,6 +1085,7 @@ pub fn run_shell(debug_desktop: bool) {
                                     s.apps_scanning = false;
                                     if !report.apps.is_empty() || report.warnings.is_empty() {
                                         s.apps_catalog.version = APP_CATALOG_VERSION;
+                                        s.apps_catalog.shortcut_folder = report.shortcut_folder;
                                         s.apps_catalog.apps = report.apps;
                                         s.apps_catalog.warnings = report.warnings.len();
                                     }
@@ -1273,6 +1292,36 @@ pub fn run_shell(debug_desktop: bool) {
                                         Some((format!("{verb} dialog failed: {err}"), true));
                                     notify_settings(&st, cx);
                                 }
+                            });
+                        }
+                        ShellEvent::AppPicked(res) => {
+                            let st = Rc::clone(&state_ev);
+                            cx.update(|cx| {
+                                match res {
+                                    Ok(Some(path)) => {
+                                        st.borrow_mut().add_manual_app_from_path(path);
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        eprintln!("[apps] app picker failed: {err}");
+                                    }
+                                }
+                                notify_card(&st, CardId::Apps, cx);
+                            });
+                        }
+                        ShellEvent::ManualGamePicked(res) => {
+                            let st = Rc::clone(&state_ev);
+                            cx.update(|cx| {
+                                match res {
+                                    Ok(Some(path)) => {
+                                        st.borrow_mut().add_manual_game_from_path(path);
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        eprintln!("[games] game picker failed: {err}");
+                                    }
+                                }
+                                notify_card(&st, CardId::Games, cx);
                             });
                         }
                         ShellEvent::DnsFeedback(msg) => {

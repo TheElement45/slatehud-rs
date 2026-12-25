@@ -16,6 +16,7 @@ use crate::migrate::AppPrefEntry;
 pub const APP_MAX_FAVORITES: usize = 8;
 pub const APP_CATALOG_VERSION: u32 = 2;
 pub const APP_ICON_CACHE_VERSION: &str = "v2";
+pub const MANUAL_APPS_SCHEMA_VERSION: u32 = 1;
 
 /// Unix-epoch to .NET `DateTime.Ticks` offset (100-ns ticks between 0001-01-01 and 1970-01-01).
 pub const DOTNET_TICKS_UNIX_OFFSET: i64 = 621_355_968_000_000_000;
@@ -92,6 +93,136 @@ pub struct AppEntry {
     pub icon_is_fallback: bool,
     pub secondary_path: Option<PathBuf>,
     pub secondary_label: String,
+    #[serde(default)]
+    pub is_manual: bool,
+}
+
+/// User-added manual app entry persisted in `%LOCALAPPDATA%\SlateHUD\Data\apps-manual.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualAppEntry {
+    pub key: String,
+    pub name: String,
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<AppCategory>,
+}
+
+impl ManualAppEntry {
+    /// Constructs a manual app entry from a picked `.exe`, `.lnk`, or `.url` path.
+    pub fn from_path(path: PathBuf) -> Self {
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let key = manual_app_key(&path);
+        Self {
+            key,
+            name,
+            path,
+            category: None,
+        }
+    }
+}
+
+/// Persisted `apps-manual.json` document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualAppsFile {
+    pub version: u32,
+    #[serde(default)]
+    pub apps: Vec<ManualAppEntry>,
+}
+
+/// Default `%LOCALAPPDATA%\SlateHUD\Data\apps-manual.json` path.
+pub fn default_manual_apps_path() -> PathBuf {
+    crate::notes::default_data_dir().join("apps-manual.json")
+}
+
+/// Normalizes a Windows file path string for case-insensitive deduplication.
+pub fn normalize_app_target_key(path: &Path) -> String {
+    normalize_dir_key(path)
+}
+
+/// Deterministic SHA-256 identity key for a manual app entry (collision-free with `.lnk` stems).
+pub fn manual_app_key(path: &Path) -> String {
+    sha256_hex(format!("manual|{}", normalize_app_target_key(path)).as_bytes())
+}
+
+/// Deduplicates manual entries in place by normalized path (first entry wins).
+pub fn dedup_manual_apps(entries: &mut Vec<ManualAppEntry>) {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    entries.retain(|e| {
+        let raw = e.path.to_string_lossy();
+        if raw.trim().is_empty() {
+            return false;
+        }
+        seen.insert(normalize_app_target_key(&e.path))
+    });
+}
+
+/// Inserts `entry` into `entries` if no entry already shares its normalized path.
+/// Returns `true` when newly added, `false` when deduplicated.
+pub fn upsert_manual_app(entries: &mut Vec<ManualAppEntry>, mut entry: ManualAppEntry) -> bool {
+    let norm = normalize_app_target_key(&entry.path);
+    if norm.is_empty() {
+        return false;
+    }
+    if entries
+        .iter()
+        .any(|existing| normalize_app_target_key(&existing.path) == norm)
+    {
+        return false;
+    }
+    if entry.key.trim().is_empty() {
+        entry.key = manual_app_key(&entry.path);
+    }
+    entries.push(entry);
+    true
+}
+
+/// Removes the manual app entry matching `key`. Returns `true` if one was removed.
+pub fn remove_manual_app(entries: &mut Vec<ManualAppEntry>, key: &str) -> bool {
+    let before = entries.len();
+    entries.retain(|e| e.key != key);
+    entries.len() != before
+}
+
+/// Reads and deduplicates `apps-manual.json`; returns an empty list if missing.
+pub fn load_manual_apps(path: &Path) -> Result<Vec<ManualAppEntry>> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut file: ManualAppsFile = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parsing {}", path.display()))?;
+    for entry in &mut file.apps {
+        if entry.key.trim().is_empty() {
+            entry.key = manual_app_key(&entry.path);
+        }
+    }
+    dedup_manual_apps(&mut file.apps);
+    Ok(file.apps)
+}
+
+/// Deduplicates and atomically writes `apps-manual.json`.
+pub fn save_manual_apps(path: &Path, entries: &[ManualAppEntry]) -> Result<()> {
+    let mut deduped = entries.to_vec();
+    dedup_manual_apps(&mut deduped);
+    let doc = ManualAppsFile {
+        version: MANUAL_APPS_SCHEMA_VERSION,
+        apps: deduped,
+    };
+    let bytes = serde_json::to_vec_pretty(&doc).context("serializing apps-manual.json")?;
+    write_bytes_atomic(path, &bytes)
 }
 
 /// Persisted Apps Hub catalog (`%LOCALAPPDATA%\SlateHUD\Data\apps-catalog.json`).
@@ -291,6 +422,98 @@ pub fn is_app_noise_name(base_name: &str) -> bool {
             rest.is_empty() || !rest.chars().next().is_some_and(is_word_char)
         })
     })
+}
+
+/// Returns `true` if a Start Menu subfolder contains background/admin/help items rather than apps.
+pub fn is_excluded_start_menu_subdir(dir_name: &str) -> bool {
+    let lower = dir_name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "startup" | "administrative tools" | "accessibility" | "maintenance"
+    )
+}
+
+/// Additional noise filter applied strictly to recursive Start Menu Programs discovery.
+/// Reuses `is_app_noise_name` and `is_app_game_launcher_name` and suppresses common doc/SDK/tool
+/// clutter while keeping real tools (such as `Revo Uninstaller` and `Visual Studio Code`).
+pub fn is_start_menu_noise_name(base_name: &str, rel_dir: &str) -> bool {
+    if is_app_noise_name(base_name) || is_app_game_launcher_name(base_name) {
+        return true;
+    }
+    let lower = base_name.trim().to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "license",
+        "changelog",
+        "release notes",
+        "documentation",
+        "manual",
+        "user guide",
+        "reference",
+        "faq",
+        "visit ",
+        "check for updates",
+        "update ",
+        "report a bug",
+        "feedback",
+        "remove ",
+        "repair ",
+        "modify ",
+        "configure ",
+        "register ",
+        "activate ",
+        "developer command prompt",
+        "developer powershell",
+        "command prompt for vs",
+        "x64 native tools",
+        "x86 native tools",
+        "x64_x86 cross tools",
+        "x86_x64 cross tools",
+        "debuggable package manager",
+        "windows software development kit",
+    ];
+    if PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    const TOKENS: &[&str] = &[
+        "documentation",
+        "release notes",
+        "changelog",
+        "user guide",
+        "troubleshooting",
+        "uninstall ",
+        " (debug)",
+    ];
+    if TOKENS.iter().any(|t| lower.contains(t)) {
+        return true;
+    }
+    if lower.ends_with(" documentation")
+        || lower.ends_with(" manual")
+        || lower.ends_with(" license")
+        || lower.ends_with(" faq")
+        || lower.ends_with(" website")
+        || lower.ends_with(" help")
+    {
+        return true;
+    }
+    // Skip Windows SDK / Redist tool folders under Start Menu.
+    let rel_lower = rel_dir.replace('/', "\\").to_ascii_lowercase();
+    rel_lower
+        .split('\\')
+        .any(|seg| is_excluded_start_menu_subdir(seg))
+}
+
+/// Extends `is_excluded_app_target_exe` with Windows help/script/installer hosts found in Start Menu.
+pub fn is_excluded_start_menu_target_exe(full_path: &str, xxmi_path: Option<&str>) -> bool {
+    if is_excluded_app_target_exe(full_path, xxmi_path) {
+        return true;
+    }
+    let normalized = full_path.replace('/', "\\");
+    let lower = normalized.to_ascii_lowercase();
+    let exe_name = lower.rsplit('\\').next().unwrap_or(&lower);
+    matches!(
+        exe_name,
+        "hh.exe" | "winhlp32.exe" | "msiexec.exe" | "rundll32.exe" | "wscript.exe" | "cscript.exe"
+    )
 }
 
 /// Platform game-launcher shortcut names excluded from Apps auto-import.
@@ -781,6 +1004,100 @@ pub fn build_app_entries(
     entries
 }
 
+/// Appends deduplicated Start Menu discoveries and manual app entries onto `entries`
+/// (giving existing `Desktop\Apps` entries higher precedence), applies `Preferences.txt`
+/// overrides, renumbers `id`/`catalog_index`, and re-enforces `APP_MAX_FAVORITES`.
+pub fn merge_extra_app_entries(
+    entries: &mut Vec<AppEntry>,
+    start_menu_links: &[(String, PathBuf)],
+    manual_entries: &[ManualAppEntry],
+    prefs: &[AppPrefEntry],
+) {
+    let pref_by_key: BTreeMap<String, &AppPrefEntry> = prefs
+        .iter()
+        .map(|p| (p.key.to_ascii_lowercase(), p))
+        .collect();
+
+    let mut seen_stems: BTreeSet<String> = entries
+        .iter()
+        .map(|e| e.name.to_ascii_lowercase())
+        .collect();
+    let mut seen_paths: BTreeSet<String> = entries
+        .iter()
+        .map(|e| normalize_app_target_key(&e.path))
+        .collect();
+
+    let mut sorted_sm: Vec<&(String, PathBuf)> = start_menu_links.iter().collect();
+    sorted_sm.sort_by(|(a, _), (b, _)| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+
+    for (name, path) in sorted_sm {
+        let stem_key = name.to_ascii_lowercase();
+        let path_key = normalize_app_target_key(path);
+        if seen_stems.contains(&stem_key) || seen_paths.contains(&path_key) {
+            continue;
+        }
+        seen_stems.insert(stem_key);
+        seen_paths.insert(path_key);
+        let category = categorize_app(name);
+        entries.push(make_app_entry(
+            entries.len(),
+            name,
+            name,
+            path.clone(),
+            category,
+            false,
+            None,
+            String::new(),
+            &pref_by_key,
+        ));
+    }
+
+    for manual in manual_entries {
+        let path_key = normalize_app_target_key(&manual.path);
+        if path_key.is_empty() || seen_paths.contains(&path_key) {
+            continue;
+        }
+        seen_paths.insert(path_key);
+        let key = if manual.key.trim().is_empty() {
+            manual_app_key(&manual.path)
+        } else {
+            manual.key.clone()
+        };
+        let default_cat = manual
+            .category
+            .unwrap_or_else(|| categorize_app(&manual.name));
+        let (favorite, category, hidden, rank) = if let Some(pref) = pref_by_key.get(&key.to_ascii_lowercase()) {
+            let cat = AppCategory::parse(&pref.category).unwrap_or(default_cat);
+            (pref.favorite, cat, pref.hidden, pref.rank)
+        } else {
+            (false, default_cat, false, 0)
+        };
+        entries.push(AppEntry {
+            id: format!("App{:02}", entries.len() + 1),
+            key,
+            name: manual.name.clone(),
+            label: manual.name.clone(),
+            path: manual.path.clone(),
+            category,
+            favorite,
+            rank,
+            hidden,
+            catalog_index: entries.len(),
+            icon_path: None,
+            icon_is_fallback: true,
+            secondary_path: None,
+            secondary_label: String::new(),
+            is_manual: true,
+        });
+    }
+
+    for (idx, entry) in entries.iter_mut().enumerate() {
+        entry.id = format!("App{:02}", idx + 1);
+        entry.catalog_index = idx;
+    }
+    enforce_app_favorite_cap(entries, APP_MAX_FAVORITES);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_app_entry(
     idx: usize,
@@ -815,6 +1132,7 @@ fn make_app_entry(
         icon_is_fallback: true,
         secondary_path,
         secondary_label,
+        is_manual: false,
     }
 }
 
@@ -968,5 +1286,123 @@ mod tests {
         assert!(parsed.icon_file.to_ascii_lowercase().contains("shell32.dll"));
         assert_eq!(parsed.icon_index, 3);
         assert!(is_eligible_app_url_target(&parsed.url));
+    }
+
+    #[test]
+    fn manual_app_entry_json_round_trip_dedup_and_remove() {
+        let path_a = PathBuf::from(r"C:\Tools\Everything.exe");
+        let path_a_dup = PathBuf::from(r"c:/tools/everything.exe");
+        let path_b = PathBuf::from(r"C:\Users\Test\Desktop\MyTool.lnk");
+
+        let mut list = Vec::new();
+        let entry_a = ManualAppEntry::from_path(path_a.clone());
+        assert_eq!(entry_a.name, "Everything");
+        assert!(upsert_manual_app(&mut list, entry_a.clone()));
+        // Case/slash-insensitive path deduplication.
+        assert!(!upsert_manual_app(
+            &mut list,
+            ManualAppEntry::from_path(path_a_dup)
+        ));
+        let entry_b = ManualAppEntry::from_path(path_b.clone());
+        assert!(upsert_manual_app(&mut list, entry_b.clone()));
+        assert_eq!(list.len(), 2);
+
+        let temp_file = std::env::temp_dir().join(format!(
+            "slatehud_manual_apps_test_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&temp_file);
+        save_manual_apps(&temp_file, &list).unwrap();
+
+        let loaded = load_manual_apps(&temp_file).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].key, entry_a.key);
+        assert_eq!(loaded[1].name, "MyTool");
+
+        // Removing by key leaves only the other entry.
+        let mut remaining = loaded;
+        assert!(remove_manual_app(&mut remaining, &entry_a.key));
+        assert!(!remove_manual_app(&mut remaining, "nonexistent"));
+        save_manual_apps(&temp_file, &remaining).unwrap();
+        let reloaded = load_manual_apps(&temp_file).unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].key, entry_b.key);
+
+        // Malformed JSON errors cleanly.
+        fs::write(&temp_file, b"{broken").unwrap();
+        assert!(load_manual_apps(&temp_file).is_err());
+        let _ = fs::remove_file(&temp_file);
+
+        // Missing file returns empty list.
+        let missing = std::env::temp_dir().join(format!(
+            "slatehud_manual_apps_missing_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&missing);
+        assert!(load_manual_apps(&missing).unwrap().is_empty());
+    }
+
+    #[test]
+    fn start_menu_noise_filters_and_merge_precedence() {
+        assert!(is_start_menu_noise_name("Uninstall Foo", ""));
+        assert!(is_start_menu_noise_name("Foo Documentation", "Foo"));
+        assert!(is_start_menu_noise_name("Release Notes", "Tool"));
+        assert!(is_start_menu_noise_name("Developer Command Prompt for VS", "Visual Studio 2022"));
+        assert!(is_start_menu_noise_name("x64 Native Tools Command Prompt", "Visual Studio 2022"));
+        assert!(is_start_menu_noise_name("Check for Updates", "App"));
+        assert!(is_start_menu_noise_name("License", "App"));
+        assert!(is_start_menu_noise_name("Helper App", "Startup"));
+        assert!(is_start_menu_noise_name("Steam", ""));
+        assert!(is_excluded_start_menu_subdir("Startup"));
+        assert!(is_excluded_start_menu_subdir("Administrative Tools"));
+        assert!(is_excluded_start_menu_target_exe(r"C:\Windows\hh.exe", None));
+        assert!(is_excluded_start_menu_target_exe(r"C:\Windows\System32\msiexec.exe", None));
+
+        // Real apps stay allowed.
+        assert!(!is_start_menu_noise_name("Revo Uninstaller", "Revo Uninstaller"));
+        assert!(!is_start_menu_noise_name("Visual Studio Code", "Visual Studio Code"));
+        assert!(!is_start_menu_noise_name("Git Bash", "Git"));
+        assert!(!is_start_menu_noise_name("Discord", "Discord Inc"));
+        assert!(!is_excluded_start_menu_target_exe(r"C:\Program Files\Git\git-bash.exe", None));
+
+        // Precedence: Desktop\Apps wins over Start Menu duplicates; manual entries keep flag & prefs.
+        let apps_dir = PathBuf::from(r"C:\Users\Test\Desktop\Apps");
+        let mut links = BTreeMap::new();
+        links.insert("Brave".to_string(), apps_dir.join("Brave.lnk"));
+        let mut entries = build_app_entries(&links, &[], &[], &apps_dir);
+
+        let sm_links = vec![
+            (
+                "Brave".to_string(),
+                PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Brave.lnk"),
+            ),
+            (
+                "Obsidian".to_string(),
+                PathBuf::from(r"C:\Users\Test\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Obsidian.lnk"),
+            ),
+        ];
+        let manual = ManualAppEntry::from_path(PathBuf::from(r"C:\Tools\Everything.exe"));
+        let prefs = vec![AppPrefEntry {
+            key: manual.key.clone(),
+            favorite: true,
+            category: "System".to_string(),
+            hidden: false,
+            rank: 1,
+        }];
+
+        merge_extra_app_entries(&mut entries, &sm_links, &[manual.clone()], &prefs);
+        assert_eq!(entries.len(), 3);
+        let brave = entries.iter().find(|e| e.name == "Brave").unwrap();
+        assert_eq!(brave.path, apps_dir.join("Brave.lnk"));
+        assert!(!brave.is_manual);
+        let obsidian = entries.iter().find(|e| e.name == "Obsidian").unwrap();
+        assert_eq!(obsidian.category, AppCategory::Productivity);
+        assert!(!obsidian.is_manual);
+        let everything = entries.iter().find(|e| e.name == "Everything").unwrap();
+        assert!(everything.is_manual);
+        assert!(everything.favorite);
+        assert_eq!(everything.category, AppCategory::System);
+        assert_eq!(entries[0].id, "App01");
+        assert_eq!(entries[2].id, "App03");
     }
 }

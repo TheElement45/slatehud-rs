@@ -1,7 +1,8 @@
 //! Game Hub domain logic: Steam VDF/ACF parsers, Epic v2 JSONL/catalog-cache (16 MiB cap)
-//! and v1 `.item` parsers, HoYoPlay 4-game matcher, standalone BFS exe heuristic scorer,
+//! and v1 `.item` parsers, Riot/GOG/Ubisoft/Battle.net/Xbox pure-Rust helpers, HoYoPlay 4-game
+//! matcher, standalone BFS exe heuristic scorer, manual games store (`games-manual.json`),
 //! dedup/merge, exact-ID + substring `Overrides.txt`, categorization & genre cache v3,
-//! platform rail entries (including Discord), and Favorites / Preferences / Recent MRU persistence.
+//! dynamic platform rail entries, and Favorites / Preferences / Recent MRU persistence.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -11,7 +12,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::apps::sha256_hex;
+use crate::apps::{normalize_dir_key, sha256_hex};
 use crate::config::write_bytes_atomic;
 use crate::media::percent_encode_query;
 use crate::migrate::{GameFavoriteEntry, GamePrefEntry};
@@ -19,7 +20,8 @@ use crate::migrate::{GameFavoriteEntry, GamePrefEntry};
 pub const EPIC_CATALOG_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 pub const GAME_DEFAULT_FAVORITE_LIMIT: usize = 8;
 pub const GAME_MAX_RECENT: usize = 4;
-pub const GAME_CATALOG_VERSION: u32 = 2;
+pub const GAME_CATALOG_VERSION: u32 = 3;
+pub const MANUAL_GAMES_SCHEMA_VERSION: u32 = 1;
 pub const GAME_ICON_CACHE_VERSION: &str = "v2";
 pub const GENRE_CACHE_VERSION: u32 = 3;
 pub const GENRE_TTL_CATEGORIZED_SECS: i64 = 30 * 86_400;
@@ -109,9 +111,15 @@ impl GameCategory {
 pub enum GameSourceKind {
     Steam,
     Epic,
+    Riot,
+    Gog,
+    Ubisoft,
+    BattleNet,
+    Xbox,
     HoYo,
     Standalone,
     Desktop,
+    Manual,
     Legacy,
 }
 
@@ -120,11 +128,31 @@ impl GameSourceKind {
         match self {
             Self::Steam => "Steam",
             Self::Epic => "Epic",
+            Self::Riot => "Riot",
+            Self::Gog => "GOG",
+            Self::Ubisoft => "Ubisoft",
+            Self::BattleNet => "Battle.net",
+            Self::Xbox => "Xbox",
             Self::HoYo => "HoYo",
             Self::Standalone => "Standalone",
             Self::Desktop => "Desktop",
+            Self::Manual => "Manual",
             Self::Legacy => "Legacy",
         }
+    }
+
+    pub const fn is_launcher_managed(self) -> bool {
+        matches!(
+            self,
+            Self::Steam
+                | Self::Epic
+                | Self::Riot
+                | Self::Gog
+                | Self::Ubisoft
+                | Self::BattleNet
+                | Self::Xbox
+                | Self::HoYo
+        )
     }
 }
 
@@ -152,11 +180,13 @@ pub struct GameRecord {
     pub hidden: bool,
     #[serde(default)]
     pub favorite: bool,
+    #[serde(default)]
+    pub is_manual: bool,
     pub icon_path: Option<PathBuf>,
     pub icon_is_fallback: bool,
 }
 
-/// Platform/utility rail entry (`Steam`, `Epic Games`, `HoYoPlay`, `XXMI Launcher`, `Discord`, `Open Games Folder`).
+/// Platform/utility rail entry (dynamically filtered to installed/available launchers).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformEntry {
     pub id: String,
@@ -167,6 +197,196 @@ pub struct PlatformEntry {
     pub icon_path: Option<PathBuf>,
     pub icon_is_fallback: bool,
     pub available: bool,
+}
+
+/// Filters platform rail entries to only those currently installed/available on disk.
+pub fn filter_available_platforms(platforms: Vec<PlatformEntry>) -> Vec<PlatformEntry> {
+    platforms.into_iter().filter(|p| p.available).collect()
+}
+
+/// User-added manual game entry persisted in `%LOCALAPPDATA%\SlateHUD\Data\games-manual.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualGameEntry {
+    pub id: String,
+    pub title: String,
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<GameCategory>,
+}
+
+impl ManualGameEntry {
+    /// Constructs a manual game entry from a picked `.exe`, `.lnk`, or `.url` path.
+    pub fn from_path(path: PathBuf) -> Self {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(clean_game_title)
+            .filter(|s| !s.is_empty());
+        let title = stem
+            .or_else(|| {
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let id = manual_game_id(&path);
+        Self {
+            id,
+            title,
+            path,
+            category: None,
+        }
+    }
+}
+
+/// Persisted `games-manual.json` document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualGamesFile {
+    pub version: u32,
+    #[serde(default)]
+    pub games: Vec<ManualGameEntry>,
+}
+
+/// Default `%LOCALAPPDATA%\SlateHUD\Data\games-manual.json` path.
+pub fn default_manual_games_path() -> PathBuf {
+    crate::notes::default_data_dir().join("games-manual.json")
+}
+
+/// Normalizes a Windows file path string for case-insensitive game deduplication.
+pub fn normalize_game_target_key(path: &Path) -> String {
+    normalize_dir_key(path)
+}
+
+/// Deterministic `manual:<sha256>` ID for a manually added game path.
+pub fn manual_game_id(path: &Path) -> String {
+    game_id("manual", &normalize_game_target_key(path))
+}
+
+/// Deduplicates manual game entries in place by normalized path (first entry wins).
+pub fn dedup_manual_games(entries: &mut Vec<ManualGameEntry>) {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    entries.retain(|e| {
+        if e.path.to_string_lossy().trim().is_empty() {
+            return false;
+        }
+        seen.insert(normalize_game_target_key(&e.path))
+    });
+}
+
+/// Inserts `entry` into `entries` if no entry already shares its normalized path.
+/// Returns `true` when newly added, `false` when deduplicated or empty.
+pub fn upsert_manual_game(entries: &mut Vec<ManualGameEntry>, mut entry: ManualGameEntry) -> bool {
+    let norm = normalize_game_target_key(&entry.path);
+    if norm.is_empty() {
+        return false;
+    }
+    if entries
+        .iter()
+        .any(|existing| normalize_game_target_key(&existing.path) == norm)
+    {
+        return false;
+    }
+    if entry.id.trim().is_empty() {
+        entry.id = manual_game_id(&entry.path);
+    }
+    entries.push(entry);
+    true
+}
+
+/// Removes the manual game entry matching `id` (case-insensitive). Returns `true` if removed.
+pub fn remove_manual_game(entries: &mut Vec<ManualGameEntry>, id: &str) -> bool {
+    let before = entries.len();
+    entries.retain(|e| !e.id.eq_ignore_ascii_case(id));
+    entries.len() != before
+}
+
+/// Reads and deduplicates `games-manual.json`; returns an empty list if missing.
+pub fn load_manual_games(path: &Path) -> Result<Vec<ManualGameEntry>> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut file: ManualGamesFile = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parsing {}", path.display()))?;
+    for entry in &mut file.games {
+        if entry.id.trim().is_empty() {
+            entry.id = manual_game_id(&entry.path);
+        }
+    }
+    dedup_manual_games(&mut file.games);
+    Ok(file.games)
+}
+
+/// Deduplicates and atomically writes `games-manual.json`.
+pub fn save_manual_games(path: &Path, entries: &[ManualGameEntry]) -> Result<()> {
+    let mut deduped = entries.to_vec();
+    dedup_manual_games(&mut deduped);
+    let doc = ManualGamesFile {
+        version: MANUAL_GAMES_SCHEMA_VERSION,
+        games: deduped,
+    };
+    let bytes = serde_json::to_vec_pretty(&doc).context("serializing games-manual.json")?;
+    write_bytes_atomic(path, &bytes)
+}
+
+/// Merges resolved manual game records into `games`, deduplicating against existing IDs,
+/// normalized paths, and aliases. Non-duplicate manual entries keep `is_manual = true`
+/// and are sorted with the rest of the catalog.
+pub fn merge_manual_game_entries(games: &mut Vec<GameRecord>, manual_games: Vec<GameRecord>) {
+    let mut seen_ids: BTreeSet<String> = games.iter().map(|g| g.id.to_ascii_lowercase()).collect();
+    let mut seen_targets: BTreeSet<String> = BTreeSet::new();
+    for g in games.iter() {
+        if !g.path.trim().is_empty() {
+            seen_targets.insert(normalize_game_target_key(Path::new(&g.path)));
+        }
+        for a in &g.aliases {
+            if !a.trim().is_empty() {
+                seen_targets.insert(normalize_game_target_key(Path::new(a)));
+            }
+        }
+    }
+
+    let mut added = false;
+    for mut rec in manual_games {
+        let id_key = rec.id.to_ascii_lowercase();
+        let path_key = normalize_game_target_key(Path::new(&rec.path));
+        if seen_ids.contains(&id_key)
+            || (!path_key.is_empty() && seen_targets.contains(&path_key))
+            || rec.aliases.iter().any(|a| {
+                let ak = normalize_game_target_key(Path::new(a));
+                !ak.is_empty() && seen_targets.contains(&ak)
+            })
+        {
+            continue;
+        }
+        rec.is_manual = true;
+        seen_ids.insert(id_key);
+        if !path_key.is_empty() {
+            seen_targets.insert(path_key);
+        }
+        for a in &rec.aliases {
+            let ak = normalize_game_target_key(Path::new(a));
+            if !ak.is_empty() {
+                seen_targets.insert(ak);
+            }
+        }
+        games.push(rec);
+        added = true;
+    }
+
+    if added {
+        games.sort_by(|a, b| {
+            a.category
+                .sort_order()
+                .cmp(&b.category.sort_order())
+                .then_with(|| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
 }
 
 /// Result of scanning a single source root (passed into `merge_game_sources`).
@@ -287,6 +507,13 @@ pub fn game_icon_cache_hash(
         format!("{GAME_ICON_CACHE_VERSION}|{source}|{icon_index}|{mtime_ticks}")
     };
     sha256_hex(key.as_bytes())
+}
+
+/// Returns `true` if `path` uses a `shell:AppsFolder\` launch target.
+pub fn is_shell_apps_folder(path: &str) -> bool {
+    path.trim()
+        .get(..17)
+        .is_some_and(|p| p.eq_ignore_ascii_case("shell:AppsFolder\\"))
 }
 
 /// Returns `true` if `path` uses a URI scheme (`scheme://...`).
@@ -445,8 +672,58 @@ fn looks_like_full_game_id(s: &str) -> bool {
     }
     matches!(
         prefix.to_ascii_lowercase().as_str(),
-        "steam" | "epic" | "hoyo" | "folder" | "shortcut" | "legacy" | "platform"
+        "steam"
+            | "epic"
+            | "riot"
+            | "gog"
+            | "ubisoft"
+            | "battlenet"
+            | "xbox"
+            | "hoyo"
+            | "folder"
+            | "shortcut"
+            | "manual"
+            | "legacy"
+            | "platform"
     )
+}
+
+/// Sanitizes a single field destined for pipe-delimited `Games/Overrides.txt`
+/// so embedded `|` or line breaks never corrupt field counts or inject lines.
+pub fn sanitize_override_field(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '\r' | '\n'))
+        .map(|c| if c == '|' { '-' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Formats an exact-ID `Games/Overrides.txt` line safely (6 pipe-delimited fields).
+pub fn format_game_override_rule(
+    game_id: &str,
+    title: &str,
+    category: GameCategory,
+    target_path: &str,
+    arguments: &str,
+    working_dir: &str,
+) -> String {
+    let clean_id = sanitize_override_field(game_id);
+    let clean_title = sanitize_override_field(title);
+    let clean_path = sanitize_override_field(target_path);
+    let clean_args = sanitize_override_field(arguments);
+    let clean_wd = sanitize_override_field(working_dir);
+    if clean_args.is_empty() {
+        format!(
+            "id:{clean_id} | {clean_title} | {} | {clean_path} | | {clean_wd}",
+            category.as_str()
+        )
+    } else {
+        format!(
+            "id:{clean_id} | {clean_title} | {} | {clean_path} | {clean_args} | {clean_wd}",
+            category.as_str()
+        )
+    }
 }
 
 /// Parses `Games/Overrides.txt` supporting both:
@@ -994,6 +1271,540 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 // ---------------------------------------------------------------------------
+// Riot Games, Battle.net & Xbox / Microsoft Store pure-Rust parsers
+// ---------------------------------------------------------------------------
+
+/// Parsed `%ProgramData%\Riot Games\RiotClientInstalls.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RiotClientInstalls {
+    pub rc_default: Option<String>,
+    pub rc_live: Option<String>,
+    pub associated_clients: Vec<String>,
+}
+
+impl RiotClientInstalls {
+    /// Returns the preferred `RiotClientServices.exe` path (`rc_default`, then `rc_live`).
+    pub fn preferred_client_exe(&self) -> Option<&str> {
+        self.rc_default
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.rc_live.as_deref().filter(|s| !s.trim().is_empty()))
+    }
+}
+
+/// Parses `%ProgramData%\Riot Games\RiotClientInstalls.json`.
+pub fn parse_riot_client_installs_json(bytes: &[u8]) -> Result<RiotClientInstalls> {
+    let text = std::str::from_utf8(bytes).context("RiotClientInstalls.json is not valid UTF-8")?;
+    let root: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .context("parsing RiotClientInstalls.json")?;
+    let rc_default = root
+        .get("rc_default")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let rc_live = root
+        .get("rc_live")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let associated_clients = root
+        .get("associated_client")
+        .and_then(Value::as_object)
+        .map(|obj| obj.keys().cloned().collect())
+        .unwrap_or_default();
+    Ok(RiotClientInstalls {
+        rc_default,
+        rc_live,
+        associated_clients,
+    })
+}
+
+/// Extracted Riot product identity from an uninstall key or `UninstallString`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RiotProductInfo {
+    pub id: String,
+    pub product: String,
+    pub patchline: Option<String>,
+}
+
+fn extract_cli_flag_value(input: &str, flag: &str) -> Option<String> {
+    let lower = input.to_ascii_lowercase();
+    let flag_lower = flag.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(&flag_lower) {
+        let pos = cursor + rel;
+        let left_ok = pos == 0 || input.as_bytes()[pos - 1].is_ascii_whitespace() || input.as_bytes()[pos - 1] == b'"';
+        let after_pos = pos + flag.len();
+        if left_ok && let Some(rest) = input.get(after_pos..) {
+            let trimmed = rest.trim_start();
+            let val_slice = if let Some(after_eq) = trimmed.strip_prefix('=') {
+                after_eq
+            } else if after_pos < input.len() && input.as_bytes()[after_pos].is_ascii_whitespace() {
+                trimmed
+            } else {
+                cursor = after_pos;
+                continue;
+            };
+            let val = if let Some(quoted) = val_slice.strip_prefix('"') {
+                quoted.split_once('"').map(|(v, _)| v).unwrap_or(quoted)
+            } else {
+                val_slice
+                    .split(|c: char| c.is_ascii_whitespace() || c == '"')
+                    .next()
+                    .unwrap_or("")
+            };
+            let clean = val.trim();
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+        cursor = after_pos;
+    }
+    None
+}
+
+/// Extracts `(product, patchline)` from a `HKCU\...\Uninstall\Riot Game *` key name
+/// and/or its `UninstallString`. Excludes the Riot Client itself.
+pub fn parse_riot_uninstall_product(
+    key_name: &str,
+    uninstall_string: &str,
+) -> Option<RiotProductInfo> {
+    let mut product: Option<String> = None;
+    let mut patchline: Option<String> = None;
+
+    const PREFIX: &str = "Riot Game ";
+    if let Some(suffix) = key_name
+        .get(..PREFIX.len())
+        .filter(|p| p.eq_ignore_ascii_case(PREFIX))
+        .and_then(|_| key_name.get(PREFIX.len()..))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some((prod, pl)) = suffix.rsplit_once('.') {
+            let p = prod.trim();
+            let l = pl.trim();
+            if !p.is_empty() {
+                product = Some(p.to_string());
+            }
+            if !l.is_empty() {
+                patchline = Some(l.to_string());
+            }
+        } else {
+            product = Some(suffix.to_string());
+        }
+    }
+
+    if product.is_none() {
+        product = extract_cli_flag_value(uninstall_string, "--uninstall-product");
+    }
+    if patchline.is_none() {
+        patchline = extract_cli_flag_value(uninstall_string, "--uninstall-patchline");
+    }
+
+    let prod = product?.trim().to_ascii_lowercase();
+    if prod.is_empty() || matches!(prod.as_str(), "riot_client" | "riot client" | "riotclient") {
+        return None;
+    }
+    let clean_patchline = patchline
+        .map(|pl| pl.trim().to_ascii_lowercase())
+        .filter(|pl| !pl.is_empty());
+    Some(RiotProductInfo {
+        id: format!("riot:{prod}"),
+        product: prod,
+        patchline: clean_patchline,
+    })
+}
+
+/// Formats launch arguments for `RiotClientServices.exe`.
+/// Returns an empty string when `patchline` is unknown so the caller falls back to launching
+/// `RiotClientServices.exe` directly.
+pub fn format_riot_launch_args(product: &str, patchline: Option<&str>) -> String {
+    let prod = product.trim();
+    if prod.is_empty() {
+        return String::new();
+    }
+    match patchline.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pl) => format!("--launch-product={prod} --launch-patchline={pl}"),
+        None => String::new(),
+    }
+}
+
+/// Returns `true` if an `UninstallString` appears to belong to Blizzard / Battle.net.
+pub fn is_battlenet_uninstall_string(uninstall_string: &str) -> bool {
+    let lower = uninstall_string.to_ascii_lowercase();
+    lower.contains("--uid") && (lower.contains("battle.net") || lower.contains("agent.exe"))
+}
+
+/// Extracts `--uid=<value>` (or `--uid <value>`) from a Battle.net uninstall command.
+pub fn extract_battlenet_uid(uninstall_string: &str) -> Option<String> {
+    if !is_battlenet_uninstall_string(uninstall_string) {
+        return None;
+    }
+    extract_cli_flag_value(uninstall_string, "--uid").map(|u| u.to_ascii_lowercase())
+}
+
+/// Returns `true` when an Uninstall entry represents the Battle.net client itself rather than a game.
+pub fn is_battlenet_client_entry(key_name: &str, display_name: &str, uid: Option<&str>) -> bool {
+    let key_l = key_name.trim().to_ascii_lowercase();
+    let name_l = display_name.trim().to_ascii_lowercase();
+    let uid_l = uid.map(|u| u.trim().to_ascii_lowercase()).unwrap_or_default();
+    matches!(key_l.as_str(), "battle.net" | "battlenet")
+        || matches!(name_l.as_str(), "battle.net" | "battlenet")
+        || matches!(uid_l.as_str(), "battle.net" | "battlenet" | "bna")
+}
+
+/// Normalizes a Battle.net game slug for `battlenet:<slug>`.
+pub fn battlenet_slug(uid: Option<&str>, display_name: &str) -> String {
+    let raw = uid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(display_name.trim());
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_sep = false;
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            prev_sep = false;
+        } else if matches!(c, '_' | '-' | ' ') && !out.is_empty() && !prev_sep {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+/// Maps a Battle.net agent UID or display title to a `battlenet://<product_code>` code.
+pub fn map_battlenet_product_code(uid: &str, display_name: &str) -> Option<&'static str> {
+    let u = uid.trim().to_ascii_lowercase();
+    match u.as_str() {
+        "pro" | "prometheus" => return Some("Pro"),
+        "wow" | "wow_classic" | "wow_classic_era" | "wow_anniversary" => return Some("WoW"),
+        "fen" | "fenris" => return Some("Fen"),
+        "s2" => return Some("S2"),
+        "wtcg" | "hs_beta" => return Some("WTCG"),
+        "vipr" => return Some("VIPR"),
+        "odin" => return Some("ODIN"),
+        "lazr" => return Some("LAZR"),
+        "zeus" => return Some("ZEUS"),
+        "fore" => return Some("FORE"),
+        "auks" => return Some("AUKS"),
+        "hero" | "heroes" => return Some("Hero"),
+        "d3" | "diablo3" => return Some("D3"),
+        "osi" => return Some("OSI"),
+        "s1" => return Some("S1"),
+        "w3" => return Some("W3"),
+        "wlby" => return Some("WLBY"),
+        "anbs" => return Some("ANBS"),
+        _ => {}
+    }
+
+    let t = display_name.trim().to_ascii_lowercase();
+    if t.contains("overwatch") {
+        Some("Pro")
+    } else if t.contains("world of warcraft") {
+        Some("WoW")
+    } else if t.contains("diablo iv") || t.contains("diablo 4") {
+        Some("Fen")
+    } else if t.contains("diablo iii") || t.contains("diablo 3") {
+        Some("D3")
+    } else if t.contains("diablo ii") || t.contains("diablo 2") {
+        Some("OSI")
+    } else if t.contains("diablo immortal") {
+        Some("ANBS")
+    } else if t.contains("starcraft ii") || t.contains("starcraft 2") {
+        Some("S2")
+    } else if t.contains("starcraft") {
+        Some("S1")
+    } else if t.contains("hearthstone") {
+        Some("WTCG")
+    } else if t.contains("heroes of the storm") {
+        Some("Hero")
+    } else if t.contains("warcraft iii") || t.contains("warcraft 3") {
+        Some("W3")
+    } else if t.contains("crash bandicoot 4") {
+        Some("WLBY")
+    } else if t.contains("black ops 4") {
+        Some("VIPR")
+    } else if t.contains("black ops cold war") {
+        Some("ZEUS")
+    } else if t.contains("vanguard") {
+        Some("FORE")
+    } else if t.contains("modern warfare 2 campaign remastered") {
+        Some("LAZR")
+    } else if t.contains("call of duty: modern warfare") && !t.contains("ii") && !t.contains("iii")
+    {
+        Some("ODIN")
+    } else if t.contains("call of duty") {
+        Some("AUKS")
+    } else {
+        None
+    }
+}
+
+/// Parsed fields from an Xbox / Microsoft Store `Content\MicrosoftGame.config` XML manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct XboxGameConfig {
+    pub identity_name: String,
+    pub default_display_name: Option<String>,
+    pub executable_name: Option<String>,
+    pub executable_id: Option<String>,
+    pub logo_rel_path: Option<String>,
+}
+
+fn strip_xml_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 4..].find("-->") {
+            rest = &rest[start + 4 + end + 3..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn unescape_xml_attr(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    raw.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn parse_xml_attributes(attr_str: &str) -> Vec<(String, String)> {
+    let mut attrs = Vec::new();
+    let bytes = attr_str.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'/' || bytes[i] == b'>' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'/' | b'>')
+        {
+            i += 1;
+        }
+        let name = attr_str[name_start..i].to_string();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let quote = bytes[i];
+        if quote != b'"' && quote != b'\'' {
+            continue;
+        }
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        let val = unescape_xml_attr(&attr_str[val_start..i]);
+        if i < bytes.len() {
+            i += 1;
+        }
+        if !name.is_empty() {
+            attrs.push((name, val));
+        }
+    }
+    attrs
+}
+
+fn find_xml_tag_occurrences(xml: &str, tag_name: &str) -> Vec<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    let bytes = xml.as_bytes();
+    let tag_bytes = tag_name.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel) = xml[i..].find('<') else {
+            break;
+        };
+        let pos = i + rel;
+        let after_lt = pos + 1;
+        if after_lt >= bytes.len()
+            || matches!(bytes[after_lt], b'/' | b'?' | b'!')
+            || after_lt + tag_bytes.len() > bytes.len()
+        {
+            i = after_lt;
+            continue;
+        }
+        let cand = &xml[after_lt..after_lt + tag_bytes.len()];
+        let after_tag = after_lt + tag_bytes.len();
+        let boundary_ok = after_tag < bytes.len()
+            && (bytes[after_tag].is_ascii_whitespace()
+                || matches!(bytes[after_tag], b'>' | b'/'));
+        if !cand.eq_ignore_ascii_case(tag_name) || !boundary_ok {
+            i = after_lt;
+            continue;
+        }
+        // Scan to closing `>` while respecting quoted attribute strings.
+        let mut j = after_tag;
+        let mut in_quote: Option<u8> = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            match in_quote {
+                Some(q) if b == q => in_quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => in_quote = Some(b),
+                None if b == b'>' => break,
+                None => {}
+            }
+            j += 1;
+        }
+        if j >= bytes.len() {
+            break;
+        }
+        let attr_str = xml[after_tag..j].trim_end_matches('/');
+        out.push(parse_xml_attributes(attr_str));
+        i = j + 1;
+    }
+    out
+}
+
+fn find_attr<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+}
+
+fn non_resource_value(raw: Option<&str>) -> Option<String> {
+    let v = raw?.trim();
+    if v.is_empty() || v.to_ascii_lowercase().starts_with("ms-resource:") {
+        None
+    } else {
+        Some(v.to_string())
+    }
+}
+
+/// Parses an Xbox / Microsoft Store `Content\MicrosoftGame.config` manifest without external XML crates.
+/// Skips unresolved `ms-resource:` tokens so callers fall back cleanly to the folder name.
+pub fn parse_microsoft_game_config(xml: &str, folder_name: &str) -> Result<XboxGameConfig> {
+    let stripped = strip_xml_comments(xml.trim_start_matches('\u{feff}'));
+    if !stripped.contains('<') {
+        bail!("MicrosoftGame.config is empty or not XML");
+    }
+
+    let identity_name = find_xml_tag_occurrences(&stripped, "Identity")
+        .first()
+        .and_then(|attrs| find_attr(attrs, "Name"))
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| folder_name.trim().to_string());
+
+    let visuals = find_xml_tag_occurrences(&stripped, "ShellVisuals");
+    let (default_display_name, logo_rel_path) = if let Some(attrs) = visuals.first() {
+        let display = non_resource_value(find_attr(attrs, "DefaultDisplayName"));
+        let logo = non_resource_value(find_attr(attrs, "Square150x150Logo"))
+            .or_else(|| non_resource_value(find_attr(attrs, "Square44x44Logo")))
+            .or_else(|| non_resource_value(find_attr(attrs, "StoreLogo")));
+        (display, logo)
+    } else {
+        (None, None)
+    };
+
+    let executables = find_xml_tag_occurrences(&stripped, "Executable");
+    let chosen_exec = executables
+        .iter()
+        .find(|attrs| find_attr(attrs, "Name").is_some() && find_attr(attrs, "Id").is_some())
+        .or_else(|| executables.iter().find(|attrs| find_attr(attrs, "Name").is_some()));
+
+    let executable_name = chosen_exec
+        .and_then(|attrs| find_attr(attrs, "Name"))
+        .map(ToOwned::to_owned);
+    let executable_id = chosen_exec
+        .and_then(|attrs| find_attr(attrs, "Id"))
+        .map(ToOwned::to_owned);
+
+    Ok(XboxGameConfig {
+        identity_name,
+        default_display_name,
+        executable_name,
+        executable_id,
+        logo_rel_path,
+    })
+}
+
+/// Returns the display title for an Xbox game, falling back to `clean_game_title(folder_name)`.
+pub fn xbox_game_display_title(cfg: &XboxGameConfig, folder_name: &str) -> String {
+    cfg.default_display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| clean_game_title(folder_name))
+}
+
+/// Computes the stable `xbox:<id>` identifier for an Xbox game.
+pub fn xbox_game_id(cfg: &XboxGameConfig, folder_name: &str) -> String {
+    let raw = if !cfg.identity_name.trim().is_empty() {
+        cfg.identity_name.trim()
+    } else {
+        folder_name.trim()
+    };
+    let clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("xbox:{}", clean.trim_matches('_'))
+}
+
+/// Matches an `<Identity Name="...">` value against AppModel Repository package subkey names
+/// (`<Name>_<Version>_<Arch>_<ResourceId>_<PublisherId>`) and returns the `PackageFamilyName`
+/// (`<Name>_<PublisherId>`).
+pub fn match_xbox_package_family_name(
+    identity_name: &str,
+    package_full_names: &[String],
+) -> Option<String> {
+    let target = identity_name.trim();
+    if target.is_empty() {
+        return None;
+    }
+    for full_name in package_full_names {
+        let Some((name, _)) = full_name.split_once('_') else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case(target) {
+            continue;
+        }
+        let Some((_, publisher_id)) = full_name.rsplit_once('_') else {
+            continue;
+        };
+        if !publisher_id.is_empty() {
+            return Some(format!("{name}_{publisher_id}"));
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
 // Standalone BFS exe heuristic scorer
 // ---------------------------------------------------------------------------
 
@@ -1306,7 +2117,16 @@ pub fn is_platform_shortcut(
     if !target_path.is_empty() {
         let t_lower = target_path.replace('/', "\\").to_ascii_lowercase();
         let leaf = t_lower.rsplit('\\').next().unwrap_or(&t_lower);
-        if matches!(leaf, "steam.exe" | "epicgameslauncher.exe") {
+        if matches!(
+            leaf,
+            "steam.exe"
+                | "epicgameslauncher.exe"
+                | "riotclientservices.exe"
+                | "galaxyclient.exe"
+                | "ubisoftconnect.exe"
+                | "upc.exe"
+                | "battle.net.exe"
+        ) {
             return true;
         }
         if t_lower.contains("\\hoyoplay\\launcher.exe") {
@@ -1353,7 +2173,19 @@ pub fn is_platform_shortcut(
             return true;
         }
     }
-    matches!(t_trim.as_str(), "steam" | "epicgames" | "hoyoplay" | "xxmi")
+    matches!(
+        t_trim.as_str(),
+        "steam"
+            | "epicgames"
+            | "riotclient"
+            | "goggalaxy"
+            | "ubisoftconnect"
+            | "uplay"
+            | "battlenet"
+            | "xbox"
+            | "hoyoplay"
+            | "xxmi"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1462,6 +2294,41 @@ pub fn merge_game_sources(
                 by_id.insert(key, game);
             }
             _ => {}
+        }
+    }
+
+    // Deduplicate Standalone folder entries whose install folder matches an available
+    // launcher-managed install (GOG, Ubisoft, Battle.net, Riot, Xbox, Steam, Epic, HoYo).
+    let launcher_folder_to_id: BTreeMap<String, String> = by_id
+        .iter()
+        .filter(|(_, g)| g.available && g.source_kind.is_launcher_managed() && !g.folder.is_empty())
+        .map(|(k, g)| (normalize_game_target_key(Path::new(&g.folder)), k.clone()))
+        .collect();
+    let dup_standalone_keys: Vec<(String, String)> = by_id
+        .iter()
+        .filter_map(|(k, g)| {
+            if g.source_kind != GameSourceKind::Standalone || g.override_applied || g.folder.is_empty()
+            {
+                return None;
+            }
+            let fk = normalize_game_target_key(Path::new(&g.folder));
+            launcher_folder_to_id
+                .get(&fk)
+                .filter(|target_k| *target_k != k)
+                .map(|target_k| (k.clone(), target_k.clone()))
+        })
+        .collect();
+    for (standalone_key, launcher_key) in dup_standalone_keys {
+        if let Some(removed) = by_id.remove(&standalone_key)
+            && let Some(target) = by_id.get_mut(&launcher_key)
+        {
+            if !removed.path.is_empty() {
+                target.aliases.push(removed.path);
+            }
+            if !removed.id.is_empty() {
+                target.aliases.push(removed.id);
+            }
+            target.aliases.extend(removed.aliases);
         }
     }
 
@@ -2240,6 +3107,7 @@ steam:730 | CS2 Bare ID | ACTION |
             presentation_override: false,
             hidden: false,
             favorite: false,
+            is_manual: false,
             icon_path: None,
             icon_is_fallback: true,
         };
@@ -2268,6 +3136,7 @@ steam:730 | CS2 Bare ID | ACTION |
             presentation_override: false,
             hidden: false,
             favorite: false,
+            is_manual: false,
             icon_path: None,
             icon_is_fallback: true,
         };
@@ -2351,6 +3220,7 @@ steam:730 | CS2 Bare ID | ACTION |
             presentation_override: false,
             hidden,
             favorite: true,
+            is_manual: false,
             icon_path: None,
             icon_is_fallback: true,
         };
@@ -2380,5 +3250,342 @@ steam:730 | CS2 Bare ID | ACTION |
         assert_eq!(resolved[1].id(), "platform:steam");
         assert!(matches!(resolved[1], PinnedGameItem::Platform(_)));
         assert_eq!(resolved[1].title(), "Steam");
+    }
+
+    #[test]
+    fn override_rule_formatter_sanitizes_pipes_and_newlines() {
+        let line = format_game_override_rule(
+            "steam:12345",
+            "Cyber | Special\r\nEdition | Deluxe",
+            GameCategory::Action,
+            r"D:\Games\Cyber\game.exe",
+            "",
+            r"D:\Games\Cyber",
+        );
+        assert_eq!(line.split('|').count(), 6);
+        assert!(!line.contains('\r') && !line.contains('\n'));
+
+        let rules = parse_game_overrides_rules(&line).unwrap();
+        assert_eq!(rules.len(), 1);
+        let applied = apply_game_override(
+            &rules,
+            "steam:12345",
+            "Cyber | Special Edition",
+            "Cyber | Special Edition",
+            "steam://rungameid/12345",
+        );
+        assert!(applied.applied);
+        assert!(applied.matched_exact_id);
+        assert_eq!(applied.title, "Cyber - SpecialEdition - Deluxe");
+        assert_eq!(applied.category, Some(GameCategory::Action));
+        assert_eq!(applied.path, r"D:\Games\Cyber\game.exe");
+        assert_eq!(applied.working_dir, r"D:\Games\Cyber");
+    }
+
+    #[test]
+    fn manual_game_json_round_trip_dedup_merge_and_removal() {
+        let dir = std::env::temp_dir().join(format!(
+            "slatehud_manual_games_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let json_path = dir.join("games-manual.json");
+
+        let mut entries = Vec::new();
+        let e1 = ManualGameEntry::from_path(PathBuf::from(r"D:\Games\Cool Indie (Portable)\CoolIndie.exe"));
+        let e1_dup = ManualGameEntry::from_path(PathBuf::from(r"d:/games/cool indie (portable)/coolindie.exe"));
+        let e2 = ManualGameEntry::from_path(PathBuf::from(r"E:\Retro\Chrono.lnk"));
+        assert!(upsert_manual_game(&mut entries, e1.clone()));
+        assert!(!upsert_manual_game(&mut entries, e1_dup));
+        assert!(upsert_manual_game(&mut entries, e2.clone()));
+        assert_eq!(entries.len(), 2);
+
+        save_manual_games(&json_path, &entries).unwrap();
+        let loaded = load_manual_games(&json_path).unwrap();
+        assert_eq!(loaded, entries);
+        assert!(loaded[0].id.starts_with("manual:"));
+        assert_eq!(loaded[0].title, "CoolIndie");
+
+        // Merging deduplicates against already-scanned games by normalized path and alias.
+        let mut catalog_games = vec![GameRecord {
+            id: "gog:42".to_string(),
+            title: "Cool Indie".to_string(),
+            path: r"D:\Games\Cool Indie (Portable)\CoolIndie.exe".to_string(),
+            source: "gog:hklm_wow6432".to_string(),
+            source_kind: GameSourceKind::Gog,
+            folder: r"D:\Games\Cool Indie (Portable)".to_string(),
+            category: GameCategory::Rpg,
+            arguments: String::new(),
+            working_directory: r"D:\Games\Cool Indie (Portable)".to_string(),
+            confidence: "platform".to_string(),
+            available: true,
+            aliases: Vec::new(),
+            override_applied: false,
+            steam_install_missing: false,
+            presentation_override: false,
+            hidden: false,
+            favorite: false,
+            is_manual: false,
+            icon_path: None,
+            icon_is_fallback: true,
+        }];
+        let manual_recs = vec![
+            GameRecord {
+                id: e1.id.clone(),
+                title: e1.title.clone(),
+                path: e1.path.to_string_lossy().into_owned(),
+                source: "manual:games-manual.json".to_string(),
+                source_kind: GameSourceKind::Manual,
+                folder: r"D:\Games\Cool Indie (Portable)".to_string(),
+                category: GameCategory::Other,
+                arguments: String::new(),
+                working_directory: r"D:\Games\Cool Indie (Portable)".to_string(),
+                confidence: "manual".to_string(),
+                available: true,
+                aliases: Vec::new(),
+                override_applied: false,
+                steam_install_missing: false,
+                presentation_override: false,
+                hidden: false,
+                favorite: false,
+                is_manual: false,
+                icon_path: None,
+                icon_is_fallback: true,
+            },
+            GameRecord {
+                id: e2.id.clone(),
+                title: e2.title.clone(),
+                path: e2.path.to_string_lossy().into_owned(),
+                source: "manual:games-manual.json".to_string(),
+                source_kind: GameSourceKind::Manual,
+                folder: r"E:\Retro".to_string(),
+                category: GameCategory::Other,
+                arguments: String::new(),
+                working_directory: r"E:\Retro".to_string(),
+                confidence: "manual".to_string(),
+                available: true,
+                aliases: Vec::new(),
+                override_applied: false,
+                steam_install_missing: false,
+                presentation_override: false,
+                hidden: false,
+                favorite: false,
+                is_manual: false,
+                icon_path: None,
+                icon_is_fallback: true,
+            },
+        ];
+        merge_manual_game_entries(&mut catalog_games, manual_recs);
+        assert_eq!(catalog_games.len(), 2);
+        let chrono = catalog_games.iter().find(|g| g.id == e2.id).unwrap();
+        assert!(chrono.is_manual);
+
+        // Case-insensitive removal.
+        assert!(remove_manual_game(&mut entries, &e1.id.to_ascii_uppercase()));
+        assert!(!remove_manual_game(&mut entries, "manual:missing"));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, e2.id);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn riot_installs_and_uninstall_product_parsing() {
+        let json = br#"{
+            "associated_client": {
+                "C:/Riot Games/VALORANT/live/": "C:/Riot Games/Riot Client/RiotClientServices.exe"
+            },
+            "rc_default": "C:/Riot Games/Riot Client/RiotClientServices.exe",
+            "rc_live": "C:/Riot Games/Riot Client/RiotClientServices.exe"
+        }"#;
+        let parsed = parse_riot_client_installs_json(json).unwrap();
+        assert_eq!(
+            parsed.preferred_client_exe(),
+            Some("C:/Riot Games/Riot Client/RiotClientServices.exe")
+        );
+        assert_eq!(parsed.associated_clients.len(), 1);
+
+        let val = parse_riot_uninstall_product(
+            "Riot Game valorant.live",
+            r#""C:\Riot Games\Riot Client\RiotClientServices.exe" --uninstall-product=valorant --uninstall-patchline=live"#,
+        )
+        .unwrap();
+        assert_eq!(val.id, "riot:valorant");
+        assert_eq!(val.product, "valorant");
+        assert_eq!(val.patchline.as_deref(), Some("live"));
+        assert_eq!(
+            format_riot_launch_args(&val.product, val.patchline.as_deref()),
+            "--launch-product=valorant --launch-patchline=live"
+        );
+
+        let lol = parse_riot_uninstall_product("Riot Game league_of_legends.live", "").unwrap();
+        assert_eq!(lol.id, "riot:league_of_legends");
+        assert_eq!(lol.patchline.as_deref(), Some("live"));
+
+        // Unknown patchline falls back to empty args (launch RiotClientServices.exe directly).
+        let no_pl = parse_riot_uninstall_product("Riot Game bacon", "").unwrap();
+        assert_eq!(no_pl.id, "riot:bacon");
+        assert_eq!(no_pl.patchline, None);
+        assert_eq!(format_riot_launch_args(&no_pl.product, None), "");
+
+        // Riot Client itself must be excluded.
+        assert!(parse_riot_uninstall_product("Riot Game riot_client.live", "").is_none());
+
+        // Fallback to rc_live when rc_default is empty.
+        let fallback = parse_riot_client_installs_json(br#"{"rc_default":"","rc_live":"D:/Riot/RiotClientServices.exe"}"#).unwrap();
+        assert_eq!(fallback.preferred_client_exe(), Some("D:/Riot/RiotClientServices.exe"));
+    }
+
+    #[test]
+    fn battlenet_uid_extraction_and_product_mapping() {
+        let cmd = r#""C:\ProgramData\Battle.net\Agent\Blizzard Uninstaller.exe" --lang=enUS --uid=prometheus --displayname="Overwatch""#;
+        assert!(is_battlenet_uninstall_string(cmd));
+        let uid = extract_battlenet_uid(cmd).unwrap();
+        assert_eq!(uid, "prometheus");
+        assert_eq!(map_battlenet_product_code(&uid, "Overwatch"), Some("Pro"));
+        assert_eq!(map_battlenet_product_code("wow", "World of Warcraft"), Some("WoW"));
+        assert_eq!(map_battlenet_product_code("fenris", "Diablo IV"), Some("Fen"));
+        assert_eq!(map_battlenet_product_code("s2", "StarCraft II"), Some("S2"));
+        assert_eq!(map_battlenet_product_code("wtcg", "Hearthstone"), Some("WTCG"));
+        assert_eq!(map_battlenet_product_code("VIPR", "Black Ops 4"), Some("VIPR"));
+        assert_eq!(map_battlenet_product_code("ODIN", "Modern Warfare"), Some("ODIN"));
+        assert_eq!(map_battlenet_product_code("LAZR", "MW2CR"), Some("LAZR"));
+        assert_eq!(map_battlenet_product_code("ZEUS", "Cold War"), Some("ZEUS"));
+        assert_eq!(map_battlenet_product_code("FORE", "Vanguard"), Some("FORE"));
+        assert_eq!(map_battlenet_product_code("AUKS", "Call of Duty"), Some("AUKS"));
+        assert_eq!(map_battlenet_product_code("unknown_uid", "Indie Title"), None);
+
+        assert!(is_battlenet_client_entry("Battle.net", "Battle.net", Some("bna")));
+        assert!(!is_battlenet_client_entry("Overwatch", "Overwatch", Some("prometheus")));
+        assert_eq!(battlenet_slug(Some("wow_classic"), "World of Warcraft Classic"), "wow_classic");
+        assert_eq!(battlenet_slug(None, "Call of Duty: HQ"), "call_of_duty_hq");
+        assert!(!is_battlenet_uninstall_string(r#"C:\Program Files\Other\uninstall.exe --uid=foo"#));
+    }
+
+    #[test]
+    fn xbox_microsoft_game_config_and_pfn_matching() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<Game configVersion="1">
+  <!-- <ShellVisuals DefaultDisplayName="Commented Out" /> -->
+  <Identity Name="Microsoft.SeaofThieves" Publisher="CN=Microsoft Corporation" Version="2.120.1.0" />
+  <ExecutableList>
+    <Executable Name="Athena\Binaries\WinGDK\SoTGame.exe" Id="AppAthenaShipping" />
+  </ExecutableList>
+  <ShellVisuals DefaultDisplayName="Sea of Thieves"
+                Square150x150Logo="Assets\Logo150.png"
+                StoreLogo="Assets\Store.png" />
+</Game>"#;
+        let cfg = parse_microsoft_game_config(xml, "Sea of Thieves (PC)").unwrap();
+        assert_eq!(cfg.identity_name, "Microsoft.SeaofThieves");
+        assert_eq!(cfg.default_display_name.as_deref(), Some("Sea of Thieves"));
+        assert_eq!(
+            cfg.executable_name.as_deref(),
+            Some(r"Athena\Binaries\WinGDK\SoTGame.exe")
+        );
+        assert_eq!(cfg.executable_id.as_deref(), Some("AppAthenaShipping"));
+        assert_eq!(cfg.logo_rel_path.as_deref(), Some(r"Assets\Logo150.png"));
+        assert_eq!(xbox_game_display_title(&cfg, "Sea of Thieves"), "Sea of Thieves");
+        assert_eq!(xbox_game_id(&cfg, "Sea of Thieves"), "xbox:microsoft.seaofthieves");
+
+        let packages = vec![
+            "Microsoft.GamingApp_2401.1001.1.0_x64__8wekyb3d8bbwe".to_string(),
+            "Microsoft.SeaofThieves_2.120.1.0_x64__8wekyb3d8bbwe".to_string(),
+        ];
+        assert_eq!(
+            match_xbox_package_family_name(&cfg.identity_name, &packages).as_deref(),
+            Some("Microsoft.SeaofThieves_8wekyb3d8bbwe")
+        );
+
+        // `ms-resource:` token falls back cleanly to cleaned folder name.
+        let xml_res = r#"<Game configVersion="1">
+  <Identity Name="BethesdaSoftworks.ProjectGold" Version="1.0.0.0" />
+  <ExecutableList>
+    <Executable Name="Starfield.exe" Id="Game" />
+  </ExecutableList>
+  <ShellVisuals DefaultDisplayName="ms-resource:DisplayName" Square150x150Logo="ms-resource:Logo" />
+</Game>"#;
+        let cfg_res = parse_microsoft_game_config(xml_res, "Starfield (Xbox)").unwrap();
+        assert_eq!(cfg_res.default_display_name, None);
+        assert_eq!(cfg_res.logo_rel_path, None);
+        assert_eq!(xbox_game_display_title(&cfg_res, "Starfield (Xbox)"), "Starfield");
+        assert!(is_shell_apps_folder(r"shell:AppsFolder\Microsoft.SeaofThieves_8wekyb3d8bbwe!AppAthenaShipping"));
+    }
+
+    #[test]
+    fn merge_deduplicates_standalone_against_launcher_managed_folder() {
+        let gog = GameRecord {
+            id: "gog:1207664643".to_string(),
+            title: "The Witcher 3".to_string(),
+            path: r"C:\Games\Witcher 3\bin\x64\witcher3.exe".to_string(),
+            source: "gog:hklm_wow6432".to_string(),
+            source_kind: GameSourceKind::Gog,
+            folder: r"C:\Games\Witcher 3".to_string(),
+            category: GameCategory::Rpg,
+            arguments: String::new(),
+            working_directory: r"C:\Games\Witcher 3\bin\x64".to_string(),
+            confidence: "platform".to_string(),
+            available: true,
+            aliases: Vec::new(),
+            override_applied: false,
+            steam_install_missing: false,
+            presentation_override: false,
+            hidden: false,
+            favorite: false,
+            is_manual: false,
+            icon_path: None,
+            icon_is_fallback: true,
+        };
+        let standalone_dup = GameRecord {
+            id: "folder:w3hash".to_string(),
+            source: "standalone:c:\\games".to_string(),
+            source_kind: GameSourceKind::Standalone,
+            confidence: "heuristic".to_string(),
+            ..gog.clone()
+        };
+        let merged = merge_game_sources(
+            &[],
+            &[
+                SourceScanResult {
+                    source: "gog:hklm_wow6432".to_string(),
+                    kind: GameSourceKind::Gog,
+                    success: true,
+                    games: vec![gog],
+                },
+                SourceScanResult {
+                    source: "standalone:c:\\games".to_string(),
+                    kind: GameSourceKind::Standalone,
+                    success: true,
+                    games: vec![standalone_dup],
+                },
+            ],
+            &[],
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, "gog:1207664643");
+        assert!(merged[0].aliases.contains(&"folder:w3hash".to_string()));
+    }
+
+    #[test]
+    fn filter_available_platforms_hides_uninstalled_launchers() {
+        let mk = |id: &str, title: &str, available: bool| PlatformEntry {
+            id: id.to_string(),
+            title: title.to_string(),
+            path: String::new(),
+            icon_source: String::new(),
+            icon_index: 0,
+            icon_path: None,
+            icon_is_fallback: true,
+            available,
+        };
+        let filtered = filter_available_platforms(vec![
+            mk("platform:steam", "Steam", true),
+            mk("platform:hoyoplay", "HoYoPlay", false),
+            mk("platform:xxmi", "XXMI Launcher", false),
+            mk("platform:riot", "Riot Client", true),
+            mk("platform:games_folder", "Open Games Folder", true),
+        ]);
+        let ids: Vec<&str> = filtered.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["platform:steam", "platform:riot", "platform:games_folder"]);
     }
 }

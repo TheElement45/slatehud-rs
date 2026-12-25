@@ -835,6 +835,28 @@ pub fn parse_custom_dns_input(raw: &str) -> std::result::Result<CustomDnsEntry, 
     })
 }
 
+/// Shortcut discovery source mode for Apps Hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppsSourceMode {
+    #[default]
+    Auto,
+    StartMenu,
+    AppsFolder,
+    Both,
+}
+
+impl AppsSourceMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::StartMenu => "Start Menu",
+            Self::AppsFolder => "Apps Folder",
+            Self::Both => "Both",
+        }
+    }
+}
+
 /// Root `config.toml` configuration for SlateHUD.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -930,6 +952,8 @@ pub struct Config {
     pub media_compact_idle: bool,
     pub media_cover_accent: bool,
     pub media_launch_target: String,
+    #[serde(default)]
+    pub apps_source_mode: AppsSourceMode,
     pub apps_auto_import: bool,
     #[serde(default = "default_game_favorite_limit")]
     pub game_favorite_limit: usize,
@@ -1017,6 +1041,7 @@ impl Default for Config {
             media_compact_idle: false,
             media_cover_accent: false,
             media_launch_target: String::new(),
+            apps_source_mode: AppsSourceMode::Auto,
             apps_auto_import: false,
             game_favorite_limit: default_game_favorite_limit(),
             games_folder: String::new(),
@@ -1294,11 +1319,13 @@ impl Config {
     pub fn reset_apps_games_notes(&mut self) {
         let d = Self::default();
         self.desktop_tidy = d.desktop_tidy;
+        self.apps_source_mode = d.apps_source_mode;
         self.apps_auto_import = d.apps_auto_import;
         self.game_favorite_limit = d.game_favorite_limit;
         self.games_folder = d.games_folder;
         self.extra_games_folders = d.extra_games_folders;
         self.games_excluded_drives = d.games_excluded_drives;
+        self.xxmi_launcher = d.xxmi_launcher;
         self.daily_reset_hour = d.daily_reset_hour;
     }
 
@@ -1814,11 +1841,13 @@ privacy_mode = true
             visualizer_decay: VisualizerDecay::Fast,
             // Apps, Games & Notes
             desktop_tidy: true,
+            apps_source_mode: AppsSourceMode::Both,
             apps_auto_import: true,
             game_favorite_limit: 4,
             games_folder: r"D:\Games".to_string(),
             extra_games_folders: vec![r"E:\ExtraGames".to_string()],
             games_excluded_drives: vec!["Z".to_string()],
+            xxmi_launcher: r"D:\Tools\XXMI\XXMI Launcher.exe".to_string(),
             daily_reset_hour: 6,
             ..Config::default()
         }
@@ -1912,11 +1941,13 @@ privacy_mode = true
         let mut c = heavily_modified_config();
         c.reset_apps_games_notes();
         assert_eq!(c.desktop_tidy, d.desktop_tidy);
+        assert_eq!(c.apps_source_mode, AppsSourceMode::Auto);
         assert_eq!(c.apps_auto_import, d.apps_auto_import);
         assert_eq!(c.game_favorite_limit, d.game_favorite_limit);
         assert_eq!(c.games_folder, d.games_folder);
         assert_eq!(c.extra_games_folders, d.extra_games_folders);
         assert_eq!(c.games_excluded_drives, d.games_excluded_drives);
+        assert_eq!(c.xxmi_launcher, d.xxmi_launcher);
         assert_eq!(c.daily_reset_hour, d.daily_reset_hour);
         assert_eq!(c.theme, ThemeId::Cyberpunk);
         assert!(c.privacy_mode);
@@ -2159,5 +2190,39 @@ privacy_mode = true
         assert!(Config::from_json_bytes(b"").is_err());
         assert!(Config::from_json_bytes(b"{not valid json").is_err());
         assert!(Config::from_json_bytes(br#"{"telemetry_poll_ms":"fast"}"#).is_err());
+    }
+
+    #[test]
+    fn apps_source_mode_defaults_serde_legacy_json_and_reset() {
+        // Legacy v1.2.0 JSON missing `apps_source_mode` defaults to `Auto`.
+        let legacy_json = r#"{"theme":"Default","apps_auto_import":false}"#;
+        let legacy = Config::from_json_bytes(legacy_json.as_bytes()).unwrap();
+        assert_eq!(legacy.apps_source_mode, AppsSourceMode::Auto);
+
+        for (mode, expected_token) in [
+            (AppsSourceMode::Auto, "\"auto\""),
+            (AppsSourceMode::StartMenu, "\"start_menu\""),
+            (AppsSourceMode::AppsFolder, "\"apps_folder\""),
+            (AppsSourceMode::Both, "\"both\""),
+        ] {
+            let cfg = Config {
+                apps_source_mode: mode,
+                ..Config::default()
+            };
+            let json = cfg.to_json_string().unwrap();
+            assert!(json.contains(&format!("\"apps_source_mode\": {expected_token}")));
+            let parsed = Config::from_json_bytes(json.as_bytes()).unwrap();
+            assert_eq!(parsed.apps_source_mode, mode);
+            let toml = cfg.to_toml_string().unwrap();
+            let parsed_toml = Config::from_toml_str(&toml).unwrap();
+            assert_eq!(parsed_toml.apps_source_mode, mode);
+        }
+
+        let mut mod_cfg = heavily_modified_config();
+        assert_eq!(mod_cfg.apps_source_mode, AppsSourceMode::Both);
+        assert!(!mod_cfg.xxmi_launcher.is_empty());
+        mod_cfg.reset_apps_games_notes();
+        assert_eq!(mod_cfg.apps_source_mode, AppsSourceMode::Auto);
+        assert!(mod_cfg.xxmi_launcher.is_empty());
     }
 }

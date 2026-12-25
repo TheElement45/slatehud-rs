@@ -1,12 +1,13 @@
-//! Game Hub interactive widget card (live-as-you-type search, configurable 1..=12 pinned bar,
-//! `Recent`/`All`/`RPG`/`Action`/`Strategy`/`Other` tabs, `Shelf`/`Classic` views, paginated
-//! 128 px PNG icon grid, MRU Recent recording, native `IFileOpenDialog` target override, and
-//! bottom Platform Rail including Steam, Epic, HoYoPlay, XXMI, **Discord**, and Open Games Folder).
-//! Zero `unsafe` code.
+//! Game Hub interactive widget card (live-as-you-type search, `+ Add` native picker button,
+//! configurable 1..=12 pinned bar, `Recent`/`All`/`RPG`/`Action`/`Strategy`/`Other` tabs,
+//! `Shelf`/`Classic` views, paginated 128 px PNG icon grid, MRU Recent recording, native
+//! `IFileOpenDialog` target override, manual entry removal, and dynamic bottom Platform Rail
+//! showing only installed launchers). Zero `unsafe` code.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 
 use gpui::{
     Context, Entity, FontWeight, MouseButton, ObjectFit, Render, ScrollDelta, ScrollEvent, Window,
@@ -36,12 +37,25 @@ const GAMES_PINNED_TABS_OVERHEAD_H: f32 = 62.0;
 const GAMES_PINNED_EMPTY_H: f32 = 40.0;
 const GAMES_PINNED_ROW_H: f32 = 58.0;
 const GAMES_PINNED_ROW_GAP: f32 = 6.0;
-// Borderless platform icon row(28) + gap(3) + muted hint(15).
-const GAMES_RAIL_H: f32 = 46.0;
+// Dynamic platform icon rail: up to 8 icons per compact row (wraps cleanly for 9+).
+const GAMES_RAIL_COLS: usize = 8;
+const GAMES_RAIL_ROW_H: f32 = 28.0;
+const GAMES_RAIL_ROW_GAP: f32 = 4.0;
+// gap(3) + muted hint(15).
+const GAMES_RAIL_HINT_H: f32 = 18.0;
 const GAMES_RAIL_EMPTY_H: f32 = 44.0;
 const GAMES_GRID_GAP: f32 = 6.0;
 const GAMES_SHELF_ROW_H: f32 = 81.5;
 const GAMES_CLASSIC_ROW_H: f32 = 34.0;
+
+fn games_rail_h(platform_count: usize) -> f32 {
+    if platform_count == 0 {
+        GAMES_RAIL_EMPTY_H
+    } else {
+        let rows = platform_count.div_ceil(GAMES_RAIL_COLS) as f32;
+        rows * GAMES_RAIL_ROW_H + (rows - 1.0) * GAMES_RAIL_ROW_GAP + GAMES_RAIL_HINT_H
+    }
+}
 
 fn games_pinned_tabs_chrome_h(fav_count: usize) -> f32 {
     let pin_area_h = if fav_count == 0 {
@@ -58,16 +72,12 @@ fn compute_games_visible_rows(
     scale: f32,
     show_pinned_and_tabs: bool,
     fav_count: usize,
-    has_platforms: bool,
+    platform_count: usize,
     classic_view: bool,
 ) -> usize {
     let s = scale.max(0.01);
     let unscaled_h = card_height / s;
-    let rail_h = if has_platforms {
-        GAMES_RAIL_H
-    } else {
-        GAMES_RAIL_EMPTY_H
-    };
+    let rail_h = games_rail_h(platform_count);
     let pinned_h = if show_pinned_and_tabs {
         games_pinned_tabs_chrome_h(fav_count)
     } else {
@@ -241,6 +251,19 @@ impl GamesCardView {
                     v.update(cx, |_, cx| cx.notify());
                 }
             }));
+            if game.is_manual {
+                items.push(MenuItem::separator());
+                let st_rm = Rc::clone(&self.state);
+                let id_rm = game.id.clone();
+                items.push(MenuItem::action("Remove game", false, move |cx| {
+                    let st_d = Rc::clone(&st_rm);
+                    let id_d = id_rm.clone();
+                    cx.defer(move |cx| {
+                        st_d.borrow_mut().remove_manual_game(&id_d);
+                        notify_card(&st_d, CardId::Games, cx);
+                    });
+                }));
+            }
             menu.open(items, colors, scale, cx);
             return;
         }
@@ -352,6 +375,18 @@ impl GamesCardView {
                 if let Some(v) = st.borrow().games_view.clone() {
                     v.update(cx, |_, cx| cx.notify());
                 }
+            }));
+        }
+        if game.is_manual {
+            let st_rm = Rc::clone(&self.state);
+            let id_rm = game.id.clone();
+            items.push(MenuItem::action("Remove game", false, move |cx| {
+                let st_d = Rc::clone(&st_rm);
+                let id_d = id_rm.clone();
+                cx.defer(move |cx| {
+                    st_d.borrow_mut().remove_manual_game(&id_d);
+                    notify_card(&st_d, CardId::Games, cx);
+                });
             }));
         }
 
@@ -545,6 +580,7 @@ impl Render for GamesCardView {
             fav_limit,
             games_root,
             scanning,
+            add_dialog_open,
         ) = {
             let st = self.state.borrow();
             (
@@ -559,8 +595,15 @@ impl Render for GamesCardView {
                 clamp_favorite_limit(st.cfg.game_favorite_limit),
                 st.resolved_games_folder(),
                 st.games_scanning,
+                st.game_dialog_open.load(Ordering::Acquire),
             )
         };
+        // Dynamic rail visibility (also hides stale unavailable entries from older catalogs).
+        let rail_platforms: Vec<PlatformEntry> = platforms
+            .iter()
+            .filter(|p| p.available)
+            .cloned()
+            .collect();
         let t_scale = scale * text_scale;
         let lh_scale = scale * text_scale.clamp(0.90, 1.15);
 
@@ -637,7 +680,7 @@ impl Render for GamesCardView {
             scale,
             show_pinned,
             favs.len(),
-            !platforms.is_empty(),
+            rail_platforms.len(),
             self.classic_view,
         );
         let page_size = rows * cols;
@@ -652,6 +695,7 @@ impl Render for GamesCardView {
 
         let st_dismiss = Rc::clone(&self.state);
         let st_menu = Rc::clone(&self.state);
+        let st_add = Rc::clone(&self.state);
         let st_scan = Rc::clone(&self.state);
         let folder_title = games_root.clone();
 
@@ -1065,46 +1109,65 @@ impl Render for GamesCardView {
             }
         }
 
-        // Bottom Platform Rail: compact inline borderless icons (Steam, Epic, HoYoPlay, XXMI, Discord, Folder)
+        // Bottom Platform Rail: dynamic compact borderless icons (wraps cleanly past 8 launchers)
         let mut rail_icons = div()
             .w_full()
             .flex()
-            .flex_row()
+            .flex_col()
             .items_center()
-            .justify_center()
-            .gap(px(8.0 * scale));
-        if platforms.is_empty() {
+            .gap(px(GAMES_RAIL_ROW_GAP * scale));
+        if rail_platforms.is_empty() {
             let fallback_folder = games_root.clone();
-            rail_icons = rail_icons.h(px(26.0 * scale)).child(
+            rail_icons = rail_icons.child(
                 div()
-                    .id("game-plat-fallback-folder")
-                    .px(px(10.0 * scale))
-                    .h(px(24.0 * scale))
-                    .rounded(px(colors.inner_radius(6.0, 9.0) * scale))
+                    .w_full()
+                    .h(px(26.0 * scale))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_center()
-                    .gap(px(5.0 * scale))
-                    .text_size(px(10.3 * scale))
-                    .text_color(colors.secondary)
-                    .cursor_pointer()
-                    .hover(move |s| {
-                        s.bg(colors.tile_hover_surface())
-                            .text_color(colors.accent)
-                    })
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        cx.stop_propagation();
-                        if fallback_folder.is_dir() {
-                            let _ = open_folder(&fallback_folder);
-                        }
-                    })
-                    .child("Open Games folder"),
+                    .child(
+                        div()
+                            .id("game-plat-fallback-folder")
+                            .px(px(10.0 * scale))
+                            .h(px(24.0 * scale))
+                            .rounded(px(colors.inner_radius(6.0, 9.0) * scale))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.0 * scale))
+                            .text_size(px(10.3 * scale))
+                            .text_color(colors.secondary)
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(colors.tile_hover_surface())
+                                    .text_color(colors.accent)
+                            })
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                cx.stop_propagation();
+                                if fallback_folder.is_dir() {
+                                    let _ = open_folder(&fallback_folder);
+                                }
+                            })
+                            .child("Open Games folder"),
+                    ),
             );
         } else {
-            rail_icons = rail_icons.h(px(28.0 * scale));
-            for (idx, plat) in platforms.iter().enumerate() {
-                rail_icons = rail_icons.child(platform_button(idx, plat, colors, scale));
+            for (row_idx, chunk) in rail_platforms.chunks(GAMES_RAIL_COLS).enumerate() {
+                let mut row_div = div()
+                    .w_full()
+                    .h(px(GAMES_RAIL_ROW_H * scale))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0 * scale));
+                for (col_idx, plat) in chunk.iter().enumerate() {
+                    let idx = row_idx * GAMES_RAIL_COLS + col_idx;
+                    row_div = row_div.child(platform_button(idx, plat, colors, scale));
+                }
+                rail_icons = rail_icons.child(row_div);
             }
         }
 
@@ -1222,6 +1285,46 @@ impl Render for GamesCardView {
                                         cx.notify();
                                     }),
                                 ),
+                            )
+                            .child(
+                                div()
+                                    .id("games-add-btn")
+                                    .px(px(6.0 * scale))
+                                    .h(px(16.0 * scale))
+                                    .rounded(px(colors.inner_radius(4.0, 6.0) * scale))
+                                    .bg(colors.pill)
+                                    .border_1()
+                                    .border_color(if add_dialog_open {
+                                        colors.accent
+                                    } else {
+                                        colors.divider
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(9.5 * scale))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if add_dialog_open {
+                                        colors.accent
+                                    } else {
+                                        colors.secondary
+                                    })
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(colors.tile_hover_surface())
+                                            .border_color(colors.accent)
+                                    })
+                                    .tooltip(TextTooltip::factory(
+                                        "Add a game (.exe, .lnk, .url)",
+                                        colors,
+                                    ))
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        if st_add.borrow().spawn_pick_manual_game() {
+                                            notify_card(&st_add, CardId::Games, cx);
+                                        }
+                                    })
+                                    .child(if add_dialog_open { "..." } else { "+ Add" }),
                             )
                             .child(
                                 div()
@@ -1430,35 +1533,44 @@ mod tests {
     fn games_visible_rows_scales_with_height_pins_and_view_mode() {
         // 1080p Readable (scale 1.125, games_h = 603.0 -> 536.0 unscaled) gives a clean 4×2 Shelf grid
         assert_eq!(
-            compute_games_visible_rows(603.0, 1.125, true, 8, true, false),
+            compute_games_visible_rows(603.0, 1.125, true, 8, 6, false),
             2
+        );
+        // Wrapping past 8 installed launchers adds a compact second rail row cleanly
+        assert_eq!(games_rail_h(0), 44.0);
+        assert_eq!(games_rail_h(1), 46.0);
+        assert_eq!(games_rail_h(8), 46.0);
+        assert_eq!(games_rail_h(9), 78.0);
+        assert_eq!(
+            compute_games_visible_rows(603.0, 1.125, true, 8, 10, false),
+            1
         );
         // Wrapping past 8 pinned favorites reserves the 3rd pinned row cleanly without squishing tiles
         assert_eq!(
-            compute_games_visible_rows(603.0, 1.125, true, 12, true, false),
+            compute_games_visible_rows(603.0, 1.125, true, 12, 6, false),
             1
         );
         // 1..=4 pinned icons use 1 pinned row, giving extra room in the grid
         assert_eq!(
-            compute_games_visible_rows(603.0, 1.125, true, 4, true, false),
+            compute_games_visible_rows(603.0, 1.125, true, 4, 6, false),
             2
         );
         assert_eq!(
-            compute_games_visible_rows(603.0, 1.125, true, 8, true, true),
+            compute_games_visible_rows(603.0, 1.125, true, 8, 6, true),
             4
         );
         // Searching hides pinned bar + tabs, giving 4 full rows of results
         assert_eq!(
-            compute_games_visible_rows(603.0, 1.125, false, 8, true, false),
+            compute_games_visible_rows(603.0, 1.125, false, 8, 6, false),
             4
         );
         // Small fallback clamps cleanly to >= 1 row
         assert_eq!(
-            compute_games_visible_rows(320.0, 1.0, true, 8, true, false),
+            compute_games_visible_rows(320.0, 1.0, true, 8, 6, false),
             1
         );
         assert_eq!(
-            compute_games_visible_rows(220.0, 1.0, true, 12, true, true),
+            compute_games_visible_rows(220.0, 1.0, true, 12, 6, true),
             1
         );
     }

@@ -71,8 +71,8 @@ All cards run as independent frameless transparent HWNDs pinned to the desktop l
 - **Battery** — Charge %, AC/charging state, health/wear via battery IOCTLs, signed wattage, and power-mode cycling; automatically hides on desktops without a battery.
 - **Now Playing** — WinRT SMTC transport controls (previous, play/pause, next, shuffle, repeat, seek), Core Audio volume wheel + output device switcher, album art, player picker, and compact idle collapse.
 - **Visualizer** — Zero-idle WASAPI loopback FFT spectrum with 4 styles (`Classic`, `Peak Caps`, `Mirrored`, `Dots`), `24`/`36`/`48` bars, sensitivity & decay controls, album-art accent tinting, and optional auto-hide after peak caps settle.
-- **Apps** — Live-search launcher with an 8-slot pinned bar, 6 category tabs, `Shelf`/`Classic` views, dynamic pagination, 128 px cached PNG icons, optional auto-import with rollback, and `DesktopTidy` toggle.
-- **Game Hub** — Auto-discovers Steam, Epic (v1/v2), HoYoPlay, standalone folders, and `Desktop\Games`; 1–12 pinned slots, genre tabs (`Recent`/`All`/`RPG`/`Action`/`Strategy`/`Other`), `Shelf`/`Classic` views, native EXE override picker, and Platform Rail (including Discord).
+- **Apps** — Out-of-the-box `Auto` Start Menu discovery (or curated `Desktop\Apps` / `Both`), native **`+ Add`** picker (`apps-manual.json`), live search, 8-slot pinned bar, 6 category tabs, `Shelf`/`Classic` views, dynamic pagination, 128 px cached PNG icons, optional auto-import with rollback, and `DesktopTidy` toggle.
+- **Game Hub** — Auto-discovers Steam, Epic (v1/v2), Riot Games, GOG Galaxy, Ubisoft Connect, Battle.net, Xbox / Microsoft Store, HoYoPlay, standalone folders, and `Desktop\Games`; native **`+ Add`** picker (`games-manual.json`), 1–12 pinned slots, genre tabs (`Recent`/`All`/`RPG`/`Action`/`Strategy`/`Other`), `Shelf`/`Classic` views, EXE override picker, and a **dynamic Platform Rail** showing only installed launchers.
 - **Notes (`TASKS`)** — 3 pages × 5 rows with inline title/row editing, daily rollover badges, single-step `.undo` swap, inline clear confirmation, and Streamer/Privacy masking.
 
 ---
@@ -161,7 +161,7 @@ SlateHUD was designed, directed, reviewed, and live-tested by the author with ex
 
 To keep quality and safety concrete and verifiable:
 - Core domain and UI crates enforce `#![forbid(unsafe_code)]`; Win32/COM/WinRT `unsafe` is isolated in `crates/slate-win32` under `#![deny(unsafe_op_in_unsafe_fn)]` with RAII `Drop` guards.
-- Automated unit tests cover core logic, layout/display math, config codecs, and Windows helpers (`70/70` passing).
+- Automated unit tests cover core logic, layout/display math, config codecs, launcher parsers, and Windows helpers (`87/87` passing).
 - Changes are hands-on tested on Windows 11 before release.
 
 Pull requests, bug reports, and code reviews are always welcome.

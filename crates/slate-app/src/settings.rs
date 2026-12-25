@@ -20,7 +20,7 @@ use gpui::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slate_core::{
-    CardId, DiskDisplayMode, DiskIoScale, LayoutPlacement, MAX_CARD_CORNER_RADIUS,
+    AppsSourceMode, CardId, DiskDisplayMode, DiskIoScale, LayoutPlacement, MAX_CARD_CORNER_RADIUS,
     MAX_CARD_OPACITY_PCT, MIN_CARD_OPACITY_PCT, OpacityPreset, QuickPreset, Rgba as CoreRgba,
     SecondaryContrast, SensorProvider, StatCardStyle, ThemeId, TrafficScale, UiScale,
     VisualizerDecay, VisualizerStyle, normalize_accent_hex, parse_accent_hex,
@@ -807,9 +807,9 @@ impl SettingsView {
             c.games_folder = trimmed.clone();
         });
         self.games_folder_note = Some(if trimmed.is_empty() {
-            "Using default/auto Games folder.".to_string()
+            "Using default/auto Games folder (scanning).".to_string()
         } else {
-            format!("Saved: {trimmed}")
+            format!("Saved & scanning: {trimmed}")
         });
         cx.notify();
     }
@@ -2490,10 +2490,20 @@ impl SettingsView {
         pal: SettingsPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (tidy, auto_import, fav_limit, extra_folders, reset_hour, apps_scanning, games_scanning) = {
+        let (
+            tidy,
+            apps_source_mode,
+            auto_import,
+            fav_limit,
+            extra_folders,
+            reset_hour,
+            apps_scanning,
+            games_scanning,
+        ) = {
             let st = self.state.borrow();
             (
                 st.cfg.desktop_tidy,
+                st.cfg.apps_source_mode,
                 st.cfg.apps_auto_import,
                 st.cfg.game_favorite_limit,
                 st.cfg.extra_games_folders.clone(),
@@ -2504,6 +2514,7 @@ impl SettingsView {
         };
 
         let st_td = Rc::clone(&self.state);
+        let st_src = Rc::clone(&self.state);
         let st_ai = Rc::clone(&self.state);
         let st_fm = Rc::clone(&self.state);
         let st_fp = Rc::clone(&self.state);
@@ -2672,12 +2683,41 @@ impl SettingsView {
                     .child(add_extra_btn),
             );
 
+        let apps_source_seg = segmented_control(
+            "settings-apps-source",
+            &[
+                ("Auto", apps_source_mode == AppsSourceMode::Auto, AppsSourceMode::Auto),
+                (
+                    "Start Menu",
+                    apps_source_mode == AppsSourceMode::StartMenu,
+                    AppsSourceMode::StartMenu,
+                ),
+                (
+                    "Apps Folder",
+                    apps_source_mode == AppsSourceMode::AppsFolder,
+                    AppsSourceMode::AppsFolder,
+                ),
+                ("Both", apps_source_mode == AppsSourceMode::Both, AppsSourceMode::Both),
+            ],
+            pal,
+            move |val, cx| {
+                mutate_config(&st_src, cx, |c| c.apps_source_mode = val);
+            },
+        );
+
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
             .child(
                 section_card(pal, "Apps & Desktop")
+                    .child(setting_row(
+                        pal,
+                        "Apps source",
+                        "Auto uses Desktop\\Apps if populated, else falls back to Start Menu Programs.",
+                        apps_source_seg,
+                    ))
+                    .child(hairline(pal))
                     .child(setting_row(
                         pal,
                         "Tidy desktop",

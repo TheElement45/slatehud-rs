@@ -16,19 +16,23 @@ use slate_core::{
     APP_MAX_FAVORITES, AppCatalog, AppCategory, AppPrefEntry, AudioEndpointState, BatterySnapshot,
     CardId, CardVisibility, Config, CpuSnapshot, DiskIoSnapshot, FullscreenState, GameCatalog,
     GameCategory, GameFavoriteEntry, GamePrefEntry, GameRecord, GpuSnapshot, HistoryRing,
-    LayoutInput, LayoutPlan, MEDIA_COMPACT_IDLE_H, MediaCommand, MediaSnapshot, MonitorInfo,
-    NetworkSnapshot, NotesStore, PagefileSnapshot, PlaybackState, RamSnapshot, ThemeId,
-    UsageResetKind, UsageScope, UsageSnapshot, categorize_game_by_title, clamp_favorite_limit,
-    enforce_app_favorite_cap, monitor_dpi_scale, ordered_app_favorites, push_recent_game,
+    LayoutInput, LayoutPlan, MEDIA_COMPACT_IDLE_H, ManualAppEntry, ManualGameEntry, MediaCommand,
+    MediaSnapshot, MonitorInfo, NetworkSnapshot, NotesStore, PagefileSnapshot, PlaybackState,
+    RamSnapshot, ThemeId, UsageResetKind, UsageScope, UsageSnapshot, categorize_game_by_title,
+    clamp_favorite_limit, enforce_app_favorite_cap, format_game_override_rule, load_manual_apps,
+    load_manual_games, monitor_dpi_scale, ordered_app_favorites, push_recent_game,
+    remove_manual_app as remove_manual_entry, remove_manual_game as remove_manual_game_entry,
     resolve_monitor_layout, save_app_catalog, save_apps_preferences, save_game_catalog,
-    save_game_favorites, save_game_preferences, save_recent_games, write_bytes_atomic,
+    save_game_favorites, save_game_preferences, save_manual_apps, save_manual_games,
+    save_recent_games, upsert_manual_app, upsert_manual_game, write_bytes_atomic,
 };
 use slate_win32::{
     AppScanOptions, AppScanReport, AudioController, DesktopWidgetPin, DisplayProbe,
     GameScanOptions, GameScanReport, MediaEngine, SystemTray, VisualizerEngine,
     VisualizerSnapshot, apply_desktop_tidy, apply_dns_command, default_desktop_dir,
-    launch_app_or_uri, pick_config_export_json, pick_config_import_json, pick_game_target_exe,
-    read_legacy_scan_settings, scan_apps, scan_games,
+    launch_app_or_uri, pick_app_target, pick_config_export_json, pick_config_import_json,
+    pick_game_target_exe, pick_manual_game_target, read_legacy_scan_settings, scan_apps,
+    scan_games,
 };
 
 use crate::menu::{ContextMenuController, MenuItem, suite_menu_prefix};
@@ -185,6 +189,8 @@ pub struct AppState {
     pub dns_status_note: Option<String>,
     pub config_backup_status: Option<(String, bool)>,
     pub config_dialog_open: Arc<AtomicBool>,
+    pub app_dialog_open: Arc<AtomicBool>,
+    pub game_dialog_open: Arc<AtomicBool>,
     pub telemetry_poll_ms_atomic: Arc<AtomicU32>,
     pub slow_poll_on_battery_atomic: Arc<AtomicBool>,
 
@@ -213,6 +219,8 @@ pub struct AppState {
     pub worker_tx: Sender<WorkerCommand>,
     pub dns_feedback_tx: Sender<String>,
     pub config_dialog_tx: Sender<ConfigDialogResult>,
+    pub app_pick_tx: Sender<Result<Option<PathBuf>, String>>,
+    pub game_pick_tx: Sender<Result<Option<PathBuf>, String>>,
     pub apps_scan_tx: Sender<AppScanReport>,
     pub games_scan_tx: Sender<GameScanReport>,
     pub tray: Rc<SystemTray>,
@@ -293,6 +301,10 @@ impl AppState {
         self.data_dir.join("apps-catalog.json")
     }
 
+    pub fn apps_manual_path(&self) -> PathBuf {
+        self.data_dir.join("apps-manual.json")
+    }
+
     pub fn games_prefs_path(&self) -> PathBuf {
         self.data_dir.join("games-preferences.txt")
     }
@@ -311,6 +323,10 @@ impl AppState {
 
     pub fn games_catalog_path(&self) -> PathBuf {
         self.data_dir.join("games-catalog.json")
+    }
+
+    pub fn games_manual_path(&self) -> PathBuf {
+        self.data_dir.join("games-manual.json")
     }
 
     pub fn effective_media_accent(&self) -> Option<[u8; 3]> {
@@ -736,6 +752,59 @@ impl AppState {
         self.persist_apps_state();
     }
 
+    /// Launches the native `IFileOpenDialog` app picker (`.exe`, `.lnk`, `.url`) off-thread.
+    /// Returns `false` if another app picker dialog is already open.
+    pub fn spawn_pick_app(&self) -> bool {
+        if self
+            .app_dialog_open
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let guard = DialogOpenGuard(Arc::clone(&self.app_dialog_open));
+        let tx = self.app_pick_tx.clone();
+        let tx_err = self.app_pick_tx.clone();
+        if let Err(err) = thread::Builder::new()
+            .name("slate-pick-app".to_string())
+            .spawn(move || {
+                let guard = guard;
+                let res = pick_app_target().map_err(|e| format!("{e:#}"));
+                drop(guard);
+                let _ = tx.try_send(res);
+            })
+        {
+            let _ = tx_err.try_send(Err(format!("Failed to start app picker thread: {err}")));
+            return false;
+        }
+        true
+    }
+
+    pub fn add_manual_app_from_path(&mut self, path: PathBuf) {
+        let manual_path = self.apps_manual_path();
+        let mut entries = load_manual_apps(&manual_path).unwrap_or_default();
+        let entry = ManualAppEntry::from_path(path);
+        if upsert_manual_app(&mut entries, entry) {
+            if let Err(err) = save_manual_apps(&manual_path, &entries) {
+                eprintln!("[apps] failed to save {}: {err:#}", manual_path.display());
+            } else {
+                self.spawn_apps_scan();
+            }
+        }
+    }
+
+    pub fn remove_manual_app(&mut self, key: &str) {
+        let manual_path = self.apps_manual_path();
+        let mut entries = load_manual_apps(&manual_path).unwrap_or_default();
+        if remove_manual_entry(&mut entries, key)
+            && let Err(err) = save_manual_apps(&manual_path, &entries)
+        {
+            eprintln!("[apps] failed to save {}: {err:#}", manual_path.display());
+        }
+        self.apps_catalog.apps.retain(|a| a.key != key);
+        self.persist_apps_state();
+    }
+
     pub fn spawn_apps_scan(&mut self) {
         if self.apps_scanning {
             return;
@@ -743,7 +812,9 @@ impl AppState {
         self.apps_scanning = true;
 
         let prefs_path = self.apps_prefs_path();
+        let manual_path = self.apps_manual_path();
         let mut opts = AppScanOptions {
+            source_mode: self.cfg.apps_source_mode,
             auto_import: self.cfg.apps_auto_import,
             desktop_tidy: self.cfg.desktop_tidy,
             data_dir: self.data_dir.clone(),
@@ -751,6 +822,7 @@ impl AppState {
             icon_cache_dir: self.cache_dir.join("AppIcons"),
             ledger_path: self.cache_dir.join("apps-import.txt"),
             preferences_path: Some(prefs_path.clone()),
+            manual_apps_path: Some(manual_path),
             ..Default::default()
         };
 
@@ -815,6 +887,7 @@ impl AppState {
                     eprintln!("[apps] scan failed: {err:#}");
                     AppScanReport {
                         apps: Vec::new(),
+                        shortcut_folder: opts.apps_folder.unwrap_or_default(),
                         favorite_keys: Vec::new(),
                         counts_by_category: BTreeMap::new(),
                         imported_count: 0,
@@ -974,6 +1047,67 @@ impl AppState {
         self.persist_games_state();
     }
 
+    /// Launches the native `IFileOpenDialog` manual game picker (`.exe`, `.lnk`, `.url`) off-thread.
+    /// Returns `false` if another manual game picker dialog is already open.
+    pub fn spawn_pick_manual_game(&self) -> bool {
+        if self
+            .game_dialog_open
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let guard = DialogOpenGuard(Arc::clone(&self.game_dialog_open));
+        let tx = self.game_pick_tx.clone();
+        let tx_err = self.game_pick_tx.clone();
+        if let Err(err) = thread::Builder::new()
+            .name("slate-pick-manual-game".to_string())
+            .spawn(move || {
+                let guard = guard;
+                let res = pick_manual_game_target().map_err(|e| format!("{e:#}"));
+                drop(guard);
+                let _ = tx.try_send(res);
+            })
+        {
+            let _ = tx_err.try_send(Err(format!("Failed to start game picker thread: {err}")));
+            return false;
+        }
+        true
+    }
+
+    pub fn add_manual_game_from_path(&mut self, path: PathBuf) {
+        let manual_path = self.games_manual_path();
+        let mut entries = load_manual_games(&manual_path).unwrap_or_default();
+        let entry = ManualGameEntry::from_path(path);
+        if upsert_manual_game(&mut entries, entry) {
+            if let Err(err) = save_manual_games(&manual_path, &entries) {
+                eprintln!("[games] failed to save {}: {err:#}", manual_path.display());
+            } else {
+                self.spawn_games_scan();
+            }
+        }
+    }
+
+    pub fn remove_manual_game(&mut self, id: &str) {
+        let manual_path = self.games_manual_path();
+        let mut entries = load_manual_games(&manual_path).unwrap_or_default();
+        if remove_manual_game_entry(&mut entries, id)
+            && let Err(err) = save_manual_games(&manual_path, &entries)
+        {
+            eprintln!("[games] failed to save {}: {err:#}", manual_path.display());
+        }
+        self.games_catalog
+            .games
+            .retain(|g| !g.id.eq_ignore_ascii_case(id));
+        self.games_catalog
+            .favorites
+            .retain(|f| !f.eq_ignore_ascii_case(id));
+        self.games_catalog
+            .recents
+            .retain(|r| !r.eq_ignore_ascii_case(id));
+        self.persist_games_state();
+    }
+
     pub fn spawn_pick_game_target(&mut self, game: GameRecord) {
         let overrides_path = self.games_overrides_path();
         let scan_opts = self.build_game_scan_options();
@@ -998,13 +1132,13 @@ impl AppState {
                     .parent()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let new_rule = format!(
-                    "id:{} | {} | {} | {} | | {}",
-                    game.id,
-                    game.title,
-                    game.category.as_str(),
-                    chosen.to_string_lossy(),
-                    work_dir
+                let new_rule = format_game_override_rule(
+                    &game.id,
+                    &game.title,
+                    game.category,
+                    &chosen.to_string_lossy(),
+                    "",
+                    &work_dir,
                 );
                 let exact_prefix = format!("id:{} ", game.id).to_ascii_lowercase();
                 let exact_prefix_pipe = format!("id:{}|", game.id).to_ascii_lowercase();
@@ -1041,6 +1175,7 @@ impl AppState {
             favorites_path: Some(favorites_path.clone()),
             preferences_path: Some(preferences_path.clone()),
             recent_path: Some(recent_path.clone()),
+            manual_games_path: Some(self.games_manual_path()),
             favorite_limit: clamp_favorite_limit(self.cfg.game_favorite_limit),
             no_network: false,
             extract_icons: true,
@@ -1218,7 +1353,7 @@ pub fn mutate_config(
     cx: &mut App,
     mutate: impl FnOnce(&mut Config),
 ) {
-    let (colors_changed, layout_changed, worker_cfg) = {
+    let (colors_changed, layout_changed, apps_scan_needed, games_scan_needed, worker_cfg) = {
         let mut st = state.borrow_mut();
         let before = st.cfg.clone();
         mutate(&mut st.cfg);
@@ -1269,6 +1404,7 @@ pub fn mutate_config(
             || before.sys_lhm_enabled != st.cfg.sys_lhm_enabled
             || before.ui_animations != st.cfg.ui_animations
             || before.media_cover_accent != st.cfg.media_cover_accent
+            || before.apps_source_mode != st.cfg.apps_source_mode
             || before.apps_auto_import != st.cfg.apps_auto_import
             || before.desktop_tidy != st.cfg.desktop_tidy
             || before.game_favorite_limit != st.cfg.game_favorite_limit
@@ -1301,11 +1437,21 @@ pub fn mutate_config(
                 .store(st.cfg.slow_poll_on_battery, Ordering::Release);
         }
 
+        let apps_scan_needed = before.apps_source_mode != st.cfg.apps_source_mode;
+        let games_scan_needed = before.games_folder != st.cfg.games_folder
+            || before.extra_games_folders != st.cfg.extra_games_folders;
+        if apps_scan_needed {
+            st.spawn_apps_scan();
+        }
+        if games_scan_needed {
+            st.spawn_games_scan();
+        }
+
         if l_chg {
             st.apply_layout();
         }
         st.update_net_peaks();
-        (c_chg, l_chg, st.cfg.clone())
+        (c_chg, l_chg, apps_scan_needed, games_scan_needed, st.cfg.clone())
     };
 
     let worker_tx = state.borrow().worker_tx.clone();
@@ -1316,6 +1462,13 @@ pub fn mutate_config(
     }
     if colors_changed || layout_changed {
         notify_all_cards(state, cx);
+    } else {
+        if apps_scan_needed {
+            notify_card(state, CardId::Apps, cx);
+        }
+        if games_scan_needed {
+            notify_card(state, CardId::Games, cx);
+        }
     }
     notify_settings(state, cx);
 }
@@ -1343,6 +1496,9 @@ pub fn apply_config_replacement(
     let (worker_cfg, tidy_changed, tidy_next) = {
         let mut st = state.borrow_mut();
         let prev_tidy = st.cfg.desktop_tidy;
+        let prev_apps_mode = st.cfg.apps_source_mode;
+        let prev_games_folder = st.cfg.games_folder.clone();
+        let prev_extra_games = st.cfg.extra_games_folders.clone();
         st.cfg = next_cfg.normalized();
         let reset_hour = st.cfg.daily_reset_hour;
         let privacy = st.cfg.privacy_mode;
@@ -1355,6 +1511,12 @@ pub fn apply_config_replacement(
         st.save_config();
         st.tray.set_privacy_mode(privacy);
         st.vis_engine.set_decay(decay);
+        if prev_apps_mode != st.cfg.apps_source_mode {
+            st.spawn_apps_scan();
+        }
+        if prev_games_folder != st.cfg.games_folder || prev_extra_games != st.cfg.extra_games_folders {
+            st.spawn_games_scan();
+        }
         st.apply_layout();
         st.update_net_peaks();
         (st.cfg.clone(), prev_tidy != st.cfg.desktop_tidy, st.cfg.desktop_tidy)

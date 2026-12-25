@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 
 use gpui::{
     Context, Entity, FontWeight, MouseButton, ObjectFit, Render, ScrollDelta, ScrollEvent, Window,
@@ -191,6 +192,19 @@ impl AppsCardView {
                     v.update(cx, |_, cx| cx.notify());
                 }
             }));
+            if entry.is_manual {
+                items.push(MenuItem::separator());
+                let st_rm = Rc::clone(&self.state);
+                let key_rm = entry.key.clone();
+                items.push(MenuItem::action("Remove app", false, move |cx| {
+                    let st_d = Rc::clone(&st_rm);
+                    let key_d = key_rm.clone();
+                    cx.defer(move |cx| {
+                        st_d.borrow_mut().remove_manual_app(&key_d);
+                        notify_card(&st_d, CardId::Apps, cx);
+                    });
+                }));
+            }
             menu.open(items, colors, scale, cx);
             return;
         }
@@ -292,6 +306,18 @@ impl AppsCardView {
                 }
             }));
         }
+        if entry.is_manual {
+            let st_rm = Rc::clone(&self.state);
+            let key_rm = entry.key.clone();
+            items.push(MenuItem::action("Remove app", false, move |cx| {
+                let st_d = Rc::clone(&st_rm);
+                let key_d = key_rm.clone();
+                cx.defer(move |cx| {
+                    st_d.borrow_mut().remove_manual_app(&key_d);
+                    notify_card(&st_d, CardId::Apps, cx);
+                });
+            }));
+        }
 
         menu.open(items, colors, scale, cx);
     }
@@ -346,7 +372,7 @@ fn app_icon(
 
 impl Render for AppsCardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (colors, scale, text_scale, card_height, apps, apps_folder, scanning) = {
+        let (colors, scale, text_scale, card_height, apps, apps_folder, scanning, add_dialog_open) = {
             let st = self.state.borrow();
             (
                 st.colors(),
@@ -356,6 +382,7 @@ impl Render for AppsCardView {
                 st.apps_catalog.apps.clone(),
                 st.apps_catalog.shortcut_folder.clone(),
                 st.apps_scanning,
+                st.app_dialog_open.load(Ordering::Acquire),
             )
         };
         let t_scale = scale * text_scale;
@@ -419,6 +446,7 @@ impl Render for AppsCardView {
         let page_items = &filtered[start..end];
 
         let st_dismiss = Rc::clone(&self.state);
+        let st_add = Rc::clone(&self.state);
         let st_scan = Rc::clone(&self.state);
         let folder_for_open = apps_folder.clone();
 
@@ -941,6 +969,46 @@ impl Render for AppsCardView {
                                         cx.notify();
                                     }),
                                 ),
+                            )
+                            .child(
+                                div()
+                                    .id("apps-add-btn")
+                                    .px(px(6.0 * scale))
+                                    .h(px(16.0 * scale))
+                                    .rounded(px(colors.inner_radius(4.0, 6.0) * scale))
+                                    .bg(colors.pill)
+                                    .border_1()
+                                    .border_color(if add_dialog_open {
+                                        colors.accent
+                                    } else {
+                                        colors.divider
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(9.5 * scale))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if add_dialog_open {
+                                        colors.accent
+                                    } else {
+                                        colors.secondary
+                                    })
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        s.bg(colors.tile_hover_surface())
+                                            .border_color(colors.accent)
+                                    })
+                                    .tooltip(TextTooltip::factory(
+                                        "Add an app (.exe, .lnk, .url)",
+                                        colors,
+                                    ))
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        if st_add.borrow().spawn_pick_app() {
+                                            notify_card(&st_add, CardId::Apps, cx);
+                                        }
+                                    })
+                                    .child(if add_dialog_open { "..." } else { "+ Add" }),
                             )
                             .child(
                                 div()

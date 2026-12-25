@@ -1,8 +1,8 @@
-//! Native Game Hub scanner replacing `ScanGames.ps1`, `GameDiscovery.ps1`, and `GameIcons.ps1`.
-//! Discovers Steam (registry + VDF/ACF), Epic v1/v2, HoYoPlay, Standalone BFS (depth 4),
-//! and `Desktop\Games`. Resolves optional SteamSpy/Steam Store genres via `slate-win32::http`
-//! (2 s timeout, 2-failure circuit breaker per provider, 40 s budget), and extracts 128 px PNG
-//! icons locally — including **Discord** (fixing the legacy missing-Discord icon bug).
+//! Native Game Hub scanner for Steam (registry + VDF/ACF), Epic v1/v2, Riot Games, GOG Galaxy,
+//! Ubisoft Connect, Battle.net, Xbox / Microsoft Store, HoYoPlay, Standalone BFS (depth 4),
+//! `Desktop\Games`, and manual entries (`games-manual.json`). Resolves optional SteamSpy/Steam Store
+//! genres via `slate-win32::http` (2 s timeout, 2-failure circuit breaker per provider, 40 s budget),
+//! builds a dynamic platform rail of only installed launchers, and extracts 128 px PNG icons locally.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
@@ -10,31 +10,40 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use image::ImageFormat;
+use image::imageops::FilterType;
 use slate_core::{
     CandidateExe, EPIC_CATALOG_CACHE_MAX_BYTES, EXCLUDED_INSTALL_DIRS,
     EXCLUDED_TOP_LEVEL_GAME_FOLDERS, GAME_CATALOG_VERSION, GAME_DEFAULT_FAVORITE_LIMIT,
-    GameCatalog, GameCategory,
-    GameOverrideRule, GameRecord, GameSourceKind, GenreCache, PlatformEntry, SourceScanResult,
-    apply_game_override, categorize_game_by_title, choose_game_target, clamp_favorite_limit,
-    clean_game_title, clean_steam_title, default_cache_dir, default_data_dir, expand_env_vars,
-    game_icon_cache_hash, game_id, is_excluded_game_exe, is_excluded_game_source,
-    is_excluded_icon_exe, is_excluded_steam_title, is_game_uri, is_platform_shortcut,
-    is_play_script, load_game_catalog, load_recent_games, match_hoyo_exe, match_hoyo_folder,
-    merge_game_sources, parse_epic_catalog_cache_json, parse_epic_launch_url_identity,
+    GameCatalog, GameCategory, GameOverrideRule, GameRecord, GameSourceKind, GenreCache,
+    ManualGameEntry, PlatformEntry, SourceScanResult, apply_game_override, battlenet_slug,
+    categorize_game_by_title, choose_game_target, clamp_favorite_limit, clean_game_title,
+    clean_steam_title, default_cache_dir, default_data_dir, expand_env_vars,
+    extract_battlenet_uid, filter_available_platforms, format_riot_launch_args,
+    game_icon_cache_hash, game_id, is_battlenet_client_entry, is_excluded_game_exe,
+    is_excluded_game_source, is_excluded_icon_exe, is_excluded_steam_title, is_game_uri,
+    is_platform_shortcut, is_play_script, is_shell_apps_folder, load_game_catalog,
+    load_manual_games, load_recent_games, map_battlenet_product_code, match_hoyo_exe,
+    match_hoyo_folder, match_xbox_package_family_name, merge_game_sources,
+    merge_manual_game_entries, parse_epic_catalog_cache_json, parse_epic_launch_url_identity,
     parse_epic_v1_item_json, parse_epic_v2_installations_jsonl, parse_game_favorites,
     parse_game_overrides_rules, parse_game_preferences, parse_icon_location,
-    parse_launcher_ini_target, parse_steam_appmanifest_acf, parse_steam_library_folders_vdf,
+    parse_launcher_ini_target, parse_microsoft_game_config, parse_riot_client_installs_json,
+    parse_riot_uninstall_product, parse_steam_appmanifest_acf, parse_steam_library_folders_vdf,
     parse_steam_store_category_json, parse_steamspy_category_json, parse_url_shortcut_ini,
-    save_game_catalog, source_id,
+    save_game_catalog, source_id, write_bytes_atomic, xbox_game_display_title, xbox_game_id,
 };
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
 use crate::http::http_get_bytes;
 use crate::icons::{
-    ICON_CACHE_GC_MAX_AGE_SECS, ensure_fallback_icon, extract_icon_png_atomic, gc_icon_cache,
+    ICON_CACHE_GC_MAX_AGE_SECS, ICON_SIZE_PX, ensure_fallback_icon, extract_icon_png_atomic,
+    gc_icon_cache,
 };
 use crate::scanners::{
-    default_desktop_dir, file_mtime_dotnet_ticks, read_lnk_shortcut, read_reg_string,
+    default_desktop_dir, file_mtime_dotnet_ticks, list_reg_subkeys, read_lnk_shortcut,
+    read_reg_string,
 };
 
 const GENRE_HTTP_TIMEOUT_MS: i32 = 2_000;
@@ -42,6 +51,7 @@ const GENRE_HTTP_MAX_BYTES: usize = 512 * 1024;
 const GENRE_LOOKUP_BUDGET_SECS: u64 = 40;
 const MAX_PROVIDER_FAIL_STREAK: u32 = 2;
 const BFS_MAX_DEPTH: usize = 4;
+const DRIVE_FIXED: u32 = 3;
 
 /// Configuration for `scan_games`.
 #[derive(Debug, Clone)]
@@ -58,6 +68,7 @@ pub struct GameScanOptions {
     pub favorites_path: Option<PathBuf>,
     pub preferences_path: Option<PathBuf>,
     pub recent_path: Option<PathBuf>,
+    pub manual_games_path: Option<PathBuf>,
     pub favorite_limit: usize,
     pub no_network: bool,
     pub extract_icons: bool,
@@ -81,6 +92,7 @@ impl Default for GameScanOptions {
             favorites_path: None,
             preferences_path: None,
             recent_path: None,
+            manual_games_path: None,
             favorite_limit: GAME_DEFAULT_FAVORITE_LIMIT,
             no_network: false,
             extract_icons: true,
@@ -261,17 +273,25 @@ pub fn scan_games(opts: &GameScanOptions) -> Result<GameScanReport> {
         .or_else(|| default_desktop_dir().map(|d| d.join("Games")));
 
     let steam_libs = discover_steam_libraries(&opts.excluded_drives, &mut warnings);
-    let mut platforms = build_platform_entries(opts, &steam_libs, desktop_games.as_deref());
+    let riot_client_exe = find_riot_client_exe();
+    let battlenet_exe = find_battlenet_exe();
+    let appmodel_packages = list_reg_subkeys(
+        HKEY_CURRENT_USER,
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+    );
+    let xbox_roots = discover_xbox_roots(&game_roots, &opts.excluded_drives);
 
     let genre_cache_path = opts.cache_dir.join("steam_genres.json");
     let mut genres = GenreLookupCtx::new(&genre_cache_path, opts.no_network);
     let mut discovered_icon_exes: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut icon_overrides: BTreeMap<String, (String, i32)> = BTreeMap::new();
+    let mut logo_overrides: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut results: Vec<SourceScanResult> = Vec::new();
 
     // 1. Steam libraries
     for lib in &steam_libs {
         let src_id = source_id("steam", lib);
-        match find_steam_games(lib, &src_id, &override_rules, &mut genres) {
+        match find_steam_games(lib, &src_id, &override_rules, &mut genres, &mut warnings) {
             Ok(games) => results.push(SourceScanResult {
                 source: src_id,
                 kind: GameSourceKind::Steam,
@@ -399,7 +419,112 @@ pub fn scan_games(opts: &GameScanOptions) -> Result<GameScanReport> {
         }
     }
 
-    // 5. Desktop\Games (shortcuts + standalone folders)
+    // 5. Riot Games (`HKCU\...\Uninstall\Riot Game *` + RiotClientInstalls.json)
+    match find_riot_games(
+        riot_client_exe.as_deref(),
+        &opts.excluded_drives,
+        &override_rules,
+        &mut icon_overrides,
+    ) {
+        Ok(games) if !games.is_empty() => results.push(SourceScanResult {
+            source: "riot:hkcu_uninstall".to_string(),
+            kind: GameSourceKind::Riot,
+            success: true,
+            games,
+        }),
+        Ok(_) => {}
+        Err(err) => warnings.push(format!("Riot Games: {err:#}")),
+    }
+
+    // 6. GOG Galaxy (`HKLM\SOFTWARE\WOW6432Node\GOG.com\Games\*`)
+    match find_gog_games(
+        &opts.excluded_drives,
+        &override_rules,
+        &mut discovered_icon_exes,
+    ) {
+        Ok(games) if !games.is_empty() => results.push(SourceScanResult {
+            source: "gog:hklm_wow6432".to_string(),
+            kind: GameSourceKind::Gog,
+            success: true,
+            games,
+        }),
+        Ok(_) => {}
+        Err(err) => warnings.push(format!("GOG Galaxy: {err:#}")),
+    }
+
+    // 7. Ubisoft Connect (`HKLM\SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs\*`)
+    match find_ubisoft_games(
+        &opts.excluded_drives,
+        &override_rules,
+        &mut icon_overrides,
+        &mut discovered_icon_exes,
+    ) {
+        Ok(games) if !games.is_empty() => results.push(SourceScanResult {
+            source: "ubisoft:hklm_wow6432".to_string(),
+            kind: GameSourceKind::Ubisoft,
+            success: true,
+            games,
+        }),
+        Ok(_) => {}
+        Err(err) => warnings.push(format!("Ubisoft Connect: {err:#}")),
+    }
+
+    // 8. Battle.net (`HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*`)
+    match find_battlenet_games(
+        battlenet_exe.as_deref(),
+        &opts.excluded_drives,
+        &override_rules,
+        &mut icon_overrides,
+        &mut discovered_icon_exes,
+    ) {
+        Ok(games) if !games.is_empty() => results.push(SourceScanResult {
+            source: "battlenet:hklm_wow6432".to_string(),
+            kind: GameSourceKind::BattleNet,
+            success: true,
+            games,
+        }),
+        Ok(_) => {}
+        Err(err) => warnings.push(format!("Battle.net: {err:#}")),
+    }
+
+    // 9. Xbox / Microsoft Store PC Games (`<root>\XboxGames\*\Content\MicrosoftGame.config`)
+    let mut found_xbox_games = false;
+    for xbox_root in &xbox_roots {
+        let src_id = source_id("xbox", xbox_root);
+        match find_xbox_games(
+            xbox_root,
+            &src_id,
+            &appmodel_packages,
+            &opts.excluded_drives,
+            &override_rules,
+            &mut logo_overrides,
+            &mut discovered_icon_exes,
+        ) {
+            Ok(games) if !games.is_empty() => {
+                found_xbox_games = true;
+                results.push(SourceScanResult {
+                    source: src_id,
+                    kind: GameSourceKind::Xbox,
+                    success: true,
+                    games,
+                });
+            }
+            Ok(_) => {}
+            Err(err) => warnings.push(format!("Xbox root {}: {err:#}", xbox_root.display())),
+        }
+    }
+
+    let mut platforms = build_platform_entries(
+        opts,
+        &steam_libs,
+        desktop_games.as_deref(),
+        riot_client_exe.as_deref(),
+        battlenet_exe.as_deref(),
+        &appmodel_packages,
+        found_xbox_games,
+    );
+
+    // 10. Desktop\Games (shortcuts + standalone folders)
     if let Some(ref desk_games) = desktop_games
         && desk_games.is_dir()
         && !is_excluded_game_source(desk_games, &opts.excluded_drives)
@@ -428,12 +553,29 @@ pub fn scan_games(opts: &GameScanOptions) -> Result<GameScanReport> {
         });
     }
 
+    let mut games = merge_game_sources(&previous, &results, &platforms);
+    games.retain(|g| g.folder.is_empty() || !is_excluded_game_source(Path::new(&g.folder), &opts.excluded_drives));
+
+    // Merge user-added manual entries from `games-manual.json`.
+    let manual_path = opts
+        .manual_games_path
+        .clone()
+        .unwrap_or_else(|| opts.data_dir.join("games-manual.json"));
+    let manual_entries = match load_manual_games(&manual_path) {
+        Ok(list) => list,
+        Err(err) => {
+            warnings.push(format!("games-manual.json skipped: {err:#}"));
+            Vec::new()
+        }
+    };
+    if !manual_entries.is_empty() {
+        let manual_records = resolve_manual_game_records(&manual_entries, &override_rules, &mut genres);
+        merge_manual_game_entries(&mut games, manual_records);
+    }
+
     if genres.cache.dirty {
         let _ = genres.cache.save_atomic(&genre_cache_path);
     }
-
-    let mut games = merge_game_sources(&previous, &results, &platforms);
-    games.retain(|g| g.folder.is_empty() || !is_excluded_game_source(Path::new(&g.folder), &opts.excluded_drives));
 
     // Apply fallback title categorization for anything still `OTHER` without an override.
     for game in &mut games {
@@ -480,6 +622,7 @@ pub fn scan_games(opts: &GameScanOptions) -> Result<GameScanReport> {
                     && cat != GameCategory::Hide
                 {
                     game.category = cat;
+                    game.presentation_override = true;
                 }
             }
         }
@@ -527,6 +670,8 @@ pub fn scan_games(opts: &GameScanOptions) -> Result<GameScanReport> {
             let (path, is_fb) = resolve_and_cache_game_icon(
                 game,
                 &discovered_icon_exes,
+                &icon_overrides,
+                &logo_overrides,
                 &opts.icon_cache_dir,
                 fallback.as_deref(),
             );
@@ -612,6 +757,707 @@ pub fn scan_games(opts: &GameScanOptions) -> Result<GameScanReport> {
     })
 }
 
+fn list_fixed_drive_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    // SAFETY: `GetLogicalDrives` has no preconditions.
+    let mask = unsafe { GetLogicalDrives() };
+    for idx in 0..26u32 {
+        if (mask & (1u32 << idx)) == 0 {
+            continue;
+        }
+        let ch = (b'A' + idx as u8) as char;
+        let root_str = format!("{ch}:\\");
+        let root_w = windows::core::HSTRING::from(root_str.as_str());
+        // SAFETY: valid NUL-terminated drive root path.
+        if unsafe { GetDriveTypeW(&root_w) } == DRIVE_FIXED {
+            roots.push(PathBuf::from(root_str));
+        }
+    }
+    roots
+}
+
+fn discover_xbox_roots(game_roots: &[PathBuf], excluded: &[String]) -> Vec<PathBuf> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut roots = Vec::new();
+    let mut push_root = |p: PathBuf| {
+        if is_excluded_game_source(&p, excluded) || !p.is_dir() {
+            return;
+        }
+        let key = p
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        if !key.is_empty() && seen.insert(key) {
+            roots.push(p);
+        }
+    };
+
+    for drive in list_fixed_drive_roots() {
+        push_root(drive.join("XboxGames"));
+    }
+    for root in game_roots {
+        if root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("XboxGames"))
+        {
+            push_root(root.clone());
+        }
+    }
+    roots
+}
+
+fn find_riot_client_exe() -> Option<String> {
+    if let Some(prog_data) = std::env::var_os("ProgramData") {
+        let installs_json = PathBuf::from(prog_data).join(r"Riot Games\RiotClientInstalls.json");
+        if let Ok(bytes) = fs::read(&installs_json)
+            && let Ok(parsed) = parse_riot_client_installs_json(&bytes)
+            && let Some(exe) = parsed.preferred_client_exe()
+        {
+            let norm = exe.replace('/', "\\");
+            if Path::new(&norm).is_file() {
+                return Some(norm);
+            }
+        }
+    }
+    let fallback = Path::new(r"C:\Riot Games\Riot Client\RiotClientServices.exe");
+    fallback.is_file().then(|| fallback.to_string_lossy().into_owned())
+}
+
+fn find_riot_games(
+    riot_client_exe: Option<&str>,
+    excluded: &[String],
+    overrides: &[GameOverrideRule],
+    icon_overrides: &mut BTreeMap<String, (String, i32)>,
+) -> Result<Vec<GameRecord>> {
+    const UNINSTALL_ROOT: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+    let Some(client_exe) = riot_client_exe.filter(|p| Path::new(p).is_file()) else {
+        return Ok(Vec::new());
+    };
+
+    let mut games = Vec::new();
+    for key_name in list_reg_subkeys(HKEY_CURRENT_USER, UNINSTALL_ROOT) {
+        if key_name.len() < 10 || !key_name[..10].eq_ignore_ascii_case("Riot Game ") {
+            continue;
+        }
+        let subkey = format!(r"{UNINSTALL_ROOT}\{key_name}");
+        let uninstall_str =
+            read_reg_string(HKEY_CURRENT_USER, &subkey, Some("UninstallString")).unwrap_or_default();
+        let Some(prod) = parse_riot_uninstall_product(&key_name, &uninstall_str) else {
+            continue;
+        };
+        let install_loc = read_reg_string(HKEY_CURRENT_USER, &subkey, Some("InstallLocation"))
+            .unwrap_or_default()
+            .replace('/', "\\");
+        let folder_path = if !install_loc.trim().is_empty() {
+            let p = PathBuf::from(install_loc.trim());
+            if is_excluded_game_source(&p, excluded) || !p.is_dir() {
+                continue;
+            }
+            p
+        } else {
+            Path::new(client_exe)
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default()
+        };
+
+        let display_name = read_reg_string(HKEY_CURRENT_USER, &subkey, Some("DisplayName"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| prod.product.replace('_', " "));
+        let default_args = format_riot_launch_args(&prod.product, prod.patchline.as_deref());
+        let ov = apply_game_override(overrides, &prod.id, &key_name, &display_name, client_exe);
+        if ov.category == Some(GameCategory::Hide) {
+            continue;
+        }
+
+        if let Some(raw_icon) = read_reg_string(HKEY_CURRENT_USER, &subkey, Some("DisplayIcon")) {
+            let (icon_src, icon_idx) = parse_icon_location(&raw_icon);
+            if !icon_src.is_empty() && Path::new(&icon_src).is_file() {
+                icon_overrides.insert(prod.id.to_ascii_lowercase(), (icon_src, icon_idx));
+            }
+        }
+
+        let arguments = if !ov.arguments.is_empty() {
+            ov.arguments
+        } else if ov.path.eq_ignore_ascii_case(client_exe) {
+            default_args
+        } else {
+            String::new()
+        };
+
+        games.push(build_game_record(
+            prod.id,
+            ov.title,
+            ov.path,
+            "riot:hkcu_uninstall".to_string(),
+            GameSourceKind::Riot,
+            folder_path.to_string_lossy().into_owned(),
+            ov.category.unwrap_or(GameCategory::Other),
+            arguments,
+            ov.working_dir,
+            "platform".to_string(),
+            ov.applied,
+            Vec::new(),
+            false,
+            false,
+        ));
+    }
+    Ok(games)
+}
+
+fn find_gog_galaxy_exe() -> Option<String> {
+    if let Some(dir) = read_reg_string(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\WOW6432Node\GOG.com\GalaxyClient\paths",
+        Some("client"),
+    ) {
+        let exe = PathBuf::from(dir.trim()).join("GalaxyClient.exe");
+        if exe.is_file() {
+            return Some(exe.to_string_lossy().into_owned());
+        }
+    }
+    for candidate in [
+        r"C:\Program Files (x86)\GOG Galaxy\GalaxyClient.exe",
+        r"C:\Program Files\GOG Galaxy\GalaxyClient.exe",
+    ] {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return Some(p.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn find_gog_games(
+    excluded: &[String],
+    overrides: &[GameOverrideRule],
+    discovered_icon_exes: &mut BTreeMap<String, PathBuf>,
+) -> Result<Vec<GameRecord>> {
+    const GOG_GAMES_ROOT: &str = r"SOFTWARE\WOW6432Node\GOG.com\Games";
+    let mut games = Vec::new();
+    for key_name in list_reg_subkeys(HKEY_LOCAL_MACHINE, GOG_GAMES_ROOT) {
+        let subkey = format!(r"{GOG_GAMES_ROOT}\{key_name}");
+        let gog_id = read_reg_string(HKEY_LOCAL_MACHINE, &subkey, Some("gameID"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| key_name.clone());
+        let raw_exe = read_reg_string(HKEY_LOCAL_MACHINE, &subkey, Some("exe"))
+            .map(|s| s.trim().trim_matches('"').to_string())
+            .unwrap_or_default();
+        let raw_path = read_reg_string(HKEY_LOCAL_MACHINE, &subkey, Some("path"))
+            .map(|s| s.trim().trim_matches('"').to_string())
+            .unwrap_or_default();
+        let raw_work_dir = read_reg_string(HKEY_LOCAL_MACHINE, &subkey, Some("workingDir"))
+            .map(|s| s.trim().trim_matches('"').to_string())
+            .unwrap_or_default();
+
+        let exe_path = Path::new(&raw_exe);
+        let dir_path = Path::new(&raw_path);
+        let has_exe = !raw_exe.is_empty() && exe_path.is_file();
+        let has_dir = !raw_path.is_empty() && dir_path.is_dir();
+        if !has_exe && !has_dir {
+            continue;
+        }
+
+        let folder = if has_dir {
+            dir_path.to_path_buf()
+        } else {
+            exe_path.parent().map(Path::to_path_buf).unwrap_or_default()
+        };
+        if !folder.as_os_str().is_empty() && is_excluded_game_source(&folder, excluded) {
+            continue;
+        }
+
+        let game_name = read_reg_string(HKEY_LOCAL_MACHINE, &subkey, Some("gameName"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                folder
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(clean_game_title)
+            })
+            .unwrap_or_else(|| gog_id.clone());
+
+        let target = if has_exe {
+            raw_exe.clone()
+        } else {
+            let scan = scan_install_files_bfs(&folder, BFS_MAX_DEPTH);
+            if let Some(best_ico) = scan.best_icon_exe {
+                discovered_icon_exes.insert(folder.to_string_lossy().to_ascii_lowercase(), best_ico);
+            }
+            let Some(choice) = choose_game_target(
+                &folder.to_string_lossy(),
+                &game_name,
+                None,
+                None,
+                &scan.exes,
+                &scan.scripts,
+            ) else {
+                continue;
+            };
+            choice.path
+        };
+
+        let id = format!("gog:{}", gog_id.to_ascii_lowercase());
+        let ov = apply_game_override(overrides, &id, &game_name, &game_name, &target);
+        if ov.category == Some(GameCategory::Hide) {
+            continue;
+        }
+        let work_dir = if !ov.working_dir.is_empty() {
+            ov.working_dir
+        } else if !raw_work_dir.is_empty() && Path::new(&raw_work_dir).is_dir() {
+            raw_work_dir
+        } else {
+            String::new()
+        };
+
+        games.push(build_game_record(
+            id,
+            ov.title,
+            ov.path,
+            "gog:hklm_wow6432".to_string(),
+            GameSourceKind::Gog,
+            folder.to_string_lossy().into_owned(),
+            ov.category.unwrap_or(GameCategory::Other),
+            ov.arguments,
+            work_dir,
+            "platform".to_string(),
+            ov.applied,
+            Vec::new(),
+            false,
+            false,
+        ));
+    }
+    Ok(games)
+}
+
+fn find_ubisoft_connect_exe() -> Option<String> {
+    if let Some(dir) = read_reg_string(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\WOW6432Node\Ubisoft\Launcher",
+        Some("InstallDir"),
+    ) {
+        let base = PathBuf::from(dir.trim());
+        for exe_name in ["UbisoftConnect.exe", "upc.exe"] {
+            let exe = base.join(exe_name);
+            if exe.is_file() {
+                return Some(exe.to_string_lossy().into_owned());
+            }
+        }
+    }
+    for candidate in [
+        r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\UbisoftConnect.exe",
+        r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\upc.exe",
+        r"C:\Program Files\Ubisoft\Ubisoft Game Launcher\UbisoftConnect.exe",
+    ] {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return Some(p.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn find_ubisoft_games(
+    excluded: &[String],
+    overrides: &[GameOverrideRule],
+    icon_overrides: &mut BTreeMap<String, (String, i32)>,
+    discovered_icon_exes: &mut BTreeMap<String, PathBuf>,
+) -> Result<Vec<GameRecord>> {
+    const INSTALLS_ROOT: &str = r"SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs";
+    const UNINSTALL_ROOT: &str = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
+
+    let mut games = Vec::new();
+    for install_id in list_reg_subkeys(HKEY_LOCAL_MACHINE, INSTALLS_ROOT) {
+        let subkey = format!(r"{INSTALLS_ROOT}\{install_id}");
+        let Some(raw_dir) = read_reg_string(HKEY_LOCAL_MACHINE, &subkey, Some("InstallDir")) else {
+            continue;
+        };
+        let folder = PathBuf::from(raw_dir.replace('/', "\\").trim());
+        if !folder.is_dir() || is_excluded_game_source(&folder, excluded) {
+            continue;
+        }
+
+        let uninstall_key = format!(r"{UNINSTALL_ROOT}\Uplay Install {install_id}");
+        let display_name = read_reg_string(HKEY_LOCAL_MACHINE, &uninstall_key, Some("DisplayName"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                folder
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(clean_game_title)
+            })
+            .unwrap_or_else(|| format!("Ubisoft Game {install_id}"));
+
+        let id = format!("ubisoft:{}", install_id.trim().to_ascii_lowercase());
+        let launch_uri = format!("uplay://launch/{}/0", install_id.trim());
+        let ov = apply_game_override(overrides, &id, &display_name, &display_name, &launch_uri);
+        if ov.category == Some(GameCategory::Hide) {
+            continue;
+        }
+
+        if let Some(raw_icon) =
+            read_reg_string(HKEY_LOCAL_MACHINE, &uninstall_key, Some("DisplayIcon"))
+        {
+            let (icon_src, icon_idx) = parse_icon_location(&raw_icon);
+            if !icon_src.is_empty() && Path::new(&icon_src).is_file() {
+                icon_overrides.insert(id.to_ascii_lowercase(), (icon_src, icon_idx));
+            }
+        }
+        let scan = scan_install_files_bfs(&folder, BFS_MAX_DEPTH);
+        if let Some(best_ico) = scan.best_icon_exe {
+            discovered_icon_exes.insert(folder.to_string_lossy().to_ascii_lowercase(), best_ico);
+        }
+
+        games.push(build_game_record(
+            id,
+            ov.title,
+            ov.path,
+            "ubisoft:hklm_wow6432".to_string(),
+            GameSourceKind::Ubisoft,
+            folder.to_string_lossy().into_owned(),
+            ov.category.unwrap_or(GameCategory::Other),
+            ov.arguments,
+            ov.working_dir,
+            "platform".to_string(),
+            ov.applied,
+            Vec::new(),
+            false,
+            false,
+        ));
+    }
+    Ok(games)
+}
+
+fn find_battlenet_exe() -> Option<String> {
+    for subkey in [
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Battle.net",
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Battle.net",
+    ] {
+        if let Some(loc) = read_reg_string(HKEY_LOCAL_MACHINE, subkey, Some("InstallLocation")) {
+            let exe = PathBuf::from(loc.trim()).join("Battle.net.exe");
+            if exe.is_file() {
+                return Some(exe.to_string_lossy().into_owned());
+            }
+        }
+        if let Some(raw_icon) = read_reg_string(HKEY_LOCAL_MACHINE, subkey, Some("DisplayIcon")) {
+            let (src, _) = parse_icon_location(&raw_icon);
+            if !src.is_empty() && Path::new(&src).is_file() {
+                return Some(src);
+            }
+        }
+    }
+    for candidate in [
+        r"C:\Program Files (x86)\Battle.net\Battle.net.exe",
+        r"C:\Program Files\Battle.net\Battle.net.exe",
+    ] {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return Some(p.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn find_battlenet_games(
+    battlenet_exe: Option<&str>,
+    excluded: &[String],
+    overrides: &[GameOverrideRule],
+    icon_overrides: &mut BTreeMap<String, (String, i32)>,
+    discovered_icon_exes: &mut BTreeMap<String, PathBuf>,
+) -> Result<Vec<GameRecord>> {
+    const UNINSTALL_ROOT: &str = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
+    let mut games = Vec::new();
+
+    for key_name in list_reg_subkeys(HKEY_LOCAL_MACHINE, UNINSTALL_ROOT) {
+        let subkey = format!(r"{UNINSTALL_ROOT}\{key_name}");
+        let uninstall_str =
+            read_reg_string(HKEY_LOCAL_MACHINE, &subkey, Some("UninstallString")).unwrap_or_default();
+        let Some(uid) = extract_battlenet_uid(&uninstall_str) else {
+            continue;
+        };
+        let display_name = read_reg_string(HKEY_LOCAL_MACHINE, &subkey, Some("DisplayName"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| key_name.clone());
+        if is_battlenet_client_entry(&key_name, &display_name, Some(&uid)) {
+            continue;
+        }
+        let Some(install_loc) =
+            read_reg_string(HKEY_LOCAL_MACHINE, &subkey, Some("InstallLocation"))
+        else {
+            continue;
+        };
+        let folder = PathBuf::from(install_loc.replace('/', "\\").trim());
+        if !folder.is_dir() || is_excluded_game_source(&folder, excluded) {
+            continue;
+        }
+
+        let scan = scan_install_files_bfs(&folder, BFS_MAX_DEPTH);
+        if let Some(ref best_ico) = scan.best_icon_exe {
+            discovered_icon_exes
+                .insert(folder.to_string_lossy().to_ascii_lowercase(), best_ico.clone());
+        }
+
+        let default_target = if let Some(code) = map_battlenet_product_code(&uid, &display_name) {
+            format!("battlenet://{code}")
+        } else if let Some(bnet) = battlenet_exe.filter(|p| Path::new(p).is_file()) {
+            bnet.to_string()
+        } else if let Some(choice) = choose_game_target(
+            &folder.to_string_lossy(),
+            &display_name,
+            None,
+            None,
+            &scan.exes,
+            &scan.scripts,
+        ) {
+            choice.path
+        } else {
+            continue;
+        };
+
+        let slug = battlenet_slug(Some(&uid), &display_name);
+        if slug.is_empty() {
+            continue;
+        }
+        let id = format!("battlenet:{slug}");
+        let ov = apply_game_override(overrides, &id, &display_name, &display_name, &default_target);
+        if ov.category == Some(GameCategory::Hide) {
+            continue;
+        }
+
+        if let Some(raw_icon) = read_reg_string(HKEY_LOCAL_MACHINE, &subkey, Some("DisplayIcon")) {
+            let (icon_src, icon_idx) = parse_icon_location(&raw_icon);
+            if !icon_src.is_empty() && Path::new(&icon_src).is_file() {
+                icon_overrides.insert(id.to_ascii_lowercase(), (icon_src, icon_idx));
+            }
+        }
+
+        games.push(build_game_record(
+            id,
+            ov.title,
+            ov.path,
+            "battlenet:hklm_wow6432".to_string(),
+            GameSourceKind::BattleNet,
+            folder.to_string_lossy().into_owned(),
+            ov.category.unwrap_or(GameCategory::Other),
+            ov.arguments,
+            ov.working_dir,
+            "platform".to_string(),
+            ov.applied,
+            Vec::new(),
+            false,
+            false,
+        ));
+    }
+    Ok(games)
+}
+
+fn find_xbox_games(
+    xbox_root: &Path,
+    src_id: &str,
+    appmodel_packages: &[String],
+    excluded: &[String],
+    overrides: &[GameOverrideRule],
+    logo_overrides: &mut BTreeMap<String, PathBuf>,
+    discovered_icon_exes: &mut BTreeMap<String, PathBuf>,
+) -> Result<Vec<GameRecord>> {
+    if !xbox_root.is_dir() || is_excluded_game_source(xbox_root, excluded) {
+        return Ok(Vec::new());
+    }
+    let mut dirs: Vec<PathBuf> = fs::read_dir(xbox_root)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+
+    let mut games = Vec::new();
+    for dir in dirs {
+        let Some(folder_name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let content_dir = dir.join("Content");
+        let config_path = content_dir.join("MicrosoftGame.config");
+        if !config_path.is_file() {
+            continue;
+        }
+        let Ok(xml) = fs::read_to_string(&config_path) else {
+            continue;
+        };
+        let Ok(cfg) = parse_microsoft_game_config(&xml, folder_name) else {
+            continue;
+        };
+
+        let id = xbox_game_id(&cfg, folder_name);
+        let default_title = xbox_game_display_title(&cfg, folder_name);
+        let direct_exe = cfg
+            .executable_name
+            .as_deref()
+            .map(|rel| content_dir.join(rel.replace('/', "\\")));
+
+        let apps_folder_uri = cfg.executable_id.as_deref().and_then(|exec_id| {
+            let pfn = match_xbox_package_family_name(&cfg.identity_name, appmodel_packages)?;
+            Some(format!("shell:AppsFolder\\{pfn}!{exec_id}"))
+        });
+
+        let default_target = if let Some(uri) = apps_folder_uri {
+            uri
+        } else if let Some(ref exe) = direct_exe
+            && exe.is_file()
+        {
+            exe.to_string_lossy().into_owned()
+        } else {
+            continue;
+        };
+
+        let ov = apply_game_override(overrides, &id, folder_name, &default_title, &default_target);
+        if ov.category == Some(GameCategory::Hide) {
+            continue;
+        }
+
+        if let Some(ref logo_rel) = cfg.logo_rel_path {
+            let logo_p = content_dir.join(logo_rel.replace('/', "\\"));
+            if logo_p.is_file() {
+                logo_overrides.insert(id.to_ascii_lowercase(), logo_p);
+            }
+        }
+        if let Some(ref exe) = direct_exe
+            && exe.is_file()
+        {
+            discovered_icon_exes.insert(content_dir.to_string_lossy().to_ascii_lowercase(), exe.clone());
+        }
+
+        games.push(build_game_record(
+            id,
+            ov.title,
+            ov.path,
+            src_id.to_string(),
+            GameSourceKind::Xbox,
+            content_dir.to_string_lossy().into_owned(),
+            ov.category.unwrap_or(GameCategory::Other),
+            ov.arguments,
+            ov.working_dir,
+            "platform".to_string(),
+            ov.applied,
+            Vec::new(),
+            false,
+            false,
+        ));
+    }
+    Ok(games)
+}
+
+fn resolve_manual_game_records(
+    entries: &[ManualGameEntry],
+    overrides: &[GameOverrideRule],
+    genres: &mut GenreLookupCtx,
+) -> Vec<GameRecord> {
+    let mut records = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let raw_path = entry.path.to_string_lossy().into_owned();
+        let ext = entry
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        let mut aliases = Vec::new();
+        let mut folder = entry
+            .path
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut available = entry.path.is_file();
+        let mut inferred_category = entry.category;
+
+        if ext == "lnk" && entry.path.is_file() {
+            if let Ok(info) = read_lnk_shortcut(&entry.path) {
+                let target = info.target_path.trim().trim_matches('"');
+                if !target.is_empty() {
+                    aliases.push(target.to_string());
+                    let tp = Path::new(target);
+                    if tp.is_absolute() && !tp.is_file() {
+                        available = false;
+                    }
+                    if let Some(parent) = tp.parent()
+                        && parent.is_dir()
+                    {
+                        folder = parent.to_string_lossy().into_owned();
+                    }
+                }
+                if inferred_category.is_none() && !folder.is_empty()
+                    && let Ok(raw_id) = fs::read_to_string(Path::new(&folder).join("steam_appid.txt"))
+                {
+                    let t = raw_id.trim();
+                    if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+                        inferred_category = genres.steam_category(t);
+                    }
+                }
+            }
+        } else if ext == "url" && entry.path.is_file() {
+            let text = fs::read_to_string(&entry.path).unwrap_or_default();
+            let parsed = parse_url_shortcut_ini(&text);
+            let url = parsed.url.trim();
+            if !url.is_empty() {
+                aliases.push(url.to_string());
+                if is_game_uri(url) || is_shell_apps_folder(url) {
+                    available = true;
+                }
+                if inferred_category.is_none()
+                    && let Some(app_id) = url
+                        .to_ascii_lowercase()
+                        .strip_prefix("steam://rungameid/")
+                        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    inferred_category = genres.steam_category(app_id);
+                }
+            }
+        }
+
+        let ov = apply_game_override(overrides, &entry.id, &entry.title, &entry.title, &raw_path);
+        if ov.category == Some(GameCategory::Hide) {
+            continue;
+        }
+        let category = ov
+            .category
+            .or(inferred_category)
+            .unwrap_or_else(|| categorize_game_by_title(&ov.title));
+
+        let path_overridden = ov.path != raw_path;
+        let mut rec = build_game_record(
+            entry.id.clone(),
+            ov.title,
+            ov.path,
+            "manual:games-manual.json".to_string(),
+            GameSourceKind::Manual,
+            folder,
+            category,
+            ov.arguments,
+            ov.working_dir,
+            if ov.applied { "override" } else { "manual" }.to_string(),
+            ov.applied,
+            aliases,
+            false,
+            false,
+        );
+        rec.available = if path_overridden {
+            rec.available
+        } else {
+            available
+        };
+        rec.is_manual = true;
+        records.push(rec);
+    }
+    records
+}
+
 fn discover_steam_libraries(excluded: &[String], warnings: &mut Vec<String>) -> Vec<PathBuf> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut libs: Vec<PathBuf> = Vec::new();
@@ -674,6 +1520,7 @@ fn find_steam_games(
     src_id: &str,
     overrides: &[GameOverrideRule],
     genres: &mut GenreLookupCtx,
+    warnings: &mut Vec<String>,
 ) -> Result<Vec<GameRecord>> {
     let steamapps = library.join("steamapps");
     if !steamapps.is_dir() {
@@ -696,8 +1543,20 @@ fn find_steam_games(
 
     let mut games = Vec::new();
     for mf in manifests {
-        let text = fs::read_to_string(&mf)?;
-        let parsed = parse_steam_appmanifest_acf(&text)?;
+        let text = match fs::read_to_string(&mf) {
+            Ok(t) => t,
+            Err(err) => {
+                warnings.push(format!("Steam manifest {}: {err}", mf.display()));
+                continue;
+            }
+        };
+        let parsed = match parse_steam_appmanifest_acf(&text) {
+            Ok(p) => p,
+            Err(err) => {
+                warnings.push(format!("Steam manifest {}: {err:#}", mf.display()));
+                continue;
+            }
+        };
         if is_excluded_steam_title(&parsed.name) {
             continue;
         }
@@ -1326,7 +2185,7 @@ fn build_game_record(
     steam_install_missing: bool,
     presentation_override: bool,
 ) -> GameRecord {
-    let uri = is_game_uri(&raw_path);
+    let uri = is_game_uri(&raw_path) || is_shell_apps_folder(&raw_path);
     let path = if uri {
         raw_path
     } else {
@@ -1378,6 +2237,7 @@ fn build_game_record(
         presentation_override,
         hidden: false,
         favorite: false,
+        is_manual: false,
         icon_path: None,
         icon_is_fallback: true,
     }
@@ -1418,6 +2278,10 @@ fn build_platform_entries(
     opts: &GameScanOptions,
     steam_libs: &[PathBuf],
     desktop_games: Option<&Path>,
+    riot_client_exe: Option<&str>,
+    battlenet_exe: Option<&str>,
+    appmodel_packages: &[String],
+    has_xbox_games: bool,
 ) -> Vec<PlatformEntry> {
     let mut platforms = Vec::new();
 
@@ -1465,11 +2329,88 @@ fn build_platform_entries(
         available: epic_available,
     });
 
-    // 3. HoYoPlay
-    let hoyo_default = opts.games_root.join(r"HoYoPlay\launcher.exe");
+    // 3. Riot Client
+    let riot_path = riot_client_exe.map(str::to_string).unwrap_or_default();
+    platforms.push(PlatformEntry {
+        id: "platform:riot".to_string(),
+        title: "Riot Client".to_string(),
+        path: riot_path.clone(),
+        icon_source: riot_path,
+        icon_index: 0,
+        icon_path: None,
+        icon_is_fallback: true,
+        available: riot_client_exe.is_some(),
+    });
+
+    // 4. GOG Galaxy
+    let gog_exe = find_gog_galaxy_exe();
+    let gog_path = gog_exe.clone().unwrap_or_default();
+    platforms.push(PlatformEntry {
+        id: "platform:gog".to_string(),
+        title: "GOG Galaxy".to_string(),
+        path: gog_path.clone(),
+        icon_source: gog_path,
+        icon_index: 0,
+        icon_path: None,
+        icon_is_fallback: true,
+        available: gog_exe.is_some(),
+    });
+
+    // 5. Ubisoft Connect
+    let ubi_exe = find_ubisoft_connect_exe();
+    let ubi_path = ubi_exe.clone().unwrap_or_default();
+    platforms.push(PlatformEntry {
+        id: "platform:ubisoft".to_string(),
+        title: "Ubisoft Connect".to_string(),
+        path: ubi_path.clone(),
+        icon_source: ubi_path,
+        icon_index: 0,
+        icon_path: None,
+        icon_is_fallback: true,
+        available: ubi_exe.is_some(),
+    });
+
+    // 6. Battle.net
+    let bnet_path = battlenet_exe.map(str::to_string).unwrap_or_default();
+    platforms.push(PlatformEntry {
+        id: "platform:battlenet".to_string(),
+        title: "Battle.net".to_string(),
+        path: bnet_path.clone(),
+        icon_source: bnet_path,
+        icon_index: 0,
+        icon_path: None,
+        icon_is_fallback: true,
+        available: battlenet_exe.is_some(),
+    });
+
+    // 7. Xbox App
+    let xbox_pfn = match_xbox_package_family_name("Microsoft.GamingApp", appmodel_packages);
+    let xbox_avail = xbox_pfn.is_some() || has_xbox_games;
+    let xbox_uri = format!(
+        "shell:AppsFolder\\{}!Microsoft.Xbox.App",
+        xbox_pfn.as_deref().unwrap_or("Microsoft.GamingApp_8wekyb3d8bbwe")
+    );
+    platforms.push(PlatformEntry {
+        id: "platform:xbox".to_string(),
+        title: "Xbox".to_string(),
+        path: xbox_uri.clone(),
+        icon_source: xbox_uri,
+        icon_index: 0,
+        icon_path: None,
+        icon_is_fallback: true,
+        available: xbox_avail,
+    });
+
+    // 8. HoYoPlay
+    let mut hoyo_candidates: Vec<PathBuf> = vec![opts.games_root.join(r"HoYoPlay\launcher.exe")];
+    for extra in &opts.extra_game_roots {
+        hoyo_candidates.push(extra.join(r"HoYoPlay\launcher.exe"));
+    }
+    hoyo_candidates.push(PathBuf::from(r"C:\Program Files\HoYoPlay\launcher.exe"));
     let hoyo_lnk = desktop_games.map(|d| d.join("HoYoPlay.lnk"));
-    let (hoyo_path, hoyo_avail) = if hoyo_default.is_file() {
-        (hoyo_default.to_string_lossy().into_owned(), true)
+    let (hoyo_path, hoyo_avail) = if let Some(exe) = hoyo_candidates.into_iter().find(|p| p.is_file())
+    {
+        (exe.to_string_lossy().into_owned(), true)
     } else if let Some(lnk) = hoyo_lnk.filter(|p| p.is_file()) {
         (lnk.to_string_lossy().into_owned(), true)
     } else {
@@ -1486,7 +2427,7 @@ fn build_platform_entries(
         available: hoyo_avail,
     });
 
-    // 4. XXMI Launcher
+    // 9. XXMI Launcher
     let xxmi_lnk = desktop_games.map(|d| d.join("XXMI Launcher.lnk"));
     let (xxmi_path, xxmi_avail) = if let Some(ref p) = opts.xxmi_launcher
         && p.is_file()
@@ -1508,7 +2449,7 @@ fn build_platform_entries(
         available: xxmi_avail,
     });
 
-    // 5. Discord (fixes legacy missing-Discord icon extraction bug in Game Hub!)
+    // 10. Discord
     let discord_exe = find_newest_discord_exe();
     platforms.push(PlatformEntry {
         id: "platform:discord".to_string(),
@@ -1521,7 +2462,7 @@ fn build_platform_entries(
         available: discord_exe.is_some(),
     });
 
-    // 6. Open Games Folder
+    // 11. Open Games Folder
     let shell32 = std::env::var_os("WINDIR")
         .map(|w| PathBuf::from(w).join(r"System32\shell32.dll"))
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\shell32.dll"));
@@ -1536,7 +2477,8 @@ fn build_platform_entries(
         available: opts.games_root.is_dir(),
     });
 
-    platforms
+    // Dynamic visibility: keep only installed/available launchers (zero dead icons).
+    filter_available_platforms(platforms)
 }
 
 fn find_epic_launcher_exe() -> Option<String> {
@@ -1585,17 +2527,15 @@ fn extract_exe_from_command(cmd: &str) -> Option<String> {
         .then(|| first.to_string())
 }
 
-fn find_newest_discord_exe() -> Option<String> {
-    let local = std::env::var_os("LOCALAPPDATA")?;
-    let discord_root = PathBuf::from(local).join("Discord");
-    let rd = fs::read_dir(&discord_root).ok()?;
+fn find_newest_exe_in_app_dirs(root: &Path, exe_name: &str) -> Option<PathBuf> {
+    let rd = fs::read_dir(root).ok()?;
     let mut best: Option<(SystemTime, PathBuf)> = None;
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.to_ascii_lowercase().starts_with("app-") {
             continue;
         }
-        let exe = entry.path().join("Discord.exe");
+        let exe = entry.path().join(exe_name);
         if !exe.is_file() {
             continue;
         }
@@ -1606,7 +2546,21 @@ fn find_newest_discord_exe() -> Option<String> {
             best = Some((mtime, exe));
         }
     }
-    best.map(|(_, p)| p.to_string_lossy().into_owned())
+    best.map(|(_, p)| p)
+}
+
+fn find_newest_discord_exe() -> Option<String> {
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    for (dir_name, exe_name) in [
+        ("Discord", "Discord.exe"),
+        ("DiscordPTB", "DiscordPTB.exe"),
+        ("DiscordCanary", "DiscordCanary.exe"),
+    ] {
+        if let Some(exe) = find_newest_exe_in_app_dirs(&local.join(dir_name), exe_name) {
+            return Some(exe.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 fn read_steam_uninstall_display_icon(app_id: &str) -> Option<(String, i32)> {
@@ -1625,12 +2579,15 @@ fn read_steam_uninstall_display_icon(app_id: &str) -> Option<(String, i32)> {
     None
 }
 
-/// 100% local icon priority resolution matching `GameIcons.ps1`:
-/// `.lnk`/`.url` -> Steam Uninstall `DisplayIcon` -> direct target -> platform fallback ->
-/// aliases -> `<Folder>\icon.ico` -> largest non-excluded exe.
+/// 100% local icon priority resolution:
+/// `.lnk`/`.url` -> registry `DisplayIcon` overrides (Riot/Ubisoft/Battle.net) ->
+/// Steam Uninstall `DisplayIcon` -> `shell:AppsFolder\` (Xbox/UWP) -> direct target ->
+/// Xbox `MicrosoftGame.config` raster logo -> aliases -> `<Folder>\icon.ico` -> largest exe.
 fn resolve_and_cache_game_icon(
     game: &GameRecord,
     discovered_icon_exes: &BTreeMap<String, PathBuf>,
+    icon_overrides: &BTreeMap<String, (String, i32)>,
+    logo_overrides: &BTreeMap<String, PathBuf>,
     icon_cache_dir: &Path,
     fallback: Option<&Path>,
 ) -> (Option<PathBuf>, bool) {
@@ -1655,11 +2612,7 @@ fn resolve_and_cache_game_icon(
                 source = info.target_path;
                 index = info.icon_index;
             } else if !info.target_parsing_path.is_empty() {
-                source = if info
-                    .target_parsing_path
-                    .get(..17)
-                    .is_some_and(|p| p.eq_ignore_ascii_case("shell:AppsFolder\\"))
-                {
+                source = if is_shell_apps_folder(&info.target_parsing_path) {
                     info.target_parsing_path
                 } else {
                     format!("shell:AppsFolder\\{}", info.target_parsing_path)
@@ -1683,6 +2636,11 @@ fn resolve_and_cache_game_icon(
             source = src;
             index = idx;
         }
+    } else if let Some((src, idx)) = icon_overrides.get(&game.id.to_ascii_lowercase())
+        && Path::new(src).is_file()
+    {
+        source = src.clone();
+        index = *idx;
     } else if let Some(app_id) = game
         .path
         .to_ascii_lowercase()
@@ -1692,6 +2650,8 @@ fn resolve_and_cache_game_icon(
     {
         source = src;
         index = idx;
+    } else if is_shell_apps_folder(&game.path) {
+        source = game.path.clone();
     } else if !game.path.is_empty() && target_p.is_file() {
         source = game.path.clone();
     }
@@ -1706,12 +2666,15 @@ fn resolve_and_cache_game_icon(
         source.clear();
     }
 
-    // Fallback: aliases (`.url` / `.lnk` icon sources).
+    // If no icon file/AppsFolder URI was found yet, try Xbox raster logo (`Square150x150Logo`, etc.).
     let source_usable = !source.is_empty()
-        && (Path::new(&source).is_file()
-            || source
-                .get(..17)
-                .is_some_and(|p| p.eq_ignore_ascii_case("shell:AppsFolder\\")));
+        && (Path::new(&source).is_file() || is_shell_apps_folder(&source));
+    if !source_usable
+        && let Some(logo_p) = logo_overrides.get(&game.id.to_ascii_lowercase())
+        && let Some(cached) = cache_raster_logo_png(logo_p, icon_cache_dir)
+    {
+        return (Some(cached), false);
+    }
     if !source_usable {
         for alias in &game.aliases {
             let ap = Path::new(alias);
@@ -1816,6 +2779,33 @@ fn resolve_and_cache_platform_icon(
     cache_extracted_icon(None, &plat.icon_source, plat.icon_index, icon_cache_dir, fallback)
 }
 
+fn cache_raster_logo_png(logo_path: &Path, icon_cache_dir: &Path) -> Option<PathBuf> {
+    let ext = logo_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())?;
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") || !logo_path.is_file() {
+        return None;
+    }
+    let stamp = file_mtime_dotnet_ticks(logo_path);
+    let hash = game_icon_cache_hash("", &logo_path.to_string_lossy(), 0, stamp);
+    let candidate = icon_cache_dir.join(format!("{hash}.png"));
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    let img = image::open(logo_path).ok()?.to_rgba8();
+    let resized = if img.width() == ICON_SIZE_PX && img.height() == ICON_SIZE_PX {
+        img
+    } else {
+        image::imageops::resize(&img, ICON_SIZE_PX, ICON_SIZE_PX, FilterType::Lanczos3)
+    };
+    let mut buf = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut buf);
+    resized.write_to(&mut cursor, ImageFormat::Png).ok()?;
+    write_bytes_atomic(&candidate, &buf).ok()?;
+    Some(candidate)
+}
+
 fn cache_extracted_icon(
     shortcut_path: Option<&Path>,
     source: &str,
@@ -1851,5 +2841,300 @@ fn cache_extracted_icon(
     match extract_icon_png_atomic(shortcut_path, source, index, &candidate) {
         Ok(true) if candidate.is_file() => (Some(candidate), false),
         _ => (fallback.map(Path::to_path_buf), true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slate_core::{GamePrefEntry, save_game_preferences};
+
+    #[test]
+    fn steam_malformed_acf_skips_only_broken_manifest() {
+        let base = std::env::temp_dir().join(format!(
+            "slatehud_steam_acf_resilience_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let steamapps = base.join("steamapps");
+        let valid_dir = steamapps.join("common").join("ValidGame");
+        fs::create_dir_all(&valid_dir).unwrap();
+
+        fs::write(
+            steamapps.join("appmanifest_100.acf"),
+            "\"AppState\"\n{\n    \"appid\" \"100\"\n    corrupted truncated",
+        )
+        .unwrap();
+        fs::write(
+            steamapps.join("appmanifest_200.acf"),
+            "\"AppState\"\n{\n    \"appid\" \"200\"\n    \"name\" \"Valid Test Game\"\n    \"installdir\" \"ValidGame\"\n}\n",
+        )
+        .unwrap();
+
+        let mut genres = GenreLookupCtx::new(&base.join("genres.json"), true);
+        let mut warnings = Vec::new();
+        let games = find_steam_games(&base, "steam:test", &[], &mut genres, &mut warnings).unwrap();
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].id, "steam:200");
+        assert_eq!(games[0].title, "Valid Test Game");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("appmanifest_100.acf"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn category_override_survives_scan_and_unrelated_pref_edit() {
+        let base = std::env::temp_dir().join(format!(
+            "slatehud_game_cat_persist_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let games_root = base.join("Games");
+        let game_a = games_root.join("AlphaGame");
+        let game_b = games_root.join("BetaGame");
+        let data_dir = base.join("data");
+        let cache_dir = base.join("cache");
+        fs::create_dir_all(&game_a).unwrap();
+        fs::create_dir_all(&game_b).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(game_a.join("AlphaGame.exe"), b"MZ").unwrap();
+        fs::write(game_b.join("BetaGame.exe"), b"MZ").unwrap();
+
+        let id_a = game_id("folder", &game_a.to_string_lossy());
+        let id_b = game_id("folder", &game_b.to_string_lossy());
+        let prefs_path = data_dir.join("games-preferences.txt");
+        save_game_preferences(
+            &prefs_path,
+            &[GamePrefEntry {
+                id: id_a.clone(),
+                hidden: false,
+                category: Some("STRATEGY".to_string()),
+            }],
+        )
+        .unwrap();
+
+        let opts = GameScanOptions {
+            games_root: games_root.clone(),
+            extra_game_roots: Vec::new(),
+            excluded_drives: Vec::new(),
+            xxmi_launcher: None,
+            desktop_games_dir: Some(base.join("empty_desktop_games")),
+            icon_cache_dir: cache_dir.join("GameIcons"),
+            data_dir: data_dir.clone(),
+            cache_dir: cache_dir.clone(),
+            overrides_path: None,
+            favorites_path: None,
+            preferences_path: Some(prefs_path.clone()),
+            recent_path: None,
+            manual_games_path: None,
+            favorite_limit: 8,
+            no_network: true,
+            extract_icons: false,
+        };
+
+        let mut first = scan_games(&opts).unwrap();
+        let found_a = first
+            .games
+            .iter()
+            .find(|g| g.id.eq_ignore_ascii_case(&id_a))
+            .unwrap();
+        assert_eq!(found_a.category, GameCategory::Strategy);
+        assert!(found_a.presentation_override);
+
+        // Simulate hiding unrelated game B and persisting preferences just like `AppState::persist_games_state`.
+        if let Some(gb) = first
+            .games
+            .iter_mut()
+            .find(|g| g.id.eq_ignore_ascii_case(&id_b))
+        {
+            gb.hidden = true;
+        }
+        let persisted_prefs: Vec<GamePrefEntry> = first
+            .games
+            .iter()
+            .filter(|g| g.hidden || g.presentation_override)
+            .map(|g| GamePrefEntry {
+                id: g.id.clone(),
+                hidden: g.hidden,
+                category: g
+                    .presentation_override
+                    .then(|| g.category.as_str().to_string()),
+            })
+            .collect();
+        save_game_preferences(&prefs_path, &persisted_prefs).unwrap();
+
+        // Rescan: game A's category override AND presentation_override must both still be intact.
+        let second = scan_games(&opts).unwrap();
+        let found_a2 = second
+            .games
+            .iter()
+            .find(|g| g.id.eq_ignore_ascii_case(&id_a))
+            .unwrap();
+        assert_eq!(found_a2.category, GameCategory::Strategy);
+        assert!(found_a2.presentation_override);
+        let found_b2 = second
+            .games
+            .iter()
+            .find(|g| g.id.eq_ignore_ascii_case(&id_b))
+            .unwrap();
+        assert!(found_b2.hidden);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discord_fallback_picks_newest_exe_in_app_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "slatehud_discord_fallback_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let older = base.join("app-1.0.9001");
+        let newer = base.join("app-1.0.9002");
+        fs::create_dir_all(&older).unwrap();
+        fs::create_dir_all(&newer).unwrap();
+        fs::write(older.join("DiscordPTB.exe"), b"old").unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(newer.join("DiscordPTB.exe"), b"new").unwrap();
+
+        let picked = find_newest_exe_in_app_dirs(&base, "DiscordPTB.exe").unwrap();
+        assert_eq!(picked, newer.join("DiscordPTB.exe"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn xbox_scanner_resolves_appsfolder_and_falls_back_to_exe() {
+        let base = std::env::temp_dir().join(format!(
+            "slatehud_xbox_scanner_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let game_a_content = base.join("GameA").join("Content");
+        let game_b_content = base.join("GameB (PC)").join("Content");
+        let game_c_content = base.join("MissingConfig").join("Content");
+        fs::create_dir_all(&game_a_content).unwrap();
+        fs::create_dir_all(&game_b_content).unwrap();
+        fs::create_dir_all(&game_c_content).unwrap();
+        fs::write(game_a_content.join("GameA.exe"), b"MZ").unwrap();
+        fs::write(game_b_content.join("GameB.exe"), b"MZ").unwrap();
+
+        fs::write(
+            game_a_content.join("MicrosoftGame.config"),
+            r#"<Game><Identity Name="Contoso.GameA" Version="1.0.0.0" /><ExecutableList><Executable Name="GameA.exe" Id="AppGameA" /></ExecutableList><ShellVisuals DefaultDisplayName="Game Alpha" /></Game>"#,
+        )
+        .unwrap();
+        fs::write(
+            game_b_content.join("MicrosoftGame.config"),
+            r#"<Game><Identity Name="Contoso.GameB" Version="1.0.0.0" /><ExecutableList><Executable Name="GameB.exe" Id="AppGameB" /></ExecutableList><ShellVisuals DefaultDisplayName="ms-resource:Title" /></Game>"#,
+        )
+        .unwrap();
+
+        let pkgs = vec!["Contoso.GameA_1.2.3.4_x64__8wekyb3d8bbwe".to_string()];
+        let mut logos = BTreeMap::new();
+        let mut icon_exes = BTreeMap::new();
+        let found = find_xbox_games(
+            &base,
+            "xbox:test",
+            &pkgs,
+            &[],
+            &[],
+            &mut logos,
+            &mut icon_exes,
+        )
+        .unwrap();
+        assert_eq!(found.len(), 2);
+
+        let a = found.iter().find(|g| g.id == "xbox:contoso.gamea").unwrap();
+        assert_eq!(a.title, "Game Alpha");
+        assert_eq!(a.path, r"shell:AppsFolder\Contoso.GameA_8wekyb3d8bbwe!AppGameA");
+        assert_eq!(a.source_kind, GameSourceKind::Xbox);
+        assert!(a.available);
+        assert!(a.working_directory.is_empty());
+
+        let b = found.iter().find(|g| g.id == "xbox:contoso.gameb").unwrap();
+        assert_eq!(b.title, "GameB");
+        assert_eq!(b.path, game_b_content.join("GameB.exe").to_string_lossy());
+        assert!(b.available);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_games_merges_manual_games_and_filters_unavailable_platforms() {
+        let base = std::env::temp_dir().join(format!(
+            "slatehud_manual_game_scan_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let games_root = base.join("Games");
+        let standalone_dir = games_root.join("SoloGame");
+        let manual_dir = base.join("Portable");
+        let data_dir = base.join("data");
+        let cache_dir = base.join("cache");
+        fs::create_dir_all(&standalone_dir).unwrap();
+        fs::create_dir_all(&manual_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let solo_exe = standalone_dir.join("SoloGame.exe");
+        let extra_exe = manual_dir.join("ExtraIndie.exe");
+        fs::write(&solo_exe, b"MZ").unwrap();
+        fs::write(&extra_exe, b"MZ").unwrap();
+
+        let manual_path = data_dir.join("games-manual.json");
+        slate_core::save_manual_games(
+            &manual_path,
+            &[
+                ManualGameEntry::from_path(solo_exe.clone()),
+                ManualGameEntry::from_path(extra_exe.clone()),
+            ],
+        )
+        .unwrap();
+
+        let opts = GameScanOptions {
+            games_root: games_root.clone(),
+            extra_game_roots: Vec::new(),
+            excluded_drives: Vec::new(),
+            xxmi_launcher: None,
+            desktop_games_dir: Some(base.join("empty_desktop_games")),
+            icon_cache_dir: cache_dir.join("GameIcons"),
+            data_dir: data_dir.clone(),
+            cache_dir: cache_dir.clone(),
+            overrides_path: None,
+            favorites_path: None,
+            preferences_path: None,
+            recent_path: None,
+            manual_games_path: Some(manual_path),
+            favorite_limit: 8,
+            no_network: true,
+            extract_icons: false,
+        };
+
+        let report = scan_games(&opts).unwrap();
+        // `SoloGame` is deduplicated against Standalone; `ExtraIndie` is appended as manual.
+        let solo_matches: Vec<_> = report
+            .games
+            .iter()
+            .filter(|g| g.title.eq_ignore_ascii_case("SoloGame"))
+            .collect();
+        assert_eq!(solo_matches.len(), 1);
+        assert!(!solo_matches[0].is_manual);
+
+        let manual_game = report
+            .games
+            .iter()
+            .find(|g| g.title == "ExtraIndie")
+            .unwrap();
+        assert!(manual_game.is_manual);
+        assert_eq!(manual_game.source_kind, GameSourceKind::Manual);
+        assert!(manual_game.available);
+
+        // Dynamic platform rail MUST contain zero unavailable entries.
+        assert!(report.platforms.iter().all(|p| p.available));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

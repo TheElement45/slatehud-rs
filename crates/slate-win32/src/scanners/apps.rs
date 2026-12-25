@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use slate_core::{
-    APP_CATALOG_VERSION, AppCatalog, AppCategory, AppEntry, AppPrefEntry, ImportLedger,
-    app_icon_cache_hash,
-    build_app_entries, default_cache_dir, default_data_dir, has_unsafe_shortcut_chars,
-    is_allowed_app_target_ext, is_app_game_launcher_name, is_app_noise_name,
-    is_eligible_app_url_target, is_excluded_app_target_exe, is_excluded_game_source,
-    is_uwp_appsfolder_target, normalize_dir_key, ordered_app_favorites, parse_apps_preferences,
+    APP_CATALOG_VERSION, AppCatalog, AppCategory, AppEntry, AppPrefEntry, AppsSourceMode,
+    ImportLedger, app_icon_cache_hash, build_app_entries, default_cache_dir, default_data_dir,
+    has_unsafe_shortcut_chars, is_allowed_app_target_ext, is_app_game_launcher_name,
+    is_app_noise_name, is_eligible_app_url_target, is_excluded_app_target_exe,
+    is_excluded_game_source, is_excluded_start_menu_subdir, is_excluded_start_menu_target_exe,
+    is_start_menu_noise_name, is_uwp_appsfolder_target, load_manual_apps, merge_extra_app_entries,
+    normalize_app_target_key, normalize_dir_key, ordered_app_favorites, parse_apps_preferences,
     parse_shortcuts_csv, parse_url_shortcut_ini, save_app_catalog, write_bytes_atomic,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -37,8 +38,9 @@ use crate::icons::{
     gc_icon_cache,
 };
 use crate::scanners::{
-    default_desktop_dir, default_public_desktop_dir, delete_reg_value, file_mtime_dotnet_ticks,
-    read_lnk_shortcut, read_reg_dword, write_reg_dword,
+    LnkShortcutInfo, default_common_start_menu_programs_dir, default_desktop_dir,
+    default_public_desktop_dir, default_user_start_menu_programs_dir, delete_reg_value,
+    file_mtime_dotnet_ticks, read_lnk_shortcut, read_reg_dword, write_reg_dword,
 };
 use crate::window_class_name;
 
@@ -50,10 +52,12 @@ const DESKTOP_TIDY_GUIDS: &[&str] = &[
     "{645FF040-5081-101B-9F08-00AA002F954E}", // Recycle Bin
 ];
 const IDM_REFRESH: usize = 0x7103;
+const START_MENU_MAX_DEPTH: usize = 4;
 
 /// Configuration for `scan_apps`.
 #[derive(Debug, Clone)]
 pub struct AppScanOptions {
+    pub source_mode: AppsSourceMode,
     pub auto_import: bool,
     pub desktop_tidy: bool,
     pub games_folder: PathBuf,
@@ -63,11 +67,14 @@ pub struct AppScanOptions {
     pub user_desktop: Option<PathBuf>,
     pub public_desktop: Option<PathBuf>,
     pub apps_folder: Option<PathBuf>,
+    pub user_start_menu_dir: Option<PathBuf>,
+    pub common_start_menu_dir: Option<PathBuf>,
     pub icon_cache_dir: PathBuf,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub shortcuts_csv_path: Option<PathBuf>,
     pub preferences_path: Option<PathBuf>,
+    pub manual_apps_path: Option<PathBuf>,
     pub ledger_path: PathBuf,
     pub extract_icons: bool,
 }
@@ -79,6 +86,7 @@ impl Default for AppScanOptions {
         let user_desktop = default_desktop_dir();
         let apps_folder = user_desktop.as_ref().map(|d| d.join("Apps"));
         Self {
+            source_mode: AppsSourceMode::Auto,
             auto_import: false,
             desktop_tidy: false,
             games_folder: PathBuf::from(r"C:\Games"),
@@ -88,12 +96,15 @@ impl Default for AppScanOptions {
             public_desktop: default_public_desktop_dir(),
             user_desktop,
             apps_folder,
+            user_start_menu_dir: None,
+            common_start_menu_dir: None,
             icon_cache_dir: cache_dir.join("AppIcons"),
             ledger_path: cache_dir.join("apps-import.txt"),
             data_dir,
             cache_dir,
             shortcuts_csv_path: None,
             preferences_path: None,
+            manual_apps_path: None,
             extract_icons: true,
         }
     }
@@ -103,6 +114,7 @@ impl Default for AppScanOptions {
 #[derive(Debug, Clone)]
 pub struct AppScanReport {
     pub apps: Vec<AppEntry>,
+    pub shortcut_folder: PathBuf,
     pub favorite_keys: Vec<String>,
     pub counts_by_category: BTreeMap<AppCategory, usize>,
     pub imported_count: usize,
@@ -114,7 +126,9 @@ pub struct AppScanReport {
     pub elapsed_ms: u128,
 }
 
-/// Runs the native Apps Hub scan, optional transactional auto-import, 128 px icon extraction, and GC.
+/// Runs the native Apps Hub scan, optional transactional auto-import, Start Menu discovery
+/// (governed by `AppsSourceMode`), manual apps merge (`apps-manual.json`), 128 px icon extraction,
+/// and cache GC.
 pub fn scan_apps(opts: &AppScanOptions) -> Result<AppScanReport> {
     let start = Instant::now();
     let mut warnings = Vec::new();
@@ -126,12 +140,20 @@ pub fn scan_apps(opts: &AppScanOptions) -> Result<AppScanReport> {
         .clone()
         .or_else(|| user_desktop.as_ref().map(|d| d.join("Apps")))
         .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public\Desktop\Apps"));
+    let user_start_menu = opts
+        .user_start_menu_dir
+        .clone()
+        .or_else(default_user_start_menu_programs_dir);
+    let common_start_menu = opts
+        .common_start_menu_dir
+        .clone()
+        .or_else(default_common_start_menu_programs_dir);
 
     let mut copied_shortcuts: Vec<PathBuf> = Vec::new();
     let mut pending_ledger: Option<ImportLedger> = None;
     let mut created_apps_dir = false;
 
-    if opts.auto_import {
+    if opts.auto_import && opts.source_mode != AppsSourceMode::StartMenu {
         match run_auto_import(opts, user_desktop.as_deref(), public_desktop.as_deref(), &apps_folder) {
             Ok((copied, ledger, created_dir, mut import_warnings)) => {
                 copied_shortcuts = copied;
@@ -145,45 +167,29 @@ pub fn scan_apps(opts: &AppScanOptions) -> Result<AppScanReport> {
         }
     }
 
-    // Precedence: public desktop < user desktop < Desktop\Apps (later wins).
-    let mut links: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for dir in [
-        public_desktop.as_deref(),
-        user_desktop.as_deref(),
-        Some(apps_folder.as_path()),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !dir.is_dir() {
-            continue;
-        }
-        let Ok(rd) = fs::read_dir(dir) else {
-            continue;
-        };
-        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        entries.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()));
-        for path in entries {
-            if !path.is_file() {
-                continue;
-            }
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase());
-            if !matches!(ext.as_deref(), Some("lnk") | Some("url")) {
-                continue;
-            }
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                links.insert(stem.to_string(), path);
+    let has_curated_apps = has_shortcut_files(&apps_folder)
+        || opts.shortcuts_csv_path.as_ref().is_some_and(|p| p.is_file());
+    let (scan_apps_folder, scan_start_menu) = match opts.source_mode {
+        AppsSourceMode::Auto => {
+            if has_curated_apps {
+                (true, false)
+            } else {
+                (false, true)
             }
         }
-    }
+        AppsSourceMode::StartMenu => (false, true),
+        AppsSourceMode::AppsFolder => (true, false),
+        AppsSourceMode::Both => (true, true),
+    };
 
-    let configured_rows = if let Some(csv_path) = &opts.shortcuts_csv_path
+    let configured_rows = if scan_apps_folder
+        && let Some(csv_path) = &opts.shortcuts_csv_path
         && csv_path.is_file()
     {
-        match fs::read_to_string(csv_path).map_err(anyhow::Error::from).and_then(|t| parse_shortcuts_csv(&t)) {
+        match fs::read_to_string(csv_path)
+            .map_err(anyhow::Error::from)
+            .and_then(|t| parse_shortcuts_csv(&t))
+        {
             Ok(rows) => rows,
             Err(err) => {
                 warnings.push(format!("Shortcuts.csv skipped: {err:#}"));
@@ -204,7 +210,84 @@ pub fn scan_apps(opts: &AppScanOptions) -> Result<AppScanReport> {
         Vec::new()
     };
 
-    let mut apps = build_app_entries(&links, &configured_rows, &prefs, &apps_folder);
+    let mut apps = if scan_apps_folder {
+        // Precedence: public desktop < user desktop < Desktop\Apps (later wins).
+        let mut links: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for dir in [
+            public_desktop.as_deref(),
+            user_desktop.as_deref(),
+            Some(apps_folder.as_path()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !dir.is_dir() {
+                continue;
+            }
+            let Ok(rd) = fs::read_dir(dir) else {
+                continue;
+            };
+            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            entries.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()));
+            for path in entries {
+                if !path.is_file() {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase());
+                if !matches!(ext.as_deref(), Some("lnk") | Some("url")) {
+                    continue;
+                }
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    links.insert(stem.to_string(), path);
+                }
+            }
+        }
+        build_app_entries(&links, &configured_rows, &prefs, &apps_folder)
+    } else {
+        Vec::new()
+    };
+
+    let start_menu_links = if scan_start_menu {
+        scan_start_menu_shortcuts(
+            opts,
+            user_start_menu.as_deref(),
+            common_start_menu.as_deref(),
+            user_desktop.as_deref(),
+            public_desktop.as_deref(),
+            &apps,
+            &mut warnings,
+        )
+    } else {
+        Vec::new()
+    };
+
+    let manual_path = opts
+        .manual_apps_path
+        .clone()
+        .unwrap_or_else(|| opts.data_dir.join("apps-manual.json"));
+    let manual_entries = match load_manual_apps(&manual_path) {
+        Ok(list) => list,
+        Err(err) => {
+            warnings.push(format!("apps-manual.json skipped: {err:#}"));
+            Vec::new()
+        }
+    };
+
+    if !start_menu_links.is_empty() || !manual_entries.is_empty() {
+        merge_extra_app_entries(&mut apps, &start_menu_links, &manual_entries, &prefs);
+    }
+
+    let effective_shortcut_folder = if !scan_apps_folder && scan_start_menu {
+        user_start_menu
+            .filter(|p| p.is_dir())
+            .or_else(|| common_start_menu.filter(|p| p.is_dir()))
+            .unwrap_or_else(|| apps_folder.clone())
+    } else {
+        apps_folder.clone()
+    };
 
     // Icon extraction & cache GC.
     let mut icon_hits = 0usize;
@@ -247,7 +330,7 @@ pub fn scan_apps(opts: &AppScanOptions) -> Result<AppScanReport> {
 
     let catalog = AppCatalog {
         version: APP_CATALOG_VERSION,
-        shortcut_folder: apps_folder.clone(),
+        shortcut_folder: effective_shortcut_folder.clone(),
         warnings: warnings.len(),
         apps: apps.clone(),
     };
@@ -294,6 +377,7 @@ pub fn scan_apps(opts: &AppScanOptions) -> Result<AppScanReport> {
 
     Ok(AppScanReport {
         apps,
+        shortcut_folder: effective_shortcut_folder,
         favorite_keys,
         counts_by_category,
         imported_count: copied_shortcuts.len(),
@@ -315,6 +399,364 @@ pub fn rollback_copied_shortcuts(copied: &[PathBuf]) {
     }
 }
 
+fn is_explorer_exe(target: &str) -> bool {
+    Path::new(target.trim().trim_matches('"'))
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"))
+}
+
+/// Extracts a `shell:AppsFolder\<id>` target from `explorer.exe` shortcut arguments.
+/// Handles quoted/unquoted paths, mixed casing, and trailing CLI flags (` -...` / ` /...`).
+pub(crate) fn extract_uwp_appsfolder_arg(arguments: &str) -> Option<String> {
+    let trimmed = arguments.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let needle = "shell:appsfolder\\";
+    let start = lower.find(needle)?;
+    let rest = &trimmed[start..];
+    let quoted = start > 0 && trimmed.as_bytes()[start - 1] == b'"';
+    let raw_uri = if quoted {
+        rest.split_once('"').map_or(rest, |(u, _)| u)
+    } else {
+        let mut end = rest.len();
+        let bytes = rest.as_bytes();
+        for i in 0..bytes.len().saturating_sub(1) {
+            if bytes[i].is_ascii_whitespace() && matches!(bytes[i + 1], b'-' | b'/') {
+                end = i;
+                break;
+            }
+        }
+        rest[..end].trim_end_matches('"').trim_end()
+    };
+    let suffix = raw_uri.get(needle.len()..)?.trim();
+    if suffix.is_empty() {
+        return None;
+    }
+    Some(format!("shell:AppsFolder\\{suffix}"))
+}
+
+pub(crate) fn resolve_lnk_icon_source(info: &LnkShortcutInfo) -> (String, i32) {
+    if !info.icon_location.is_empty() {
+        return (info.icon_location.clone(), info.icon_index);
+    }
+    let target = info.target_path.trim().trim_matches('"');
+    if !target.is_empty() {
+        if is_explorer_exe(target)
+            && let Some(apps_uri) = extract_uwp_appsfolder_arg(&info.arguments)
+        {
+            return (apps_uri, 0);
+        }
+        return (info.target_path.clone(), info.icon_index);
+    }
+    if is_uwp_appsfolder_target(&info.target_parsing_path) {
+        let s = if info
+            .target_parsing_path
+            .get(..17)
+            .is_some_and(|p| p.eq_ignore_ascii_case("shell:AppsFolder\\"))
+        {
+            info.target_parsing_path.clone()
+        } else {
+            format!("shell:AppsFolder\\{}", info.target_parsing_path)
+        };
+        return (s, 0);
+    }
+    (String::new(), 0)
+}
+
+fn has_shortcut_files(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("url"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn shortcut_target_dedup_key(path: &Path) -> Option<String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "lnk" {
+        let info = read_lnk_shortcut(path).ok()?;
+        let target = info.target_path.trim().trim_matches('"');
+        if target.is_empty() {
+            if is_uwp_appsfolder_target(&info.target_parsing_path) {
+                let s = if info
+                    .target_parsing_path
+                    .get(..17)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("shell:AppsFolder\\"))
+                {
+                    info.target_parsing_path.to_ascii_lowercase()
+                } else {
+                    format!(
+                        "shell:appsfolder\\{}",
+                        info.target_parsing_path.trim().to_ascii_lowercase()
+                    )
+                };
+                return Some(s);
+            }
+            return None;
+        }
+        if is_explorer_exe(target)
+            && let Some(uri) = extract_uwp_appsfolder_arg(&info.arguments)
+        {
+            return Some(uri.to_ascii_lowercase());
+        }
+        let norm_target = normalize_app_target_key(Path::new(target));
+        let norm_args = info.arguments.trim().to_ascii_lowercase();
+        Some(format!("{norm_target}|{norm_args}"))
+    } else if ext == "url" {
+        let ini = fs::read_to_string(path).ok()?;
+        let parsed = parse_url_shortcut_ini(&ini);
+        let url = parsed.url.trim().to_ascii_lowercase();
+        (!url.is_empty()).then_some(url)
+    } else {
+        None
+    }
+}
+
+fn build_no_probe_dirs(
+    user_desktop: Option<&Path>,
+    public_desktop: Option<&Path>,
+) -> (HashSet<String>, Option<String>) {
+    let mut no_probe_exact: HashSet<String> = HashSet::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "USERPROFILE"] {
+        if let Some(v) = std::env::var_os(var) {
+            no_probe_exact.insert(normalize_dir_key(Path::new(&v)));
+        }
+    }
+    if let Some(d) = user_desktop {
+        no_probe_exact.insert(normalize_dir_key(d));
+    }
+    if let Some(d) = public_desktop {
+        no_probe_exact.insert(normalize_dir_key(d));
+    }
+    let windir_norm = std::env::var_os("WINDIR").map(|w| normalize_dir_key(Path::new(&w)));
+    (no_probe_exact, windir_norm)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_start_menu_shortcuts(
+    opts: &AppScanOptions,
+    user_start_menu: Option<&Path>,
+    common_start_menu: Option<&Path>,
+    user_desktop: Option<&Path>,
+    public_desktop: Option<&Path>,
+    existing_apps: &[AppEntry],
+    warnings: &mut Vec<String>,
+) -> Vec<(String, PathBuf)> {
+    let mut seen_stems: HashSet<String> = existing_apps
+        .iter()
+        .map(|a| a.name.to_ascii_lowercase())
+        .collect();
+    let mut seen_targets: HashSet<String> = HashSet::new();
+    for app in existing_apps {
+        if let Some(tk) = shortcut_target_dedup_key(&app.path) {
+            seen_targets.insert(tk);
+        }
+    }
+
+    let mut game_roots: Vec<String> = Vec::new();
+    game_roots.push(opts.games_folder.to_string_lossy().into_owned());
+    for extra in &opts.extra_game_folders {
+        game_roots.push(extra.to_string_lossy().into_owned());
+    }
+    let (no_probe_exact, windir_norm) = build_no_probe_dirs(user_desktop, public_desktop);
+    let xxmi_str = opts
+        .xxmi_launcher
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+
+    let mut collected = Vec::new();
+    // User Start Menu takes precedence over All Users Start Menu.
+    for root in [user_start_menu, common_start_menu].into_iter().flatten() {
+        if !root.is_dir() {
+            continue;
+        }
+        collect_start_menu_dir(
+            root,
+            root,
+            0,
+            opts,
+            &game_roots,
+            xxmi_str.as_deref(),
+            &no_probe_exact,
+            windir_norm.as_deref(),
+            &mut seen_stems,
+            &mut seen_targets,
+            &mut collected,
+            warnings,
+        );
+    }
+    collected
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_start_menu_dir(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    opts: &AppScanOptions,
+    game_roots: &[String],
+    xxmi_str: Option<&str>,
+    no_probe_exact: &HashSet<String>,
+    windir_norm: Option<&str>,
+    seen_stems: &mut HashSet<String>,
+    seen_targets: &mut HashSet<String>,
+    out: &mut Vec<(String, PathBuf)>,
+    warnings: &mut Vec<String>,
+) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<(std::fs::FileType, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| e.file_type().ok().map(|ft| (ft, e.path())))
+        .collect();
+    entries.sort_by_key(|(_, p)| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()));
+
+    for (ft, path) in entries {
+        if ft.is_dir() {
+            if depth >= START_MENU_MAX_DEPTH {
+                continue;
+            }
+            if let Some(dir_name) = path.file_name().and_then(|n| n.to_str())
+                && is_excluded_start_menu_subdir(dir_name)
+            {
+                continue;
+            }
+            collect_start_menu_dir(
+                root,
+                &path,
+                depth + 1,
+                opts,
+                game_roots,
+                xxmi_str,
+                no_probe_exact,
+                windir_norm,
+                seen_stems,
+                seen_targets,
+                out,
+                warnings,
+            );
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "lnk" && ext != "url" {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let rel_dir = dir
+            .strip_prefix(root)
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if has_unsafe_shortcut_chars(stem) || is_start_menu_noise_name(stem, &rel_dir) {
+            continue;
+        }
+        let stem_lower = stem.to_ascii_lowercase();
+        if seen_stems.contains(&stem_lower) {
+            continue;
+        }
+
+        let target_key = if ext == "lnk" {
+            match read_lnk_shortcut(&path) {
+                Ok(info) => {
+                    let target = info.target_path.trim().trim_matches('"');
+                    if target.is_empty() {
+                        if is_uwp_appsfolder_target(&info.target_parsing_path) {
+                            let s = if info
+                                .target_parsing_path
+                                .get(..17)
+                                .is_some_and(|p| p.eq_ignore_ascii_case("shell:AppsFolder\\"))
+                            {
+                                info.target_parsing_path.to_ascii_lowercase()
+                            } else {
+                                format!(
+                                    "shell:appsfolder\\{}",
+                                    info.target_parsing_path.trim().to_ascii_lowercase()
+                                )
+                            };
+                            Some(s)
+                        } else {
+                            None
+                        }
+                    } else if is_explorer_exe(target) {
+                        extract_uwp_appsfolder_arg(&info.arguments)
+                            .map(|u| u.to_ascii_lowercase())
+                    } else {
+                        let target_path = Path::new(target);
+                        if target.starts_with(r"\\")
+                            || is_excluded_game_source(target_path, &opts.excluded_drives)
+                            || target_path.is_dir()
+                            || !target_path.is_file()
+                            || !is_allowed_app_target_ext(target)
+                            || is_excluded_start_menu_target_exe(target, xxmi_str)
+                            || is_excluded_game_source(target_path, game_roots)
+                        {
+                            None
+                        } else if target_path
+                            .parent()
+                            .is_some_and(|p| has_game_marker_in_parent(p, no_probe_exact, windir_norm))
+                        {
+                            None
+                        } else {
+                            Some(format!(
+                                "{}|{}",
+                                normalize_app_target_key(target_path),
+                                info.arguments.trim().to_ascii_lowercase()
+                            ))
+                        }
+                    }
+                }
+                Err(err) => {
+                    warnings.push(format!("start menu .lnk '{}': {err:#}", path.display()));
+                    None
+                }
+            }
+        } else {
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            let parsed = parse_url_shortcut_ini(&text);
+            if is_eligible_app_url_target(&parsed.url) {
+                Some(parsed.url.trim().to_ascii_lowercase())
+            } else {
+                None
+            }
+        };
+
+        let Some(tk) = target_key else {
+            continue;
+        };
+        if !seen_targets.insert(tk) {
+            continue;
+        }
+        seen_stems.insert(stem_lower);
+        out.push((stem.to_string(), path));
+    }
+}
+
 fn resolve_and_cache_app_icon(
     shortcut_path: &Path,
     icon_cache_dir: &Path,
@@ -329,26 +771,7 @@ fn resolve_and_cache_app_icon(
 
     let (source, icon_index) = if ext == "lnk" {
         match read_lnk_shortcut(shortcut_path) {
-            Ok(info) => {
-                if !info.icon_location.is_empty() {
-                    (info.icon_location, info.icon_index)
-                } else if !info.target_path.is_empty() {
-                    (info.target_path, info.icon_index)
-                } else if is_uwp_appsfolder_target(&info.target_parsing_path) {
-                    let s = if info
-                        .target_parsing_path
-                        .get(..17)
-                        .is_some_and(|p| p.eq_ignore_ascii_case("shell:AppsFolder\\"))
-                    {
-                        info.target_parsing_path
-                    } else {
-                        format!("shell:AppsFolder\\{}", info.target_parsing_path)
-                    };
-                    (s, 0)
-                } else {
-                    (String::new(), 0)
-                }
-            }
+            Ok(info) => resolve_lnk_icon_source(&info),
             Err(err) => {
                 warnings.push(format!("reading .lnk '{}': {err:#}", shortcut_path.display()));
                 (String::new(), 0)
@@ -358,6 +781,8 @@ fn resolve_and_cache_app_icon(
         let ini = fs::read_to_string(shortcut_path).unwrap_or_default();
         let parsed = parse_url_shortcut_ini(&ini);
         (parsed.icon_file, parsed.icon_index)
+    } else if ext == "exe" {
+        (shortcut_path.to_string_lossy().into_owned(), 0)
     } else {
         (String::new(), 0)
     };
@@ -403,19 +828,7 @@ fn run_auto_import(
         game_roots.push(extra.to_string_lossy().into_owned());
     }
 
-    let mut no_probe_exact: HashSet<String> = HashSet::new();
-    for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "USERPROFILE"] {
-        if let Some(v) = std::env::var_os(var) {
-            no_probe_exact.insert(normalize_dir_key(Path::new(&v)));
-        }
-    }
-    if let Some(d) = user_desktop {
-        no_probe_exact.insert(normalize_dir_key(d));
-    }
-    if let Some(d) = public_desktop {
-        no_probe_exact.insert(normalize_dir_key(d));
-    }
-    let windir_norm = std::env::var_os("WINDIR").map(|w| normalize_dir_key(Path::new(&w)));
+    let (no_probe_exact, windir_norm) = build_no_probe_dirs(user_desktop, public_desktop);
     let xxmi_str = opts
         .xxmi_launcher
         .as_ref()
@@ -498,16 +911,8 @@ fn run_auto_import(
                         .is_some_and(|p| p.eq_ignore_ascii_case("shell:AppsFolder\\"))
                     {
                         true
-                    } else if Path::new(target)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe"))
-                    {
-                        info.arguments
-                            .trim()
-                            .trim_start_matches('"')
-                            .get(..17)
-                            .is_some_and(|p| p.eq_ignore_ascii_case("shell:AppsFolder\\"))
+                    } else if is_explorer_exe(target) {
+                        extract_uwp_appsfolder_arg(&info.arguments).is_some()
                     } else {
                         let target_path = Path::new(target);
                         if target.starts_with(r"\\")
@@ -807,7 +1212,9 @@ mod tests {
         )
         .unwrap();
 
+        let empty_dir = base.join("empty_dir");
         let opts = AppScanOptions {
+            source_mode: AppsSourceMode::AppsFolder,
             auto_import: true,
             desktop_tidy: false,
             games_folder: base.join("Games"),
@@ -815,13 +1222,16 @@ mod tests {
             excluded_drives: Vec::new(),
             xxmi_launcher: None,
             user_desktop: Some(user_desk.clone()),
-            public_desktop: Some(base.join("empty_public")),
+            public_desktop: Some(empty_dir.clone()),
             apps_folder: Some(apps_dir.clone()),
+            user_start_menu_dir: Some(empty_dir.clone()),
+            common_start_menu_dir: Some(empty_dir),
             icon_cache_dir: base.join("icons"),
             data_dir: data_as_file,
             cache_dir: base.join("cache"),
             shortcuts_csv_path: None,
             preferences_path: None,
+            manual_apps_path: None,
             ledger_path: base.join("cache").join("apps-import.txt"),
             extract_icons: false,
         };
@@ -834,6 +1244,201 @@ mod tests {
         assert!(!opts.ledger_path.exists());
         // Original desktop shortcut must remain intact.
         assert!(url_sc.is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn uwp_explorer_exe_icon_source_extraction() {
+        // Unquoted explorer.exe shell:AppsFolder\...
+        let unquoted = LnkShortcutInfo {
+            target_path: r"C:\Windows\explorer.exe".to_string(),
+            arguments: r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_lnk_icon_source(&unquoted),
+            (
+                r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".to_string(),
+                0
+            )
+        );
+
+        // Quoted, mixed case, and trailing flag.
+        let quoted = LnkShortcutInfo {
+            target_path: r"C:\Windows\Explorer.EXE".to_string(),
+            arguments: r#""SHELL:APPSFOLDER\CanonicalGroupLimited.Ubuntu_79rhkp1fndgsc!ubuntu" --flag"#.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_lnk_icon_source(&quoted),
+            (
+                r"shell:AppsFolder\CanonicalGroupLimited.Ubuntu_79rhkp1fndgsc!ubuntu".to_string(),
+                0
+            )
+        );
+
+        // Empty suffix after `shell:AppsFolder\` falls back to explorer.exe.
+        let empty_uwp = LnkShortcutInfo {
+            target_path: r"C:\Windows\explorer.exe".to_string(),
+            arguments: r"shell:AppsFolder\   ".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_lnk_icon_source(&empty_uwp),
+            (r"C:\Windows\explorer.exe".to_string(), 0)
+        );
+
+        // Explicit icon_location always wins over explorer.exe arguments.
+        let explicit = LnkShortcutInfo {
+            target_path: r"C:\Windows\explorer.exe".to_string(),
+            arguments: r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".to_string(),
+            icon_location: r"C:\Custom\calc.ico".to_string(),
+            icon_index: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_lnk_icon_source(&explicit),
+            (r"C:\Custom\calc.ico".to_string(), 2)
+        );
+
+        // Unquoted non-UWP explorer.exe argument stays on explorer.exe.
+        let normal_exp = LnkShortcutInfo {
+            target_path: r"C:\Windows\explorer.exe".to_string(),
+            arguments: r"C:\Users\Public".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_lnk_icon_source(&normal_exp),
+            (r"C:\Windows\explorer.exe".to_string(), 0)
+        );
+        assert!(extract_uwp_appsfolder_arg(r"shell:AppsFolder\Pkg!App /new").is_some());
+    }
+
+    #[test]
+    fn start_menu_source_mode_auto_and_both_and_manual_merge() {
+        let base = std::env::temp_dir().join(format!(
+            "slatehud_apps_source_modes_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let apps_dir = base.join("DesktopApps");
+        let user_sm = base.join("UserStartMenu");
+        let common_sm = base.join("CommonStartMenu");
+        let empty = base.join("empty");
+        let data_dir = base.join("data");
+        let cache_dir = base.join("cache");
+        fs::create_dir_all(&apps_dir).unwrap();
+        fs::create_dir_all(user_sm.join("Tools")).unwrap();
+        fs::create_dir_all(common_sm.join("Startup")).unwrap();
+        fs::create_dir_all(common_sm.join("a").join("b").join("c").join("d").join("e").join("f")).unwrap();
+        fs::create_dir_all(&empty).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        // Populate Start Menu with valid `.url` entries + noise + duplicate + over-depth entry.
+        fs::write(
+            user_sm.join("Tools").join("DisplaySettings.url"),
+            "[InternetShortcut]\r\nURL=ms-settings:display\r\n",
+        )
+        .unwrap();
+        fs::write(
+            common_sm.join("DisplaySettings.url"),
+            "[InternetShortcut]\r\nURL=ms-settings:display\r\n",
+        )
+        .unwrap();
+        fs::write(
+            common_sm.join("Uninstall DisplaySettings.url"),
+            "[InternetShortcut]\r\nURL=ms-settings:appsfeatures\r\n",
+        )
+        .unwrap();
+        fs::write(
+            common_sm.join("Startup").join("AutoHelper.url"),
+            "[InternetShortcut]\r\nURL=ms-settings:startupapps\r\n",
+        )
+        .unwrap();
+        fs::write(
+            common_sm.join("RandomWeb.url"),
+            "[InternetShortcut]\r\nURL=https://example.com\r\n",
+        )
+        .unwrap();
+        fs::write(
+            common_sm
+                .join("a")
+                .join("b")
+                .join("c")
+                .join("d")
+                .join("e")
+                .join("f")
+                .join("TooDeep.url"),
+            "[InternetShortcut]\r\nURL=ms-settings:about\r\n",
+        )
+        .unwrap();
+
+        let manual_exe = base.join("Everything.exe");
+        fs::write(&manual_exe, b"MZ").unwrap();
+        let manual_path = data_dir.join("apps-manual.json");
+        slate_core::save_manual_apps(
+            &manual_path,
+            &[slate_core::ManualAppEntry::from_path(manual_exe.clone())],
+        )
+        .unwrap();
+
+        let make_opts = |mode: AppsSourceMode| AppScanOptions {
+            source_mode: mode,
+            auto_import: false,
+            desktop_tidy: false,
+            games_folder: base.join("Games"),
+            extra_game_folders: Vec::new(),
+            excluded_drives: Vec::new(),
+            xxmi_launcher: None,
+            user_desktop: Some(empty.clone()),
+            public_desktop: Some(empty.clone()),
+            apps_folder: Some(apps_dir.clone()),
+            user_start_menu_dir: Some(user_sm.clone()),
+            common_start_menu_dir: Some(common_sm.clone()),
+            icon_cache_dir: cache_dir.join("AppIcons"),
+            data_dir: data_dir.clone(),
+            cache_dir: cache_dir.clone(),
+            shortcuts_csv_path: None,
+            preferences_path: None,
+            manual_apps_path: Some(manual_path.clone()),
+            ledger_path: cache_dir.join("apps-import.txt"),
+            extract_icons: false,
+        };
+
+        // Empty Desktop\Apps -> Auto falls back to Start Menu + merges manual entry.
+        let auto_sm = scan_apps(&make_opts(AppsSourceMode::Auto)).unwrap();
+        assert_eq!(auto_sm.apps.len(), 2);
+        assert!(auto_sm.apps.iter().any(|a| a.name == "DisplaySettings" && !a.is_manual));
+        assert!(auto_sm.apps.iter().any(|a| a.name == "Everything" && a.is_manual));
+        assert_eq!(auto_sm.shortcut_folder, user_sm);
+
+        // Once Desktop\Apps has a shortcut, Auto stays on Desktop\Apps (+ manual).
+        let curated = apps_dir.join("CuratedSound.url");
+        fs::write(
+            &curated,
+            "[InternetShortcut]\r\nURL=ms-settings:sound\r\n",
+        )
+        .unwrap();
+        let auto_curated = scan_apps(&make_opts(AppsSourceMode::Auto)).unwrap();
+        assert_eq!(auto_curated.apps.len(), 2);
+        assert!(auto_curated.apps.iter().any(|a| a.name == "CuratedSound"));
+        assert!(!auto_curated.apps.iter().any(|a| a.name == "DisplaySettings"));
+        assert!(auto_curated.apps.iter().any(|a| a.name == "Everything" && a.is_manual));
+        assert_eq!(auto_curated.shortcut_folder, apps_dir);
+
+        // Both merges Desktop\Apps + Start Menu + manual.
+        let both = scan_apps(&make_opts(AppsSourceMode::Both)).unwrap();
+        assert_eq!(both.apps.len(), 3);
+        assert!(both.apps.iter().any(|a| a.name == "CuratedSound"));
+        assert!(both.apps.iter().any(|a| a.name == "DisplaySettings"));
+        assert!(both.apps.iter().any(|a| a.name == "Everything" && a.is_manual));
+
+        // AppsFolder excludes Start Menu.
+        let folder_only = scan_apps(&make_opts(AppsSourceMode::AppsFolder)).unwrap();
+        assert_eq!(folder_only.apps.len(), 2);
+        assert!(!folder_only.apps.iter().any(|a| a.name == "DisplaySettings"));
 
         let _ = fs::remove_dir_all(&base);
     }

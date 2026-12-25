@@ -8,9 +8,9 @@ use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
-    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
-    SHCreateItemFromParsingName, SIGDN_FILESYSPATH, ShellExecuteW,
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_NODEREFERENCELINKS,
+    FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileOpenDialog, FileSaveDialog, IFileOpenDialog,
+    IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
@@ -260,6 +260,104 @@ pub fn pick_config_import_json() -> Result<Option<PathBuf>> {
     unsafe { dialog.SetFileTypes(&filters) }.context("SetFileTypes failed")?;
     unsafe { dialog.SetFileTypeIndex(1) }.context("SetFileTypeIndex failed")?;
     unsafe { dialog.SetTitle(w!("Import SlateHUD Config")) }.context("SetTitle failed")?;
+
+    match unsafe { dialog.Show(Some(HWND::default())) } {
+        Ok(()) => {}
+        Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+        Err(err) => return Err(err).context("IFileOpenDialog::Show failed"),
+    }
+
+    let item = unsafe { dialog.GetResult() }.context("IFileOpenDialog::GetResult failed")?;
+    shell_item_to_path(&item)
+}
+
+/// Native Win32 `IFileOpenDialog` picker for adding a manual app (`.exe`, `.lnk`, `.url`).
+/// Sets `FOS_NODEREFERENCELINKS` so `.lnk` selections preserve the shortcut path (including UWP
+/// arguments and icons). Always runs on a background STA thread with a null owner (`HWND::default()`).
+/// Returns `Ok(None)` when the user cancels the dialog.
+pub fn pick_app_target() -> Result<Option<PathBuf>> {
+    let _com = ComInitGuard::init_sta();
+
+    // SAFETY: `IFileOpenDialog` is released automatically via COM smart pointer `Drop`.
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
+            .context("CoCreateInstance(FileOpenDialog) failed")?;
+
+    let flags = unsafe { dialog.GetOptions() }.context("GetOptions failed")?;
+    unsafe {
+        dialog.SetOptions(
+            flags
+                | FOS_FILEMUSTEXIST
+                | FOS_PATHMUSTEXIST
+                | FOS_FORCEFILESYSTEM
+                | FOS_NOCHANGEDIR
+                | FOS_NODEREFERENCELINKS,
+        )
+    }
+    .context("SetOptions failed")?;
+
+    let filters = [
+        COMDLG_FILTERSPEC {
+            pszName: w!("Applications (*.exe;*.lnk;*.url)"),
+            pszSpec: w!("*.exe;*.lnk;*.url"),
+        },
+        COMDLG_FILTERSPEC {
+            pszName: w!("All Files (*.*)"),
+            pszSpec: w!("*.*"),
+        },
+    ];
+    unsafe { dialog.SetFileTypes(&filters) }.context("SetFileTypes failed")?;
+    unsafe { dialog.SetFileTypeIndex(1) }.context("SetFileTypeIndex failed")?;
+    unsafe { dialog.SetTitle(w!("Add App to SlateHUD")) }.context("SetTitle failed")?;
+
+    match unsafe { dialog.Show(Some(HWND::default())) } {
+        Ok(()) => {}
+        Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+        Err(err) => return Err(err).context("IFileOpenDialog::Show failed"),
+    }
+
+    let item = unsafe { dialog.GetResult() }.context("IFileOpenDialog::GetResult failed")?;
+    shell_item_to_path(&item)
+}
+
+/// Native Win32 `IFileOpenDialog` picker for adding a manual game (`.exe`, `.lnk`, `.url`).
+/// Sets `FOS_NODEREFERENCELINKS` so `.lnk` selections preserve the shortcut path (including
+/// arguments and icons). Always runs on a background STA thread with a null owner (`HWND::default()`).
+/// Returns `Ok(None)` when the user cancels the dialog.
+pub fn pick_manual_game_target() -> Result<Option<PathBuf>> {
+    let _com = ComInitGuard::init_sta();
+
+    // SAFETY: `IFileOpenDialog` is released automatically via COM smart pointer `Drop`.
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
+            .context("CoCreateInstance(FileOpenDialog) failed")?;
+
+    let flags = unsafe { dialog.GetOptions() }.context("GetOptions failed")?;
+    unsafe {
+        dialog.SetOptions(
+            flags
+                | FOS_FILEMUSTEXIST
+                | FOS_PATHMUSTEXIST
+                | FOS_FORCEFILESYSTEM
+                | FOS_NOCHANGEDIR
+                | FOS_NODEREFERENCELINKS,
+        )
+    }
+    .context("SetOptions failed")?;
+
+    let filters = [
+        COMDLG_FILTERSPEC {
+            pszName: w!("Games (*.exe;*.lnk;*.url)"),
+            pszSpec: w!("*.exe;*.lnk;*.url"),
+        },
+        COMDLG_FILTERSPEC {
+            pszName: w!("All Files (*.*)"),
+            pszSpec: w!("*.*"),
+        },
+    ];
+    unsafe { dialog.SetFileTypes(&filters) }.context("SetFileTypes failed")?;
+    unsafe { dialog.SetFileTypeIndex(1) }.context("SetFileTypeIndex failed")?;
+    unsafe { dialog.SetTitle(w!("Add Game to SlateHUD")) }.context("SetTitle failed")?;
 
     match unsafe { dialog.Show(Some(HWND::default())) } {
         Ok(()) => {}

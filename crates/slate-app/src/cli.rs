@@ -743,7 +743,9 @@ fn default_legacy_rainmeter_skin_dir() -> Option<PathBuf> {
 }
 
 pub fn run_scan_apps(auto_import: bool) -> i32 {
+    let cfg = Config::load_or_default(&default_config_path()).unwrap_or_default();
     let mut opts = AppScanOptions::default();
+    opts.source_mode = cfg.apps_source_mode;
     opts.auto_import = auto_import;
 
     if let Some(skin_dir) = default_legacy_rainmeter_skin_dir() {
@@ -880,9 +882,15 @@ pub fn run_scan_games(no_network: bool) -> i32 {
             for kind in [
                 GameSourceKind::Steam,
                 GameSourceKind::Epic,
+                GameSourceKind::Riot,
+                GameSourceKind::Gog,
+                GameSourceKind::Ubisoft,
+                GameSourceKind::BattleNet,
+                GameSourceKind::Xbox,
                 GameSourceKind::HoYo,
                 GameSourceKind::Standalone,
                 GameSourceKind::Desktop,
+                GameSourceKind::Manual,
             ] {
                 let count = report.counts_by_source.get(&kind).copied().unwrap_or(0);
                 print!(" {}={count}", kind.as_str());
