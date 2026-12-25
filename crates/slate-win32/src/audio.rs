@@ -232,10 +232,19 @@ impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
         }
         // SAFETY: Core Audio passes a valid pointer for the duration of `OnNotify`.
         let data = unsafe { &*pnotify };
+        // Ignore self-originated notifications; our command handler already emitted the snapshot.
+        if data.guidEventContext == SLATE_AUDIO_EVENT_CTX {
+            return Ok(());
+        }
+        let next_vol = data.fMasterVolume.clamp(0.0, 1.0);
+        let next_muted = data.bMuted.as_bool();
         let snapshot = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.volume = data.fMasterVolume.clamp(0.0, 1.0);
-            guard.muted = data.bMuted.as_bool();
+            if (guard.volume - next_vol).abs() <= 1e-4 && guard.muted == next_muted {
+                return Ok(());
+            }
+            guard.volume = next_vol;
+            guard.muted = next_muted;
             guard.clone()
         };
         let _ = self.events_tx.try_send(snapshot);
@@ -565,8 +574,22 @@ fn audio_worker(
                 };
                 match snap {
                     Some(s) => {
-                        *shared_state.lock().unwrap_or_else(|e| e.into_inner()) = s.clone();
-                        let _ = events_tx.try_send(s);
+                        let changed = {
+                            let mut guard = shared_state.lock().unwrap_or_else(|e| e.into_inner());
+                            let same = (guard.volume - s.volume).abs() <= 1e-4
+                                && guard.muted == s.muted
+                                && guard.device_name == s.device_name
+                                && guard.device_id == s.device_id;
+                            if same {
+                                false
+                            } else {
+                                *guard = s.clone();
+                                true
+                            }
+                        };
+                        if changed {
+                            let _ = events_tx.try_send(s);
+                        }
                     }
                     None => {
                         let _ = rebind(&mut bound);

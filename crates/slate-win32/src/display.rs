@@ -3,6 +3,7 @@
 //! screenshot/capture-overlay exclusion, and 2 s debounce channel emitter.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -10,8 +11,8 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use slate_core::{
     CaptureOverlayInfo, DisplayEvent, DisplaySnapshot, FullscreenDebouncer, FullscreenReason,
-    FullscreenState, MonitorInfo, MonitorKind, PixelRect, is_ignored_capture_overlay,
-    window_covers_monitor,
+    FullscreenState, MonitorInfo, MonitorKind, PixelRect, frame_coverage_ratio,
+    is_ignored_capture_overlay, window_covers_monitor,
 };
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -39,16 +40,18 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Shell::{ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, GetScaleFactorForMonitor, SHAppBarMessage};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MONITORINFOF_PRIMARY,
     WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
-use crate::{utf16_nul_to_string, window_class_name, window_title};
+use crate::{utf16_nul_to_string, window_title};
 
-const PROBE_TICK_INTERVAL: Duration = Duration::from_millis(250);
-const MONITOR_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const PROBE_TICK_ACTIVE: Duration = Duration::from_millis(250);
+const PROBE_TICK_RELAXED: Duration = Duration::from_millis(500);
+const MONITOR_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+const PRECHECK_NON_MAX_COVERAGE_MIN: f64 = 0.80;
 
 struct OwnedHandle(HANDLE);
 
@@ -81,7 +84,7 @@ pub struct DisplayProbe {
 }
 
 impl DisplayProbe {
-    pub fn start(debug_desktop: bool) -> Self {
+    pub fn start(debug_desktop: bool, on_battery: Arc<AtomicBool>) -> Self {
         ensure_per_monitor_dpi_v2();
 
         let (cmd_tx, cmd_rx) = bounded::<ProbeCommand>(8);
@@ -103,6 +106,7 @@ impl DisplayProbe {
                     events_tx,
                     thread_snapshot,
                     initial_monitors,
+                    on_battery,
                     debug_desktop,
                 );
             })
@@ -147,6 +151,7 @@ fn probe_loop(
     events_tx: Sender<DisplayEvent>,
     shared_snapshot: Arc<Mutex<DisplaySnapshot>>,
     mut monitors: Vec<MonitorInfo>,
+    on_battery: Arc<AtomicBool>,
     debug_desktop: bool,
 ) {
     let current_pid = std::process::id();
@@ -154,10 +159,17 @@ fn probe_loop(
     let mut last_stable_reasons: HashMap<String, FullscreenReason> = HashMap::new();
     let mut last_fs = FullscreenState::default();
     let mut last_monitor_scan = Instant::now();
+    let mut taskbar_autohide = is_taskbar_autohide();
 
     loop {
+        let tick_interval =
+            if on_battery.load(Ordering::Acquire) || last_fs.pending_transition.is_none() {
+                PROBE_TICK_RELAXED
+            } else {
+                PROBE_TICK_ACTIVE
+            };
         let mut force_monitor_scan = false;
-        match cmd_rx.recv_timeout(PROBE_TICK_INTERVAL) {
+        match cmd_rx.recv_timeout(tick_interval) {
             Ok(ProbeCommand::Shutdown) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 break;
             }
@@ -170,6 +182,7 @@ fn probe_loop(
         let now = Instant::now();
         if force_monitor_scan || now.duration_since(last_monitor_scan) >= MONITOR_REFRESH_INTERVAL {
             last_monitor_scan = now;
+            taskbar_autohide = is_taskbar_autohide();
             let scanned = enumerate_monitors();
             if scanned != monitors {
                 monitors = scanned;
@@ -193,13 +206,13 @@ fn probe_loop(
             }
         }
 
-        let scan = scan_monitor_coverage(&monitors, current_pid);
+        let scan = scan_monitor_coverage(&monitors, current_pid, taskbar_autohide);
         let mut any_stable_flipped = false;
         let mut covered_monitors: Vec<(String, FullscreenReason)> = Vec::new();
         let mut pending_transition: Option<bool> = None;
 
-        for mon in &monitors {
-            let live_hit = scan.per_monitor.get(&mon.device_name);
+        for (idx, mon) in monitors.iter().enumerate() {
+            let live_hit = scan.per_monitor.get(idx).and_then(|e| e.as_ref());
             let raw = live_hit.is_some();
             let deb = debouncers
                 .entry(mon.device_name.clone())
@@ -225,19 +238,21 @@ fn probe_loop(
         covered_monitors.sort_by(|a, b| a.0.cmp(&b.0));
 
         // Choose the most relevant representative monitor/window for scalar fields & debug logs.
-        let representative = scan.per_monitor.iter().max_by_key(|(dev, entry)| {
-            let is_covers = entry.reason == FullscreenReason::CoversMonitor;
-            let is_fg_mon = scan
-                .foreground_monitor
-                .as_deref()
-                .is_some_and(|fg| fg.eq_ignore_ascii_case(dev));
-            (is_covers, is_fg_mon)
-        });
+        let representative = scan
+            .per_monitor
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| slot.as_ref().map(|entry| (idx, entry)))
+            .max_by_key(|(idx, entry)| {
+                let is_covers = entry.reason == FullscreenReason::CoversMonitor;
+                let is_fg_mon = scan.foreground_monitor == Some(*idx);
+                (is_covers, is_fg_mon)
+            });
 
         let (monitor_device, reason, fg_class, fg_proc, fg_title) =
-            if let Some((dev, entry)) = representative {
+            if let Some((idx, entry)) = representative {
                 (
-                    Some(dev.clone()),
+                    Some(monitors[idx].device_name.clone()),
                     Some(entry.reason),
                     entry.class_name.clone(),
                     entry.process_name.clone(),
@@ -249,8 +264,9 @@ fn probe_loop(
                 (None, None, String::new(), String::new(), String::new())
             };
 
+        let any_raw = scan.per_monitor.iter().any(Option::is_some);
         let next_fs = FullscreenState {
-            raw_fullscreen: !scan.per_monitor.is_empty(),
+            raw_fullscreen: any_raw,
             stable_fullscreen: !covered_monitors.is_empty(),
             pending_transition,
             reason,
@@ -325,8 +341,8 @@ struct CoveringWindowEntry {
 }
 
 struct WindowCoverageScan {
-    per_monitor: HashMap<String, CoveringWindowEntry>,
-    foreground_monitor: Option<String>,
+    per_monitor: Vec<Option<CoveringWindowEntry>>,
+    foreground_monitor: Option<usize>,
     ignored_overlay: Option<CaptureOverlayInfo>,
 }
 
@@ -335,11 +351,38 @@ struct EnumWindowsCtx<'a> {
     current_pid: u32,
     fg_hwnd: HWND,
     taskbar_autohide: bool,
-    per_monitor: HashMap<String, CoveringWindowEntry>,
+    class_buf: [u16; 256],
+    per_monitor: Vec<Option<CoveringWindowEntry>>,
     ignored_overlay: Option<CaptureOverlayInfo>,
 }
 
-fn monitor_for_hwnd<'a>(hwnd: HWND, monitors: &'a [MonitorInfo]) -> Option<&'a MonitorInfo> {
+fn utf16_eq_ascii(buf: &[u16], ascii: &str) -> bool {
+    buf.len() == ascii.len()
+        && buf
+            .iter()
+            .zip(ascii.bytes())
+            .all(|(&u, b)| u == u16::from(b))
+}
+
+fn utf16_nul_eq_ignore_ascii_case(buf: &[u16], s: &str) -> bool {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    if len != s.len() {
+        return false;
+    }
+    buf[..len]
+        .iter()
+        .zip(s.bytes())
+        .all(|(&u, b)| u <= 0x7F && (u as u8).eq_ignore_ascii_case(&b))
+}
+
+fn is_shell_class_utf16(buf: &[u16]) -> bool {
+    utf16_eq_ascii(buf, "Progman")
+        || utf16_eq_ascii(buf, "WorkerW")
+        || utf16_eq_ascii(buf, "Shell_TrayWnd")
+        || utf16_eq_ascii(buf, "Shell_SecondaryTrayWnd")
+}
+
+fn monitor_index_for_hwnd(hwnd: HWND, monitors: &[MonitorInfo]) -> Option<usize> {
     // SAFETY: read-only monitor lookup for a validated `HWND`.
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     if hmon.0.is_null() {
@@ -351,27 +394,45 @@ fn monitor_for_hwnd<'a>(hwnd: HWND, monitors: &'a [MonitorInfo]) -> Option<&'a M
     if !unsafe { GetMonitorInfoW(hmon, (&raw mut info).cast::<MONITORINFO>()) }.as_bool() {
         return None;
     }
-    let dev = utf16_nul_to_string(&info.szDevice);
-    monitors
+    if let Some(idx) = monitors
         .iter()
-        .find(|m| m.device_name.eq_ignore_ascii_case(&dev))
+        .position(|m| utf16_nul_eq_ignore_ascii_case(&info.szDevice, &m.device_name))
+    {
+        return Some(idx);
+    }
+    // Non-ASCII fallback (defensive only; Windows GDI device names are ASCII `\\.\DISPLAYn`).
+    if info.szDevice.iter().take_while(|&&c| c != 0).any(|&c| c > 0x7F) {
+        let dev = utf16_nul_to_string(&info.szDevice);
+        return monitors
+            .iter()
+            .position(|m| m.device_name.eq_ignore_ascii_case(&dev));
+    }
+    None
 }
 
-fn scan_monitor_coverage(monitors: &[MonitorInfo], current_pid: u32) -> WindowCoverageScan {
+fn scan_monitor_coverage(
+    monitors: &[MonitorInfo],
+    current_pid: u32,
+    taskbar_autohide: bool,
+) -> WindowCoverageScan {
     // SAFETY: read-only foreground window query used solely for tie-breaking & debug overlay tracking.
     let fg_hwnd = unsafe { GetForegroundWindow() };
     let foreground_monitor = if !fg_hwnd.0.is_null() {
-        monitor_for_hwnd(fg_hwnd, monitors).map(|m| m.device_name.clone())
+        monitor_index_for_hwnd(fg_hwnd, monitors)
     } else {
         None
     };
+
+    let mut per_monitor = Vec::with_capacity(monitors.len());
+    per_monitor.resize_with(monitors.len(), || None);
 
     let mut ctx = EnumWindowsCtx {
         monitors,
         current_pid,
         fg_hwnd,
-        taskbar_autohide: is_taskbar_autohide(),
-        per_monitor: HashMap::new(),
+        taskbar_autohide,
+        class_buf: [0u16; 256],
+        per_monitor,
         ignored_overlay: None,
     };
 
@@ -382,25 +443,22 @@ fn scan_monitor_coverage(monitors: &[MonitorInfo], current_pid: u32) -> WindowCo
         // SAFETY: `ctx` outlives the synchronous `EnumWindows` call.
         let ctx = unsafe { &mut *(lparam.0 as *mut EnumWindowsCtx<'_>) };
 
-        // SAFETY: basic window validity/visibility/minimized checks.
+        // 1. Cheapest in-kernel window validity/visibility/minimized checks first.
         if !unsafe { IsWindow(Some(hwnd)) }.as_bool()
             || !unsafe { IsWindowVisible(hwnd) }.as_bool()
             || unsafe { IsIconic(hwnd) }.as_bool()
         {
             return BOOL(1);
         }
-        if is_window_cloaked(hwnd) {
-            return BOOL(1);
-        }
 
-        // Ignore tool windows (floating overlays, popups, tooltips).
+        // 2. Ignore tool windows (floating overlays, popups, tooltips) before DWM RPCs.
         // SAFETY: read-only extended style query on a valid `HWND`.
         let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
         if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
             return BOOL(1);
         }
 
-        // Ignore SlateHUD's own windows.
+        // 3. Ignore SlateHUD's own windows before DWM RPCs.
         let mut pid = 0u32;
         // SAFETY: querying owning PID into stack variable.
         unsafe {
@@ -410,32 +468,50 @@ fn scan_monitor_coverage(monitors: &[MonitorInfo], current_pid: u32) -> WindowCo
             return BOOL(1);
         }
 
-        // Ignore Windows desktop & taskbar shell classes.
-        let class_name = window_class_name(hwnd);
-        if matches!(
-            class_name.as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-        ) {
+        // 4. Ignore Windows desktop & taskbar shell classes using reusable stack UTF-16 buffer.
+        // SAFETY: `ctx.class_buf` is a valid stack buffer of 256 UTF-16 code units.
+        let class_len = unsafe { GetClassNameW(hwnd, &mut ctx.class_buf) }.max(0) as usize;
+        if is_shell_class_utf16(&ctx.class_buf[..class_len]) {
             return BOOL(1);
         }
 
-        let Some(monitor) = monitor_for_hwnd(hwnd, ctx.monitors) else {
+        // 5. Resolve owning monitor (stack UTF-16 comparison, zero heap allocation) & fast-skip.
+        let Some(mon_idx) = monitor_index_for_hwnd(hwnd, ctx.monitors) else {
             return BOOL(1);
         };
-
-        // Fast skip if this monitor already has the strongest coverage reason recorded
-        // and this is not the foreground window we might log as an ignored overlay.
-        if ctx
-            .per_monitor
-            .get(&monitor.device_name)
+        if ctx.per_monitor[mon_idx]
+            .as_ref()
             .is_some_and(|e| e.reason == FullscreenReason::CoversMonitor)
             && hwnd != ctx.fg_hwnd
         {
             return BOOL(1);
         }
+        let monitor = &ctx.monitors[mon_idx];
 
+        // 6. Cheap geometry pre-filter: non-maximized windows whose outer `GetWindowRect` covers
+        // < 80% of the monitor cannot cover >= 95% via `DWMWA_EXTENDED_FRAME_BOUNDS`, letting us
+        // skip both `DWMWA_CLOAKED` and `DWMWA_EXTENDED_FRAME_BOUNDS` DWM IPCs on idle desktops.
         // SAFETY: read-only maximized state check.
         let is_maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+        if !is_maximized {
+            let mut raw_rect = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut raw_rect) }.is_ok() {
+                let raw_px = PixelRect::new(
+                    raw_rect.left,
+                    raw_rect.top,
+                    raw_rect.right,
+                    raw_rect.bottom,
+                );
+                if frame_coverage_ratio(&raw_px, &monitor.bounds) < PRECHECK_NON_MAX_COVERAGE_MIN {
+                    return BOOL(1);
+                }
+            }
+        }
+
+        // 7. Only now pay for DWM cloaked + extended frame bounds checks.
+        if is_window_cloaked(hwnd) {
+            return BOOL(1);
+        }
         let Some(frame) = extended_frame_bounds(hwnd) else {
             return BOOL(1);
         };
@@ -445,7 +521,8 @@ fn scan_monitor_coverage(monitors: &[MonitorInfo], current_pid: u32) -> WindowCo
             return BOOL(1);
         };
 
-        // Only query process image name & window title for windows that actually cover a monitor.
+        // 8. Only allocate strings and query process/title for windows actually covering a monitor.
+        let class_name = String::from_utf16_lossy(&ctx.class_buf[..class_len]);
         let process_name = process_basename(pid);
         let title = window_title(hwnd);
         if let Some(token) = is_ignored_capture_overlay(&class_name, &process_name, &title) {
@@ -460,7 +537,7 @@ fn scan_monitor_coverage(monitors: &[MonitorInfo], current_pid: u32) -> WindowCo
             return BOOL(1);
         }
 
-        let should_replace = match ctx.per_monitor.get(&monitor.device_name) {
+        let should_replace = match &ctx.per_monitor[mon_idx] {
             None => true,
             Some(existing) => {
                 existing.reason == FullscreenReason::MaximizedAutoHideTaskbar
@@ -468,15 +545,12 @@ fn scan_monitor_coverage(monitors: &[MonitorInfo], current_pid: u32) -> WindowCo
             }
         };
         if should_replace {
-            ctx.per_monitor.insert(
-                monitor.device_name.clone(),
-                CoveringWindowEntry {
-                    reason,
-                    class_name,
-                    process_name,
-                    title,
-                },
-            );
+            ctx.per_monitor[mon_idx] = Some(CoveringWindowEntry {
+                reason,
+                class_name,
+                process_name,
+                title,
+            });
         }
 
         BOOL(1)

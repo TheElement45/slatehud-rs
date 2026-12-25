@@ -1,11 +1,16 @@
 //! System widget card (`CPU`, `GPU`, `VRAM`, `RAM`, `Pagefile`, optional dual sparkline).
 
 use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{AsyncApp, Context, FontWeight, MouseButton, Render, Window, div, prelude::*, px};
-use slate_core::{CardId, Config, StatCardStyle};
+use slate_core::{
+    CardId, Config, CpuSnapshot, GpuSnapshot, HistoryRing, PagefileSnapshot, RamSnapshot,
+    SensorSource, StatCardStyle,
+};
 use slate_win32::launch_app_or_uri;
 
 use crate::menu::MenuItem;
@@ -18,10 +23,117 @@ use crate::theme::{
     progress_bar, tabular_features,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GpuRenderSig {
+    Paused,
+    Active {
+        usage_pct_disp: u16,
+        temp_disp: Option<i16>,
+        power_disp: Option<i16>,
+        fan_value: Option<u32>,
+        fan_unit: &'static str,
+        source: Option<SensorSource>,
+        vram_pct_disp: Option<u16>,
+        vram_used_tenth_gb: Option<u32>,
+        vram_total_tenth_gb: Option<u32>,
+    },
+}
+
+/// Compact rendered-value signature for `SystemCardView` (zero heap allocations).
+/// Identical consecutive signatures skip bar tweens and `cx.notify()` on 1 Hz ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SystemRenderSig {
+    cpu_pct_disp: u16,
+    cpu_temp_disp: Option<i16>,
+    cpu_power_disp: Option<i16>,
+    cpu_temp_source: Option<SensorSource>,
+    cpu_power_source: Option<SensorSource>,
+    gpu: Option<GpuRenderSig>,
+    ram_pct_tenth: u16,
+    ram_used_tenth_gb: u32,
+    ram_total_tenth_gb: u32,
+    pagefile: Option<(u16, u32, u32)>,
+    history_hash: Option<u64>,
+}
+
+pub(crate) fn compute_system_render_sig(
+    cpu: &CpuSnapshot,
+    gpu: Option<&GpuSnapshot>,
+    ram: &RamSnapshot,
+    pagefile: Option<&PagefileSnapshot>,
+    sys_history: bool,
+    cpu_history: &HistoryRing,
+    gpu_history: &HistoryRing,
+) -> SystemRenderSig {
+    let gpu_sig = gpu.map(|g| {
+        if g.paused_on_battery {
+            GpuRenderSig::Paused
+        } else {
+            let (vram_pct_disp, vram_used_tenth_gb, vram_total_tenth_gb) =
+                match (g.vram_used_mib, g.vram_total_mib) {
+                    (Some(used), Some(total)) if total > 0 => {
+                        let pct = (used as f64 / total as f64) * 100.0;
+                        (
+                            Some(pct.clamp(0.0, 100.0).round() as u16),
+                            Some(((used as f64 / 1024.0) * 10.0).round() as u32),
+                            Some(((total as f64 / 1024.0) * 10.0).round() as u32),
+                        )
+                    }
+                    _ => (None, None, None),
+                };
+            GpuRenderSig::Active {
+                usage_pct_disp: g.usage_pct.clamp(0.0, 100.0).round() as u16,
+                temp_disp: g.temp_c.map(|t| t.round() as i16),
+                power_disp: g.power_w.filter(|&w| w >= 0.0).map(|w| w.round() as i16),
+                fan_value: g.fan_value,
+                fan_unit: g.fan_unit,
+                source: g.source,
+                vram_pct_disp,
+                vram_used_tenth_gb,
+                vram_total_tenth_gb,
+            }
+        }
+    });
+
+    let history_hash = sys_history.then(|| {
+        let mut h = DefaultHasher::new();
+        cpu_history.len().hash(&mut h);
+        for v in cpu_history.iter() {
+            (v.clamp(0.0, 100.0).round() as u16).hash(&mut h);
+        }
+        gpu_history.len().hash(&mut h);
+        for v in gpu_history.iter() {
+            (v.clamp(0.0, 100.0).round() as u16).hash(&mut h);
+        }
+        h.finish()
+    });
+
+    SystemRenderSig {
+        cpu_pct_disp: cpu.usage_pct.clamp(0.0, 100.0).round() as u16,
+        cpu_temp_disp: cpu.temp_c.map(|t| t.round() as i16),
+        cpu_power_disp: cpu.power_w.filter(|&w| w >= 0.0).map(|w| w.round() as i16),
+        cpu_temp_source: cpu.temp_source,
+        cpu_power_source: cpu.power_source,
+        gpu: gpu_sig,
+        ram_pct_tenth: (ram.pct.clamp(0.0, 100.0) * 10.0).round() as u16,
+        ram_used_tenth_gb: ((ram.used_bytes as f64 / 1_073_741_824.0) * 10.0).round() as u32,
+        ram_total_tenth_gb: ((ram.total_bytes as f64 / 1_073_741_824.0) * 10.0).round() as u32,
+        pagefile: pagefile.map(|pf| {
+            (
+                pf.pct.clamp(0.0, 100.0).round() as u16,
+                ((pf.used_bytes as f64 / 1_073_741_824.0) * 10.0).round() as u32,
+                ((pf.total_bytes as f64 / 1_073_741_824.0) * 10.0).round() as u32,
+            )
+        }),
+        history_hash,
+    }
+}
+
 pub struct SystemCardView {
     state: Rc<RefCell<AppState>>,
     bars: SmoothBarState,
     anim_running: bool,
+    last_sig: Option<SystemRenderSig>,
 }
 
 impl SystemCardView {
@@ -30,46 +142,81 @@ impl SystemCardView {
             state,
             bars: SmoothBarState::default(),
             anim_running: false,
+            last_sig: None,
         }
     }
 
-    pub fn on_telemetry_tick(&mut self, cx: &mut Context<Self>) {
-        let (visible, animate, cpu_pct, gpu_pct, vram_pct, ram_pct, pf_pct) = {
+    fn read_targets_and_sig(
+        st: &AppState,
+    ) -> (bool, f32, f32, f32, f32, f32, SystemRenderSig) {
+        let animate = st.cfg.ui_animations && !st.visualizer_hidden && !st.hud_covered_by_fullscreen;
+        let gpu_pct = st
+            .gpu
+            .as_ref()
+            .filter(|g| !g.paused_on_battery)
+            .map(|g| g.usage_pct as f32)
+            .unwrap_or(0.0);
+        let vram_pct = st
+            .gpu
+            .as_ref()
+            .filter(|g| !g.paused_on_battery)
+            .and_then(|g| match (g.vram_used_mib, g.vram_total_mib) {
+                (Some(u), Some(t)) if t > 0 => Some((u as f64 / t as f64 * 100.0) as f32),
+                _ => None,
+            })
+            .unwrap_or(0.0);
+        let pf_pct = st.pagefile.as_ref().map(|p| p.pct as f32).unwrap_or(0.0);
+        let sig = compute_system_render_sig(
+            &st.cpu,
+            st.gpu.as_ref(),
+            &st.ram,
+            st.pagefile.as_ref(),
+            st.cfg.sys_history,
+            &st.cpu_history,
+            &st.gpu_history,
+        );
+        (
+            animate,
+            st.cpu.usage_pct as f32,
+            gpu_pct,
+            vram_pct,
+            st.ram.pct as f32,
+            pf_pct,
+            sig,
+        )
+    }
+
+    pub fn refresh_after_uncover(&mut self, cx: &mut Context<Self>) {
+        let (_, cpu_pct, gpu_pct, vram_pct, ram_pct, pf_pct, sig) = {
             let st = self.state.borrow();
-            let visible = st.is_card_visible(CardId::System);
-            if !visible {
+            if !st.is_card_visible(CardId::System) {
                 return;
             }
-            let animate = st.cfg.ui_animations && !st.visualizer_hidden;
-            let gpu_pct = st
-                .gpu
-                .as_ref()
-                .filter(|g| !g.paused_on_battery)
-                .map(|g| g.usage_pct as f32)
-                .unwrap_or(0.0);
-            let vram_pct = st
-                .gpu
-                .as_ref()
-                .filter(|g| !g.paused_on_battery)
-                .and_then(|g| match (g.vram_used_mib, g.vram_total_mib) {
-                    (Some(u), Some(t)) if t > 0 => Some((u as f64 / t as f64 * 100.0) as f32),
-                    _ => None,
-                })
-                .unwrap_or(0.0);
-            let pf_pct = st.pagefile.as_ref().map(|p| p.pct as f32).unwrap_or(0.0);
-            (
-                visible,
-                animate,
-                st.cpu.usage_pct as f32,
-                gpu_pct,
-                vram_pct,
-                st.ram.pct as f32,
-                pf_pct,
-            )
+            Self::read_targets_and_sig(&st)
         };
-        if !visible {
+        let now = Instant::now();
+        self.bars.set_target("cpu", cpu_pct, false, now);
+        self.bars.set_target("gpu", gpu_pct, false, now);
+        self.bars.set_target("vram", vram_pct, false, now);
+        self.bars.set_target("ram", ram_pct, false, now);
+        self.bars.set_target("pf", pf_pct, false, now);
+        self.bars.snap_all();
+        self.last_sig = Some(sig);
+        cx.notify();
+    }
+
+    pub fn on_telemetry_tick(&mut self, cx: &mut Context<Self>) {
+        let (animate, cpu_pct, gpu_pct, vram_pct, ram_pct, pf_pct, next_sig) = {
+            let st = self.state.borrow();
+            if !st.is_card_visible(CardId::System) || st.hud_covered_by_fullscreen {
+                return;
+            }
+            Self::read_targets_and_sig(&st)
+        };
+        if self.last_sig.as_ref() == Some(&next_sig) && !self.anim_running {
             return;
         }
+        self.last_sig = Some(next_sig);
         let now = Instant::now();
         let mut started = false;
         started |= self.bars.set_target("cpu", cpu_pct, animate, now);
@@ -88,6 +235,11 @@ impl SystemCardView {
                         .timer(Duration::from_millis(16))
                         .await;
                     let keep_going = this.update(cx, |view, cx| {
+                        if view.state.borrow().hud_covered_by_fullscreen {
+                            view.bars.snap_all();
+                            view.anim_running = false;
+                            return false;
+                        }
                         let still = view.bars.tick(Instant::now());
                         if !still {
                             view.anim_running = false;
@@ -307,8 +459,16 @@ impl Render for SystemCardView {
                 st.gpu.clone(),
                 st.ram.clone(),
                 st.pagefile.clone(),
-                st.cpu_history.iter().collect::<Vec<_>>(),
-                st.gpu_history.iter().collect::<Vec<_>>(),
+                if st.cfg.sys_history {
+                    st.cpu_history.iter().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                },
+                if st.cfg.sys_history {
+                    st.gpu_history.iter().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                },
             )
         };
         let t_scale = scale * text_scale;
@@ -724,5 +884,39 @@ impl Render for SystemCardView {
                         )),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_render_sig_ignores_sub_display_jitter_and_detects_real_changes() {
+        let hist = HistoryRing::default();
+        let mut cpu = CpuSnapshot {
+            usage_pct: 2.1,
+            temp_c: Some(44.2),
+            power_w: Some(12.3),
+            ..Default::default()
+        };
+        let ram = RamSnapshot {
+            used_bytes: 8 * 1_073_741_824,
+            total_bytes: 32 * 1_073_741_824,
+            pct: 25.02,
+        };
+        let s1 = compute_system_render_sig(&cpu, None, &ram, None, false, &hist, &hist);
+
+        // Sub-display jitter (still renders "2%", "44°C", "12W", "25.0%") produces identical signature.
+        cpu.usage_pct = 2.4;
+        cpu.temp_c = Some(44.4);
+        cpu.power_w = Some(12.1);
+        let s2 = compute_system_render_sig(&cpu, None, &ram, None, false, &hist, &hist);
+        assert_eq!(s1, s2);
+
+        // Crossing a visible display threshold ("2%" -> "3%") changes the signature.
+        cpu.usage_pct = 2.6;
+        let s3 = compute_system_render_sig(&cpu, None, &ram, None, false, &hist, &hist);
+        assert_ne!(s1, s3);
     }
 }

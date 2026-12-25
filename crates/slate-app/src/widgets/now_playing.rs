@@ -14,7 +14,7 @@ use slate_core::{MediaCommand, PlaybackState, RepeatMode, format_duration_ms};
 
 use crate::menu::MenuItem;
 use crate::state::{
-    AppState, dismiss_menu, mutate_config, notify_all_cards, open_player_picker, open_suite_menu,
+    AppState, dismiss_menu, mutate_config, open_player_picker, open_suite_menu,
 };
 use crate::theme::{
     FONT_ICON, FONT_TEXT, TextTooltip, card_container, tabular_features, with_alpha,
@@ -139,7 +139,6 @@ impl NowPlayingCardView {
                     mutate_config(&st_accent, cx, |c| {
                         c.media_cover_accent = !c.media_cover_accent;
                     });
-                    notify_all_cards(&st_accent, cx);
                 },
             ),
             MenuItem::action(
@@ -158,7 +157,7 @@ impl NowPlayingCardView {
 }
 
 fn cover_thumb(
-    path: Option<std::path::PathBuf>,
+    verified_path: Option<std::path::PathBuf>,
     size_px: f32,
     colors: crate::theme::ThemeColors,
     scale: f32,
@@ -188,7 +187,7 @@ fn cover_thumb(
         .flex()
         .items_center()
         .justify_center()
-        .child(match path.filter(|p| p.is_file()) {
+        .child(match verified_path {
             Some(p) => img(p)
                 .size_full()
                 .object_fit(ObjectFit::Cover)
@@ -212,7 +211,17 @@ fn volume_icon_glyph(muted: bool, pct: u8) -> &'static str {
 
 impl Render for NowPlayingCardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (colors, scale, text_scale, tabular, media, audio, compact_idle, cover_accent_rgb) = {
+        let (
+            colors,
+            scale,
+            text_scale,
+            tabular,
+            media,
+            cover_exists,
+            audio,
+            compact_idle,
+            cover_accent_rgb,
+        ) = {
             let st = self.state.borrow();
             (
                 st.colors(),
@@ -220,6 +229,7 @@ impl Render for NowPlayingCardView {
                 st.text_scale(),
                 st.cfg.tabular_numbers,
                 st.media.clone(),
+                st.media_cover_exists,
                 st.audio.clone(),
                 st.cfg.media_compact_idle,
                 st.effective_media_accent(),
@@ -546,7 +556,12 @@ impl Render for NowPlayingCardView {
                                 .media_engine
                                 .send_command(MediaCommand::RefetchCover);
                         })
-                        .child(cover_thumb(media.cover_path.clone(), 62.0, colors, scale)),
+                        .child(cover_thumb(
+                            cover_exists.then(|| media.cover_path.clone()).flatten(),
+                            62.0,
+                            colors,
+                            scale,
+                        )),
                 )
                 .child(
                     div()

@@ -13,6 +13,8 @@ use slate_core::{GradientStop, Rgba as CoreRgba, SecondaryContrast, ThemePalette
 
 /// Duration for smooth ease-out cubic progress bar tweening when `ui_animations` is enabled.
 pub const BAR_TWEEN_DURATION: Duration = Duration::from_millis(240);
+/// Minimum normalized delta (`0.5%`) required to start a 16 ms tween loop (prevents micro-jitter bursts).
+pub const BAR_START_DEADBAND: f32 = 0.005;
 const BAR_SETTLE_EPS: f32 = 0.002;
 
 static POPUP_MENU_OPEN: AtomicBool = AtomicBool::new(false);
@@ -43,7 +45,7 @@ pub struct SmoothBarState {
 
 impl SmoothBarState {
     /// Updates the target percentage (`0.0..=100.0`).
-    /// Returns `true` if a new tween became active (target shifted by `> 0.002` normalized).
+    /// Returns `true` if a new tween became active (target shifted by `>= 0.5%` / `0.005` normalized).
     pub fn set_target(&mut self, key: &str, pct_0_100: f32, animate: bool, now: Instant) -> bool {
         let target = (pct_0_100 / 100.0).clamp(0.0, 1.0);
         if let Some(entry) = self.bars.get_mut(key) {
@@ -54,10 +56,10 @@ impl SmoothBarState {
                 entry.active = false;
                 return false;
             }
-            if (target - entry.target).abs() <= BAR_SETTLE_EPS {
+            if (target - entry.target).abs() < BAR_START_DEADBAND {
                 return false;
             }
-            if (target - entry.current).abs() <= BAR_SETTLE_EPS {
+            if (target - entry.current).abs() < BAR_START_DEADBAND {
                 entry.from = target;
                 entry.current = target;
                 entry.target = target;
@@ -537,6 +539,60 @@ pub fn format_rate_bps(bps: f64, binary: bool) -> String {
     }
 }
 
+/// Zero-allocation quantization matching `format_disk_size` displayed unit & precision.
+pub fn quantize_disk_size(bytes: u64, binary: bool) -> (u8, u32) {
+    let base = if binary { 1_073_741_824.0 } else { 1_000_000_000.0 };
+    let step = if binary { 1024.0 } else { 1000.0 };
+    let gb = bytes as f64 / base;
+    if gb >= step {
+        let tb = gb / step;
+        if tb >= 10.0 {
+            (2, (tb * 10.0).round() as u32)
+        } else {
+            (1, (tb * 100.0).round() as u32)
+        }
+    } else {
+        (0, (gb * 10.0).round() as u32)
+    }
+}
+
+/// Zero-allocation quantization matching `format_usage_bytes` displayed unit & precision.
+pub fn quantize_usage_bytes(bytes: u64, binary: bool) -> (u8, u32) {
+    let k = if binary { 1024.0 } else { 1000.0 };
+    let m = k * k;
+    let g = m * k;
+    let t = g * k;
+    let b = bytes as f64;
+    if b >= t {
+        (4, ((b / t) * 100.0).round() as u32)
+    } else if b >= g {
+        (3, ((b / g) * 100.0).round() as u32)
+    } else if b >= m {
+        (2, ((b / m) * 10.0).round() as u32)
+    } else if b >= k {
+        (1, (b / k).round() as u32)
+    } else if bytes > 0 {
+        (0, 1)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Zero-allocation quantization matching `format_rate_bps` displayed unit & precision.
+pub fn quantize_rate_bps(bps: f64, binary: bool) -> (u8, u32) {
+    let k = if binary { 1024.0 } else { 1000.0 };
+    let m = k * k;
+    let g = m * k;
+    let v = bps.max(0.0);
+    if v >= g {
+        (2, ((v / g) * 10.0).round() as u32)
+    } else if v >= m {
+        (1, ((v / m) * 10.0).round() as u32)
+    } else {
+        (0, ((v / k) * 10.0).round() as u32)
+    }
+}
+
 pub fn format_duration_hm(secs: u32) -> String {
     let hours = secs / 3600;
     let mins = (secs % 3600) / 60;
@@ -894,9 +950,16 @@ mod tests {
         assert!((bars.value_pct("cpu", 0.0) - 20.0).abs() < 1e-3);
         assert!(!bars.is_animating());
 
-        // Tiny delta <= 0.002 normalized (0.2%) does not animate.
+        // Tiny deltas below the 0.5% deadband (0.005 normalized) do not start a 60 FPS tween.
         assert!(!bars.set_target("cpu", 20.1, true, t0));
+        assert!(!bars.set_target("cpu", 20.49, true, t0));
         assert!(!bars.is_animating());
+
+        // Delta >= 0.5% starts tween cleanly.
+        assert!(bars.set_target("cpu", 20.6, true, t0));
+        assert!(bars.is_animating());
+        assert!(!bars.tick(t0 + BAR_TWEEN_DURATION));
+        assert!((bars.value_pct("cpu", 0.0) - 20.6).abs() < 1e-3);
 
         // Larger delta starts tween.
         assert!(bars.set_target("cpu", 80.0, true, t0));
@@ -915,6 +978,24 @@ mod tests {
         // Disabled animations snap immediately.
         assert!(!bars.set_target("cpu", 10.0, false, t0));
         assert!((bars.value_pct("cpu", 0.0) - 10.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn smooth_bar_deadband_suppresses_sub_half_percent_jitter() {
+        let mut bars = SmoothBarState::default();
+        let t0 = Instant::now();
+        assert!(!bars.set_target("ram", 50.0, true, t0));
+        // Repeated small sub-pixel float jitter within +/-0.49% never triggers a 16 ms tween loop.
+        for pct in [50.1, 49.8, 50.3, 49.6, 50.45] {
+            assert!(
+                !bars.set_target("ram", pct, true, t0),
+                "jitter {pct}% should stay inside deadband"
+            );
+            assert!(!bars.is_animating());
+        }
+        // Crossing >= 0.5% delta from the settled target starts a real tween.
+        assert!(bars.set_target("ram", 50.55, true, t0));
+        assert!(bars.is_animating());
     }
 
     #[test]

@@ -4,6 +4,24 @@ All notable changes to **SlateHUD (`slatehud-rs`)** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-26
+
+### Changed
+- **Win32 Polling & Wakeup Diet (`slate-win32`, `slate-core`):**
+  - Cached `powrprof.dll` and its overlay power-mode function pointers once in a `OnceLock`, cached static battery capacity fields (`IOCTL_BATTERY_QUERY_INFORMATION`) on a `60 s` cadence, and added a desktop no-battery fast-path skipping `SetupDi*` / `CreateFileW` / `DeviceIoControl`.
+  - Resolved and cached all 5 NVML polling symbols once during `NvmlClient::try_init` instead of calling `GetProcAddress` per tick.
+  - Added a 24-byte mapped-view header timestamp fast-path (`peek_hwinfo_timestamp`, `peek_afterburner_timestamp`, `is_shm_timestamp_fresh`) in `SharedMemorySensors` to return cached readings with zero buffer copy and zero re-parsing when the producer timestamp is unchanged and fresh.
+  - Gated diagnostic string formatting in `parse_hwinfo_buffer_diag`, `parse_afterburner_buffer_diag`, `SharedMemorySensors`, `LhmHttpClient`, and `TelemetryEngine::poll_with_options` behind `collect_diag: bool` so normal polling allocates zero discarded diagnostic strings while `--debug-sensors` retains full output.
+  - Parked `visualizer_worker` on blocking `cmd_rx.recv()` (`0 wakeups/sec`) while `VisualizerMode::Suspended`, and suppressed redundant `publish_snapshot` / `device_name` clones while `VisualizerMode::Idle` unless state, device, or sample rate changes.
+  - Reordered `DisplayProbe` `scan_monitor_coverage` filters to check `GWL_EXSTYLE`, PID, stack UTF-16 shell class names (`[u16; 256]`), stack UTF-16 monitor matching, `per_monitor` fast-skip, and non-maximized outer-rect coverage before calling `DwmGetWindowAttribute(DWMWA_CLOAKED)`; increased `enumerate_monitors` (`QueryDisplayConfig`) cadence from `2 s` → `5 s`; relaxed coverage scanning from `250 ms` → `500 ms` on battery or when fullscreen coverage is stably unchanged.
+  - Extended `media_worker` zero-session idle fallback wait from `2 s` → `10 s` (relying on SMTC callbacks for instant wake), skipped `gc_cover_cache` when no covers exist or nothing was written since last GC, and ignored self-originated `SLATE_AUDIO_EVENT_CTX` / duplicate `VolumeCallback::OnNotify` events in `AudioController`.
+  - Shared an `Arc<AtomicU32>` `CardVisibilityMask` from `AppState` to `run_telemetry_worker` and `media_worker` to skip disabled `Disks`, `Network`, `Battery`, and `System` polling and park `media_worker` at `0 wakeups/sec` when both `NowPlaying` and `media_cover_accent` are disabled.
+- **GPUI Repaint & Render Diet (`slate-app`, `slate-core`):**
+  - Added zero-allocation rendered-state signatures (`SystemRenderSig`, `DisksRenderSig`, `NetworkRenderSig`) to skip `cx.notify()` and bar tweens on unchanged telemetry ticks, added a `0.5%` (`BAR_START_DEADBAND`) deadband in `SmoothBarState::set_target`, and deduplicated `ShellEvent::Audio` against `AppState::audio`.
+  - Suppressed `cx.notify()` and bar tweens behind single-monitor/non-relocated fullscreen games (`CoversMonitor` on the HUD's active monitor via `is_target_monitor_fullscreen_covered`) while keeping dual-monitor relocation live, refreshing cleanly via `refresh_cards_after_uncover` when uncovered.
+  - Added `AppliedLayoutSnapshot` diffing (`AppState::apply_layout_if_changed`) to skip no-op `FullscreenStableChanged` relayouts and 9-card repaint storms, narrowed `mutate_config` notifications via `config_change_targets` to card-owning `CardId`s, and removed the redundant `notify_all_cards` call when toggling `media_cover_accent` in `NowPlayingCardView::open_menu`.
+  - Guarded sparkline history `Vec` collection behind `sys_history` / `net_history`, removed unused `per_drive_today` cloning from `UsageSnapshot`, deduplicated `p.is_file()` in `GamesCardView` `platform_button`, cached `AppState::media_cover_exists` across `NowPlayingCardView` renders, and reused already-resampled `VisualizerCardView::levels` during active playback.
+
 ## [1.3.0] - 2026-12-25
 
 ### Added

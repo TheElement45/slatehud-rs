@@ -496,6 +496,138 @@ pub fn fit_scale(
     scale.min(fitted.max(MIN_UI_SCALE))
 }
 
+/// Compact `u32` visibility bitmask shared via `AtomicU32` between `AppState`
+/// and background workers (`run_telemetry_worker`, `media_worker`) so hidden cards
+/// skip unnecessary Win32/SMTC polling completely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CardVisibilityMask(u32);
+
+impl CardVisibilityMask {
+    pub const NOW_PLAYING: u32 = 1 << 0;
+    pub const VISUALIZER: u32 = 1 << 1;
+    pub const APPS: u32 = 1 << 2;
+    pub const DISKS: u32 = 1 << 3;
+    pub const NETWORK: u32 = 1 << 4;
+    pub const SYSTEM: u32 = 1 << 5;
+    pub const BATTERY: u32 = 1 << 6;
+    pub const GAMES: u32 = 1 << 7;
+    pub const NOTES: u32 = 1 << 8;
+    pub const MEDIA_COVER_ACCENT: u32 = 1 << 9;
+
+    pub const TELEMETRY_BITS: u32 = Self::SYSTEM | Self::DISKS | Self::NETWORK | Self::BATTERY;
+    pub const ALL_ACTIVE: u32 = Self::NOW_PLAYING
+        | Self::VISUALIZER
+        | Self::APPS
+        | Self::DISKS
+        | Self::NETWORK
+        | Self::SYSTEM
+        | Self::BATTERY
+        | Self::GAMES
+        | Self::NOTES
+        | Self::MEDIA_COVER_ACCENT;
+
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub fn from_config(cfg: &Config) -> Self {
+        let mut bits = 0u32;
+        if cfg.show_now_playing {
+            bits |= Self::NOW_PLAYING;
+        }
+        if cfg.show_visualizer {
+            bits |= Self::VISUALIZER;
+        }
+        if cfg.show_apps {
+            bits |= Self::APPS;
+        }
+        if cfg.show_disks {
+            bits |= Self::DISKS;
+        }
+        if cfg.show_network {
+            bits |= Self::NETWORK;
+        }
+        if cfg.show_system {
+            bits |= Self::SYSTEM;
+        }
+        if cfg.show_battery {
+            bits |= Self::BATTERY;
+        }
+        if cfg.show_games {
+            bits |= Self::GAMES;
+        }
+        if cfg.show_notes {
+            bits |= Self::NOTES;
+        }
+        if cfg.media_cover_accent {
+            bits |= Self::MEDIA_COVER_ACCENT;
+        }
+        Self(bits)
+    }
+
+    pub const fn has_card(self, id: CardId) -> bool {
+        let bit = match id {
+            CardId::NowPlaying => Self::NOW_PLAYING,
+            CardId::Visualizer => Self::VISUALIZER,
+            CardId::Apps => Self::APPS,
+            CardId::Disks => Self::DISKS,
+            CardId::Network => Self::NETWORK,
+            CardId::System => Self::SYSTEM,
+            CardId::Battery => Self::BATTERY,
+            CardId::Games => Self::GAMES,
+            CardId::Notes => Self::NOTES,
+        };
+        (self.0 & bit) != 0
+    }
+
+    pub const fn show_system(self) -> bool {
+        (self.0 & Self::SYSTEM) != 0
+    }
+
+    pub const fn show_disks(self) -> bool {
+        (self.0 & Self::DISKS) != 0
+    }
+
+    pub const fn show_network(self) -> bool {
+        (self.0 & Self::NETWORK) != 0
+    }
+
+    pub const fn show_battery(self) -> bool {
+        (self.0 & Self::BATTERY) != 0
+    }
+
+    pub const fn show_now_playing(self) -> bool {
+        (self.0 & Self::NOW_PLAYING) != 0
+    }
+
+    pub const fn show_visualizer(self) -> bool {
+        (self.0 & Self::VISUALIZER) != 0
+    }
+
+    pub const fn media_cover_accent(self) -> bool {
+        (self.0 & Self::MEDIA_COVER_ACCENT) != 0
+    }
+
+    /// Returns `true` when `media_worker` must stay active (either `NowPlaying` is shown
+    /// or `media_cover_accent` is enabled).
+    pub const fn media_worker_active(self) -> bool {
+        self.show_now_playing() || self.media_cover_accent()
+    }
+
+    /// Returns `true` when `BatteryMonitor::poll` is needed by `Battery` card or battery policies.
+    pub const fn battery_poll_needed(
+        self,
+        slow_poll_on_battery: bool,
+        sys_gpu_battery_saver: bool,
+    ) -> bool {
+        self.show_battery() || slow_poll_on_battery || sys_gpu_battery_saver
+    }
+}
+
 /// Per-card visibility flags driving layout reflow in `plan_layout`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CardVisibility {
@@ -924,6 +1056,29 @@ pub fn plan_layout(input: &LayoutInput) -> LayoutPlan {
     }
 
     LayoutPlan { scale, wrap, rects }
+}
+
+/// Returns `true` when `FullscreenReason::CoversMonitor` is actively covering `target_device`
+/// (i.e., cards on that monitor are buried behind a fullscreen app or game).
+pub fn is_target_monitor_fullscreen_covered(
+    fullscreen: &FullscreenState,
+    target_device: &str,
+) -> bool {
+    if !fullscreen.stable_fullscreen {
+        return false;
+    }
+    if !fullscreen.covered_monitors.is_empty() {
+        matches!(
+            fullscreen.reason_for_monitor(target_device),
+            Some(FullscreenReason::CoversMonitor)
+        )
+    } else {
+        fullscreen
+            .monitor_device
+            .as_deref()
+            .is_some_and(|dev| dev.eq_ignore_ascii_case(target_device))
+            && matches!(fullscreen.reason, Some(FullscreenReason::CoversMonitor) | None)
+    }
 }
 
 /// High-level helper selecting the active monitor and computing its layout plan.
@@ -1572,5 +1727,72 @@ mod tests {
         });
         assert!((p_wrap.rect(CardId::Notes).y - CARD_GAP).abs() < 1e-3);
         assert_no_visible_overlaps(&p_wrap, vis_wrap, "wrap-partial");
+    }
+
+    #[test]
+    fn card_visibility_mask_tracks_cards_media_and_battery_policies() {
+        let mut cfg = Config::default();
+        let all = CardVisibilityMask::from_config(&cfg);
+        assert!(all.show_system());
+        assert!(all.show_disks());
+        assert!(all.show_network());
+        assert!(all.show_battery());
+        assert!(all.show_now_playing());
+        assert!(all.media_worker_active());
+        assert!(all.battery_poll_needed(false, false));
+
+        // Hiding NowPlaying while media_cover_accent is off parks media_worker.
+        cfg.show_now_playing = false;
+        cfg.media_cover_accent = false;
+        let parked = CardVisibilityMask::from_config(&cfg);
+        assert!(!parked.show_now_playing());
+        assert!(!parked.media_cover_accent());
+        assert!(!parked.media_worker_active());
+
+        // Enabling media_cover_accent wakes media_worker even when NowPlaying is hidden.
+        cfg.media_cover_accent = true;
+        let accent_only = CardVisibilityMask::from_config(&cfg);
+        assert!(accent_only.media_worker_active());
+
+        // Battery poll is skipped only when Battery card, slow_poll_on_battery, and
+        // sys_gpu_battery_saver are all disabled.
+        cfg.show_battery = false;
+        cfg.show_disks = false;
+        cfg.show_network = false;
+        cfg.show_system = false;
+        let gated = CardVisibilityMask::from_config(&cfg);
+        assert!(!gated.show_system());
+        assert!(!gated.show_disks());
+        assert!(!gated.show_network());
+        assert!(!gated.show_battery());
+        assert!(!gated.battery_poll_needed(false, false));
+        assert!(gated.battery_poll_needed(true, false));
+        assert!(gated.battery_poll_needed(false, true));
+        assert_eq!(CardVisibilityMask::from_bits(gated.bits()), gated);
+    }
+
+    #[test]
+    fn target_monitor_fullscreen_covered_distinguishes_covers_from_maximized() {
+        let fs_max = FullscreenState {
+            stable_fullscreen: true,
+            covered_monitors: vec![(
+                r"\\.\DISPLAY1".to_string(),
+                FullscreenReason::MaximizedAutoHideTaskbar,
+            )],
+            ..Default::default()
+        };
+        assert!(!is_target_monitor_fullscreen_covered(&fs_max, r"\\.\DISPLAY1"));
+
+        let fs_game = FullscreenState {
+            stable_fullscreen: true,
+            covered_monitors: vec![(
+                r"\\.\DISPLAY2".to_string(),
+                FullscreenReason::CoversMonitor,
+            )],
+            ..Default::default()
+        };
+        assert!(is_target_monitor_fullscreen_covered(&fs_game, r"\\.\DISPLAY2"));
+        // Relocated cards on DISPLAY1 remain uncovered and keep updating live.
+        assert!(!is_target_monitor_fullscreen_covered(&fs_game, r"\\.\DISPLAY1"));
     }
 }

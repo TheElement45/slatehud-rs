@@ -2,12 +2,15 @@
 //! clickable DNS picker with single-UAC `--apply-dns`, optional Ping, Data `S/D`, sparkline).
 
 use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{AsyncApp, Context, Entity, FontWeight, MouseButton, Render, Window, div, prelude::*, px};
 use slate_core::{
-    CardId, StatCardStyle, TrafficScale, UsageScope, mask_ipv4_tail, parse_custom_dns_input,
+    CardId, HistoryRing, NetworkSnapshot, StatCardStyle, TrafficScale, UsageScope, UsageSnapshot,
+    mask_ipv4_tail, parse_custom_dns_input,
 };
 use slate_win32::set_clipboard_text;
 
@@ -19,7 +22,8 @@ use crate::state::{
 use crate::text_input::{InlineTextInput, TextInputOptions};
 use crate::theme::{
     SmoothBarState, TextTooltip, card_container, dual_sparkline, format_rate_bps,
-    format_usage_bytes, pill_badge, progress_bar, tabular_features,
+    format_usage_bytes, pill_badge, progress_bar, quantize_rate_bps, quantize_usage_bytes,
+    tabular_features,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +33,95 @@ enum CopyTarget {
     Ipv6,
 }
 
+/// Compact rendered-value signature for `NetworkCardView` (zero heap allocations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NetworkRenderSig {
+    binary: bool,
+    up_rate: (u8, u32),
+    down_rate: (u8, u32),
+    up_bar_pct: u16,
+    down_bar_pct: u16,
+    up_peak: (u8, u32),
+    down_peak: (u8, u32),
+    ping_ms: Option<u32>,
+    sess_rx: (u8, u32),
+    sess_tx: (u8, u32),
+    sess_total: (u8, u32),
+    day_rx: (u8, u32),
+    day_tx: (u8, u32),
+    day_total: (u8, u32),
+    n7_total: (u8, u32),
+    n30_total: (u8, u32),
+    conn_hash: u64,
+    history_hash: Option<u64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_network_render_sig(
+    net: &NetworkSnapshot,
+    usage: &UsageSnapshot,
+    down_peak: f64,
+    up_peak: f64,
+    binary: bool,
+    ping_enabled: bool,
+    net_history: bool,
+    down_history: &HistoryRing,
+    up_history: &HistoryRing,
+    last_v4_at: &str,
+    last_v6_at: &str,
+) -> NetworkRenderSig {
+    let up_pct = ((net.up_rate_bps / up_peak.max(1.0)) * 100.0).clamp(0.0, 100.0);
+    let down_pct = ((net.down_rate_bps / down_peak.max(1.0)) * 100.0).clamp(0.0, 100.0);
+    let mut conn = DefaultHasher::new();
+    net.adapter_alias.hash(&mut conn);
+    net.lan_ipv4.hash(&mut conn);
+    net.lan_ipv6.hash(&mut conn);
+    net.wan.ipv4.hash(&mut conn);
+    net.wan.ipv6.hash(&mut conn);
+    net.vpn_label.hash(&mut conn);
+    net.dns.mode.as_str().hash(&mut conn);
+    net.dns.friendly_label.hash(&mut conn);
+    net.dns.servers.hash(&mut conn);
+    last_v4_at.hash(&mut conn);
+    last_v6_at.hash(&mut conn);
+
+    let history_hash = net_history.then(|| {
+        let mut h = DefaultHasher::new();
+        down_history.len().hash(&mut h);
+        for v in down_history.iter() {
+            quantize_rate_bps(f64::from(v), binary).hash(&mut h);
+        }
+        up_history.len().hash(&mut h);
+        for v in up_history.iter() {
+            quantize_rate_bps(f64::from(v), binary).hash(&mut h);
+        }
+        h.finish()
+    });
+
+    let sess_total = usage.session_net_rx.saturating_add(usage.session_net_tx);
+    let day_total = usage.day_net_rx.saturating_add(usage.day_net_tx);
+    NetworkRenderSig {
+        binary,
+        up_rate: quantize_rate_bps(net.up_rate_bps, binary),
+        down_rate: quantize_rate_bps(net.down_rate_bps, binary),
+        up_bar_pct: up_pct.round() as u16,
+        down_bar_pct: down_pct.round() as u16,
+        up_peak: quantize_rate_bps(up_peak, binary),
+        down_peak: quantize_rate_bps(down_peak, binary),
+        ping_ms: if ping_enabled { net.ping_ms } else { None },
+        sess_rx: quantize_usage_bytes(usage.session_net_rx, binary),
+        sess_tx: quantize_usage_bytes(usage.session_net_tx, binary),
+        sess_total: quantize_usage_bytes(sess_total, binary),
+        day_rx: quantize_usage_bytes(usage.day_net_rx, binary),
+        day_tx: quantize_usage_bytes(usage.day_net_tx, binary),
+        day_total: quantize_usage_bytes(day_total, binary),
+        n7_total: quantize_usage_bytes(usage.net_7d_rx.saturating_add(usage.net_7d_tx), binary),
+        n30_total: quantize_usage_bytes(usage.net_30d_rx.saturating_add(usage.net_30d_tx), binary),
+        conn_hash: conn.finish(),
+        history_hash,
+    }
+}
+
 pub struct NetworkCardView {
     state: Rc<RefCell<AppState>>,
     wan_hovered: bool,
@@ -36,6 +129,7 @@ pub struct NetworkCardView {
     flash_gen: u64,
     bars: SmoothBarState,
     anim_running: bool,
+    last_sig: Option<NetworkRenderSig>,
     custom_dns_open: bool,
     dns_input: Entity<InlineTextInput>,
 }
@@ -116,6 +210,7 @@ impl NetworkCardView {
             flash_gen: 0,
             bars: SmoothBarState::default(),
             anim_running: false,
+            last_sig: None,
             custom_dns_open: false,
             dns_input,
         }
@@ -130,19 +225,56 @@ impl NetworkCardView {
         cx.notify();
     }
 
-    pub fn on_telemetry_tick(&mut self, cx: &mut Context<Self>) {
-        let (animate, up_pct, down_pct) = {
+    fn read_targets_and_sig(st: &AppState) -> (bool, f32, f32, NetworkRenderSig) {
+        let animate = st.cfg.ui_animations && !st.visualizer_hidden && !st.hud_covered_by_fullscreen;
+        let up = ((st.network.up_rate_bps / st.net_up_peak.max(1.0)) * 100.0)
+            .clamp(0.0, 100.0) as f32;
+        let down = ((st.network.down_rate_bps / st.net_down_peak.max(1.0)) * 100.0)
+            .clamp(0.0, 100.0) as f32;
+        let sig = compute_network_render_sig(
+            &st.network,
+            &st.usage,
+            st.net_down_peak,
+            st.net_up_peak,
+            st.cfg.disk_binary_units,
+            st.cfg.net_ping_enabled,
+            st.cfg.net_history,
+            &st.net_down_history,
+            &st.net_up_history,
+            &st.last_wan_v4_at,
+            &st.last_wan_v6_at,
+        );
+        (animate, up, down, sig)
+    }
+
+    pub fn refresh_after_uncover(&mut self, cx: &mut Context<Self>) {
+        let (_, up_pct, down_pct, sig) = {
             let st = self.state.borrow();
             if !st.is_card_visible(CardId::Network) {
                 return;
             }
-            let animate = st.cfg.ui_animations && !st.visualizer_hidden;
-            let up = ((st.network.up_rate_bps / st.net_up_peak.max(1.0)) * 100.0)
-                .clamp(0.0, 100.0) as f32;
-            let down = ((st.network.down_rate_bps / st.net_down_peak.max(1.0)) * 100.0)
-                .clamp(0.0, 100.0) as f32;
-            (animate, up, down)
+            Self::read_targets_and_sig(&st)
         };
+        let now = Instant::now();
+        self.bars.set_target("up", up_pct, false, now);
+        self.bars.set_target("down", down_pct, false, now);
+        self.bars.snap_all();
+        self.last_sig = Some(sig);
+        cx.notify();
+    }
+
+    pub fn on_telemetry_tick(&mut self, cx: &mut Context<Self>) {
+        let (animate, up_pct, down_pct, next_sig) = {
+            let st = self.state.borrow();
+            if !st.is_card_visible(CardId::Network) || st.hud_covered_by_fullscreen {
+                return;
+            }
+            Self::read_targets_and_sig(&st)
+        };
+        if self.last_sig.as_ref() == Some(&next_sig) && !self.anim_running {
+            return;
+        }
+        self.last_sig = Some(next_sig);
         let now = Instant::now();
         let mut started = false;
         started |= self.bars.set_target("up", up_pct, animate, now);
@@ -158,6 +290,11 @@ impl NetworkCardView {
                         .timer(Duration::from_millis(16))
                         .await;
                     let keep_going = this.update(cx, |view, cx| {
+                        if view.state.borrow().hud_covered_by_fullscreen {
+                            view.bars.snap_all();
+                            view.anim_running = false;
+                            return false;
+                        }
                         let still = view.bars.tick(Instant::now());
                         if !still {
                             view.anim_running = false;
@@ -319,8 +456,16 @@ impl Render for NetworkCardView {
                 st.usage.clone(),
                 st.net_down_peak.max(1.0),
                 st.net_up_peak.max(1.0),
-                st.net_down_history.iter().collect::<Vec<_>>(),
-                st.net_up_history.iter().collect::<Vec<_>>(),
+                if st.cfg.net_history {
+                    st.net_down_history.iter().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                },
+                if st.cfg.net_history {
+                    st.net_up_history.iter().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                },
                 st.last_wan_v4_at.clone(),
                 st.last_wan_v6_at.clone(),
                 st.dns_status_note.clone(),
@@ -1108,5 +1253,59 @@ impl Render for NetworkCardView {
                         )
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_render_sig_ignores_sub_display_jitter_and_detects_real_changes() {
+        let hist = HistoryRing::default();
+        let mut net = NetworkSnapshot {
+            adapter_alias: "Ethernet".to_string(),
+            lan_ipv4: Some("192.168.1.10".to_string()),
+            down_rate_bps: 10.0,
+            up_rate_bps: 5.0,
+            ..Default::default()
+        };
+        let usage = UsageSnapshot::default();
+        let s1 = compute_network_render_sig(
+            &net, &usage, 10_240.0, 10_240.0, true, false, false, &hist, &hist, "12:00:00",
+            "Never",
+        );
+
+        // Negligible byte jitter still displaying "0.0 KB/s" and 0% bar produces identical signature.
+        net.down_rate_bps = 12.0;
+        net.up_rate_bps = 8.0;
+        let s2 = compute_network_render_sig(
+            &net, &usage, 10_240.0, 10_240.0, true, false, false, &hist, &hist, "12:00:00",
+            "Never",
+        );
+        assert_eq!(s1, s2);
+
+        // Real traffic spike changes signature.
+        net.down_rate_bps = 512_000.0;
+        let s3 = compute_network_render_sig(
+            &net, &usage, 512_000.0, 10_240.0, true, false, false, &hist, &hist, "12:00:00",
+            "Never",
+        );
+        assert_ne!(s1, s3);
+
+        // Ping changes are ignored when ping_enabled == false, and detected when ping_enabled == true.
+        net.down_rate_bps = 10.0;
+        net.up_rate_bps = 5.0;
+        net.ping_ms = Some(14);
+        let s_ping_off = compute_network_render_sig(
+            &net, &usage, 10_240.0, 10_240.0, true, false, false, &hist, &hist, "12:00:00",
+            "Never",
+        );
+        assert_eq!(s1, s_ping_off);
+        let s_ping_on = compute_network_render_sig(
+            &net, &usage, 10_240.0, 10_240.0, true, true, false, &hist, &hist, "12:00:00",
+            "Never",
+        );
+        assert_ne!(s1, s_ping_on);
     }
 }

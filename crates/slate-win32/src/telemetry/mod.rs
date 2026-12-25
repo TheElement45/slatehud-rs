@@ -254,11 +254,30 @@ pub fn disk_raw_map(drives: &[DiskDriveSnapshot]) -> BTreeMap<String, [u64; 2]> 
         .collect()
 }
 
+#[derive(Default)]
 pub struct TelemetryDiagnostics {
     pub nvml: String,
     pub hwinfo: String,
     pub afterburner: String,
     pub lhm: String,
+}
+
+/// Visibility and diagnostic controls for `TelemetryEngine::poll_with_options`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TelemetryPollOptions {
+    pub poll_system: bool,
+    pub poll_disks: bool,
+    pub collect_diag: bool,
+}
+
+impl TelemetryPollOptions {
+    pub const fn all(collect_diag: bool) -> Self {
+        Self {
+            poll_system: true,
+            poll_disks: true,
+            collect_diag,
+        }
+    }
 }
 
 pub struct TelemetryReading {
@@ -293,16 +312,63 @@ impl TelemetryEngine {
     }
 
     pub fn poll(&mut self, cfg: &Config, on_battery: bool) -> TelemetryReading {
+        self.poll_with_options(cfg, on_battery, TelemetryPollOptions::all(true))
+    }
+
+    pub fn poll_with_options(
+        &mut self,
+        cfg: &Config,
+        on_battery: bool,
+        opts: TelemetryPollOptions,
+    ) -> TelemetryReading {
         let now = Instant::now();
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
         let dt = self
             .last_tick
             .map(|prev| now.saturating_duration_since(prev).as_secs_f64().max(0.25))
             .unwrap_or(1.0);
         self.last_tick = Some(now);
+
+        let disks = if opts.poll_disks {
+            let mut drives = read_fixed_drives_raw();
+            let mut total_r = 0.0;
+            let mut total_w = 0.0;
+            for d in &mut drives {
+                if let Some(&(pr, pw)) = self.last_disk.get(&d.letter) {
+                    d.read_rate_bps = d.read_bytes_raw.saturating_sub(pr) as f64 / dt;
+                    d.write_rate_bps = d.write_bytes_raw.saturating_sub(pw) as f64 / dt;
+                    total_r += d.read_rate_bps;
+                    total_w += d.write_rate_bps;
+                }
+                self.last_disk
+                    .insert(d.letter.clone(), (d.read_bytes_raw, d.write_bytes_raw));
+            }
+            DiskIoSnapshot {
+                drives,
+                total_read_rate_bps: total_r,
+                total_write_rate_bps: total_w,
+            }
+        } else {
+            self.last_disk.clear();
+            DiskIoSnapshot::default()
+        };
+
+        if !opts.poll_system {
+            self.last_cpu = None;
+            return TelemetryReading {
+                cpu: CpuSnapshot::default(),
+                gpu: None,
+                ram: RamSnapshot::default(),
+                pagefile: None,
+                disks,
+                diagnostics: TelemetryDiagnostics::default(),
+            };
+        }
+
+        let collect_diag = opts.collect_diag;
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
 
         // CPU usage delta.
         let mut cpu_usage = 0.0;
@@ -324,26 +390,6 @@ impl TelemetryEngine {
         let ram = read_ram();
         let pagefile = read_pagefile();
 
-        // Disks + instantaneous throughput rates.
-        let mut drives = read_fixed_drives_raw();
-        let mut total_r = 0.0;
-        let mut total_w = 0.0;
-        for d in &mut drives {
-            if let Some(&(pr, pw)) = self.last_disk.get(&d.letter) {
-                d.read_rate_bps = d.read_bytes_raw.saturating_sub(pr) as f64 / dt;
-                d.write_rate_bps = d.write_bytes_raw.saturating_sub(pw) as f64 / dt;
-                total_r += d.read_rate_bps;
-                total_w += d.write_rate_bps;
-            }
-            self.last_disk
-                .insert(d.letter.clone(), (d.read_bytes_raw, d.write_bytes_raw));
-        }
-        let disks = DiskIoSnapshot {
-            drives,
-            total_read_rate_bps: total_r,
-            total_write_rate_bps: total_w,
-        };
-
         // NVML (pause on battery if configured).
         let pause_nvml = cfg.sys_gpu_battery_saver && on_battery;
         let skip_nvml_for_provider = matches!(
@@ -351,24 +397,53 @@ impl TelemetryEngine {
             SensorProvider::HwInfo | SensorProvider::Afterburner | SensorProvider::Lhm
         );
         let (nvml_gpu, nvml_status) = if pause_nvml {
-            (None, "NVML: paused on battery".to_string())
+            (
+                None,
+                if collect_diag {
+                    "NVML: paused on battery".to_string()
+                } else {
+                    String::new()
+                },
+            )
         } else if skip_nvml_for_provider {
             (
                 None,
-                format!("NVML: skipped (provider={})", cfg.sys_sensor_provider.as_str()),
+                if collect_diag {
+                    format!(
+                        "NVML: skipped (provider={})",
+                        cfg.sys_sensor_provider.as_str()
+                    )
+                } else {
+                    String::new()
+                },
             )
         } else {
             match self.nvml.poll(now) {
                 Some(g) => {
-                    let s = format!(
-                        "NVML: ok (usage={:.0}%, temp={}, power={})",
-                        g.usage_pct,
-                        g.temp_c.map(|t| format!("{t:.0}C")).unwrap_or_else(|| "n/a".into()),
-                        g.power_w.map(|w| format!("{w:.0}W")).unwrap_or_else(|| "n/a".into())
-                    );
+                    let s = if collect_diag {
+                        format!(
+                            "NVML: ok (usage={:.0}%, temp={}, power={})",
+                            g.usage_pct,
+                            g.temp_c
+                                .map(|t| format!("{t:.0}C"))
+                                .unwrap_or_else(|| "n/a".into()),
+                            g.power_w
+                                .map(|w| format!("{w:.0}W"))
+                                .unwrap_or_else(|| "n/a".into())
+                        )
+                    } else {
+                        String::new()
+                    };
                     (Some(g), s)
                 }
-                None => (None, "NVML: unavailable".to_string()),
+                None => (
+                    None,
+                    if collect_diag {
+                        "NVML: unavailable".to_string()
+                    } else {
+                        String::new()
+                    },
+                ),
             }
         };
 
@@ -383,16 +458,19 @@ impl TelemetryEngine {
                 SensorProvider::Auto | SensorProvider::HwInfo
             )
         {
-            self.shm.read_hwinfo(now, now_unix)
+            self.shm.read_hwinfo(now, now_unix, collect_diag)
         } else {
-            (
-                ExternalTelemetry::default(),
-                if !shm_enabled {
-                    "HWiNFO: disabled by config".to_string()
-                } else {
-                    format!("HWiNFO: skipped (provider={})", cfg.sys_sensor_provider.as_str())
-                },
-            )
+            let status = if !collect_diag {
+                String::new()
+            } else if !shm_enabled {
+                "HWiNFO: disabled by config".to_string()
+            } else {
+                format!(
+                    "HWiNFO: skipped (provider={})",
+                    cfg.sys_sensor_provider.as_str()
+                )
+            };
+            (ExternalTelemetry::default(), status)
         };
 
         let (afterburner, afterburner_status) = if shm_enabled
@@ -401,16 +479,19 @@ impl TelemetryEngine {
                 SensorProvider::Auto | SensorProvider::Afterburner
             )
         {
-            self.shm.read_afterburner(now, now_unix)
+            self.shm.read_afterburner(now, now_unix, collect_diag)
         } else {
-            (
-                ExternalTelemetry::default(),
-                if !shm_enabled {
-                    "MAHM: disabled by config".to_string()
-                } else {
-                    format!("MAHM: skipped (provider={})", cfg.sys_sensor_provider.as_str())
-                },
-            )
+            let status = if !collect_diag {
+                String::new()
+            } else if !shm_enabled {
+                "MAHM: disabled by config".to_string()
+            } else {
+                format!(
+                    "MAHM: skipped (provider={})",
+                    cfg.sys_sensor_provider.as_str()
+                )
+            };
+            (ExternalTelemetry::default(), status)
         };
 
         let auto_satisfied = hwinfo.cpu_temp_c.is_some()
@@ -425,7 +506,9 @@ impl TelemetryEngine {
                 && cfg.lhm_http_enabled()
                 && !auto_satisfied)
         {
-            self.lhm.poll(&cfg.lhm_endpoint, now)
+            self.lhm.poll(&cfg.lhm_endpoint, now, collect_diag)
+        } else if !collect_diag {
+            (ExternalTelemetry::default(), String::new())
         } else if !cfg.lhm_http_enabled() {
             (
                 ExternalTelemetry::default(),
@@ -439,7 +522,10 @@ impl TelemetryEngine {
         } else {
             (
                 ExternalTelemetry::default(),
-                format!("LHM: skipped (provider={})", cfg.sys_sensor_provider.as_str()),
+                format!(
+                    "LHM: skipped (provider={})",
+                    cfg.sys_sensor_provider.as_str()
+                ),
             )
         };
 

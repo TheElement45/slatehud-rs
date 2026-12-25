@@ -33,13 +33,27 @@ impl BatteryCardView {
         }
     }
 
-    pub fn on_telemetry_tick(&mut self, cx: &mut Context<Self>) {
-        let (animate, pct) = {
+    pub fn refresh_after_uncover(&mut self, cx: &mut Context<Self>) {
+        let pct = {
             let st = self.state.borrow();
             if !st.is_card_visible(CardId::Battery) {
                 return;
             }
-            let animate = st.cfg.ui_animations && !st.visualizer_hidden;
+            f32::from(st.battery.percent.unwrap_or(0))
+        };
+        self.bars.set_target("batt", pct, false, Instant::now());
+        self.bars.snap_all();
+        cx.notify();
+    }
+
+    pub fn on_telemetry_tick(&mut self, cx: &mut Context<Self>) {
+        let (animate, pct) = {
+            let st = self.state.borrow();
+            if !st.is_card_visible(CardId::Battery) || st.hud_covered_by_fullscreen {
+                return;
+            }
+            let animate =
+                st.cfg.ui_animations && !st.visualizer_hidden && !st.hud_covered_by_fullscreen;
             (animate, f32::from(st.battery.percent.unwrap_or(0)))
         };
         let started = self.bars.set_target("batt", pct, animate, Instant::now());
@@ -54,6 +68,11 @@ impl BatteryCardView {
                         .timer(Duration::from_millis(16))
                         .await;
                     let keep_going = this.update(cx, |view, cx| {
+                        if view.state.borrow().hud_covered_by_fullscreen {
+                            view.bars.snap_all();
+                            view.anim_running = false;
+                            return false;
+                        }
                         let still = view.bars.tick(Instant::now());
                         if !still {
                             view.anim_running = false;

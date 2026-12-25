@@ -23,16 +23,16 @@ use gpui::{
 use jiff::Zoned;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slate_core::{
-    APP_CATALOG_VERSION, AppCatalog, AudioEndpointState, CardId, CardVisibility, Config,
-    ConfigLoader, DisplayEvent, GAME_CATALOG_VERSION, GameCatalog, LayoutInput,
-    MEDIA_COMPACT_IDLE_H, MediaSnapshot, NotesStore, PlaybackState, ThemeId, UsageTracker,
-    VIS_BAND_COUNT, VisualizerMode, default_cache_dir, default_config_path, default_data_dir,
-    default_notes_path, load_app_catalog, load_game_catalog, plan_layout,
+    APP_CATALOG_VERSION, AppCatalog, AudioEndpointState, BatterySnapshot, CardId, CardVisibility,
+    CardVisibilityMask, Config, ConfigLoader, DisplayEvent, GAME_CATALOG_VERSION, GameCatalog,
+    LayoutInput, MEDIA_COMPACT_IDLE_H, MediaSnapshot, NetworkSnapshot, NotesStore, PlaybackState,
+    ThemeId, UsageTracker, VIS_BAND_COUNT, VisualizerMode, default_cache_dir, default_config_path,
+    default_data_dir, default_notes_path, load_app_catalog, load_game_catalog, plan_layout,
 };
 use slate_win32::{
     AccentWatcher, AppScanReport, AudioController, BatteryMonitor, DesktopWidgetPin, DisplayProbe,
-    GameScanReport, MediaEngine, NetworkMonitor, SystemTray, TelemetryEngine, TrayEvent,
-    VisualizerEngine, VisualizerSnapshot, cycle_power_mode, default_desktop_dir,
+    GameScanReport, MediaEngine, NetworkMonitor, SystemTray, TelemetryEngine, TelemetryPollOptions,
+    TrayEvent, VisualizerEngine, VisualizerSnapshot, cycle_power_mode, default_desktop_dir,
     ensure_per_monitor_dpi_v2, is_autostart_enabled, reapply_desktop_tidy_on_startup,
     repin_all_widgets, set_autostart_enabled, system_boot_unix_secs, telemetry::disk_raw_map,
 };
@@ -45,7 +45,7 @@ use crate::settings::{
 use crate::state::{
     AppState, ConfigDialogKind, ConfigDialogResult, TelemetryTick, WorkerCommand,
     apply_config_replacement, dismiss_menu, legacy_rainmeter_skin_dir, notify_all_cards,
-    notify_card, seed_file_from_legacy_once, sync_all_viewports,
+    notify_card, refresh_cards_after_uncover, seed_file_from_legacy_once, sync_all_viewports,
 };
 use crate::widgets::{
     AppsCardView, BatteryCardView, DisksCardView, GamesCardView, NetworkCardView, NotesCardView,
@@ -107,6 +107,7 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_telemetry_worker(
     initial_cfg: Config,
     cfg_path: std::path::PathBuf,
@@ -115,8 +116,11 @@ fn run_telemetry_worker(
     tick_tx: Sender<Box<TelemetryTick>>,
     cfg_tx: Sender<Config>,
     initial_poll: BatteryMonitor,
+    initial_batt: BatterySnapshot,
     poll_ms_atomic: Arc<AtomicU32>,
     slow_batt_atomic: Arc<AtomicBool>,
+    visibility_mask: Arc<AtomicU32>,
+    on_battery_atomic: Arc<AtomicBool>,
 ) {
     let mut cfg = initial_cfg;
     let mut cfg_loader = ConfigLoader::new(cfg_path).ok();
@@ -125,6 +129,9 @@ fn run_telemetry_worker(
     let mut net_mon = NetworkMonitor::new();
     let mut usage = UsageTracker::new(cache_dir, cfg.daily_reset_hour);
 
+    let mut last_batt = initial_batt;
+    let mut last_net = NetworkSnapshot::default();
+    let mut last_vis_bits = visibility_mask.load(Ordering::Acquire);
     let mut last_wan_v4: Option<String> = None;
     let mut last_wan_v6: Option<String> = None;
     let mut last_usage_tick: Option<Instant> = None;
@@ -139,15 +146,21 @@ fn run_telemetry_worker(
         Duration::from_millis(u64::from(probe.effective_telemetry_poll_ms(on_batt)))
     };
 
+    #[allow(clippy::too_many_arguments)]
     let poll_once = |cfg: &Config,
                          fetch_wan: bool,
+                         mask: CardVisibilityMask,
+                         slow_poll_on_battery: bool,
                          engine: &mut TelemetryEngine,
                          battery_mon: &mut BatteryMonitor,
                          net_mon: &mut NetworkMonitor,
                          usage: &mut UsageTracker,
+                         last_batt: &mut BatterySnapshot,
+                         last_net: &mut NetworkSnapshot,
                          last_usage_tick: &mut Option<Instant>,
                          last_wan_v4: &mut Option<String>,
-                         last_wan_v6: &mut Option<String>|
+                         last_wan_v6: &mut Option<String>,
+                         on_battery_atomic: &AtomicBool|
      -> bool {
         let poll_now = Instant::now();
         let dt = last_usage_tick
@@ -155,24 +168,61 @@ fn run_telemetry_worker(
             .unwrap_or(1.0);
         *last_usage_tick = Some(poll_now);
 
-        let now_unix = now_unix_secs();
-        let boot_unix = system_boot_unix_secs();
-        let local_now = Zoned::now();
-
-        let batt = battery_mon.poll();
+        let poll_battery = mask.battery_poll_needed(slow_poll_on_battery, cfg.sys_gpu_battery_saver);
+        let batt = if poll_battery {
+            let b = battery_mon.poll();
+            *last_batt = b.clone();
+            b
+        } else {
+            last_batt.clone()
+        };
         let on_battery = batt.has_battery && !batt.on_ac;
-        let reading = engine.poll(cfg, on_battery);
-        let (net, net_raw) = net_mon.poll(cfg, fetch_wan);
-        let disk_raw = disk_raw_map(&reading.disks.drives);
-        let u = usage.step(now_unix, boot_unix, &local_now, &disk_raw, &net_raw, dt);
+        if on_battery_atomic.load(Ordering::Relaxed) != on_battery {
+            on_battery_atomic.store(on_battery, Ordering::Release);
+        }
+
+        let reading = engine.poll_with_options(
+            cfg,
+            on_battery,
+            TelemetryPollOptions {
+                poll_system: mask.show_system(),
+                poll_disks: mask.show_disks(),
+                collect_diag: false,
+            },
+        );
+
+        let (net, net_raw) = if mask.show_network() {
+            let (n, raw) = net_mon.poll(cfg, fetch_wan);
+            *last_net = n.clone();
+            (n, raw)
+        } else {
+            let mut cached = last_net.clone();
+            cached.down_rate_bps = 0.0;
+            cached.up_rate_bps = 0.0;
+            (cached, BTreeMap::new())
+        };
+
+        let u = if mask.show_disks() || mask.show_network() {
+            let now_unix = now_unix_secs();
+            let boot_unix = system_boot_unix_secs();
+            let local_now = Zoned::now();
+            let disk_raw = if mask.show_disks() {
+                disk_raw_map(&reading.disks.drives)
+            } else {
+                BTreeMap::new()
+            };
+            usage.step(now_unix, boot_unix, &local_now, &disk_raw, &net_raw, dt)
+        } else {
+            usage.snapshot()
+        };
 
         let mut wan_v4_updated = None;
-        if net.wan.ipv4.is_some() && net.wan.ipv4 != *last_wan_v4 {
+        if mask.show_network() && net.wan.ipv4.is_some() && net.wan.ipv4 != *last_wan_v4 {
             *last_wan_v4 = net.wan.ipv4.clone();
             wan_v4_updated = Some(format_local_hms());
         }
         let mut wan_v6_updated = None;
-        if net.wan.ipv6.is_some() && net.wan.ipv6 != *last_wan_v6 {
+        if mask.show_network() && net.wan.ipv6.is_some() && net.wan.ipv6 != *last_wan_v6 {
             *last_wan_v6 = net.wan.ipv6.clone();
             wan_v6_updated = Some(format_local_hms());
         }
@@ -192,17 +242,23 @@ fn run_telemetry_worker(
         on_battery
     };
 
-    // Prime baseline & initial WAN lookup immediately so cards render real data on open.
+    // Prime baseline & initial WAN lookup immediately so visible cards render real data on open.
+    let init_mask = CardVisibilityMask::from_bits(last_vis_bits);
     let mut on_battery = poll_once(
         &cfg,
         true,
+        init_mask,
+        slow_batt_atomic.load(Ordering::Acquire),
         &mut engine,
         &mut battery_mon,
         &mut net_mon,
         &mut usage,
+        &mut last_batt,
+        &mut last_net,
         &mut last_usage_tick,
         &mut last_wan_v4,
         &mut last_wan_v6,
+        &on_battery_atomic,
     );
 
     // Steady deadline-based cadence driven by `telemetry_poll_ms` & `slow_poll_on_battery`
@@ -221,9 +277,16 @@ fn run_telemetry_worker(
                 poll_ms_atomic.store(cfg.telemetry_poll_ms, Ordering::Release);
                 slow_batt_atomic.store(cfg.slow_poll_on_battery, Ordering::Release);
                 usage.set_reset_hour(cfg.daily_reset_hour);
+                let cur_bits = visibility_mask.load(Ordering::Acquire);
+                let revealed_telemetry =
+                    ((cur_bits & !last_vis_bits) & CardVisibilityMask::TELEMETRY_BITS) != 0;
+                last_vis_bits = cur_bits;
                 let next_interval =
                     effective_interval(&poll_ms_atomic, &slow_batt_atomic, on_battery);
-                if next_interval != last_interval {
+                if revealed_telemetry {
+                    last_interval = next_interval;
+                    next_tick = Instant::now();
+                } else if next_interval != last_interval {
                     last_interval = next_interval;
                     let anchor = last_usage_tick.unwrap_or_else(Instant::now);
                     let target = anchor + next_interval;
@@ -279,6 +342,8 @@ fn run_telemetry_worker(
                         cfg = reloaded;
                         poll_ms_atomic.store(cfg.telemetry_poll_ms, Ordering::Release);
                         slow_batt_atomic.store(cfg.slow_poll_on_battery, Ordering::Release);
+                        let new_bits = CardVisibilityMask::from_config(&cfg).bits();
+                        visibility_mask.store(new_bits, Ordering::Release);
                         usage.set_reset_hour(cfg.daily_reset_hour);
                         let _ = cfg_tx.try_send(cfg.clone());
                     }
@@ -286,6 +351,8 @@ fn run_telemetry_worker(
             }
         }
 
+        let cur_mask = CardVisibilityMask::from_bits(visibility_mask.load(Ordering::Acquire));
+        last_vis_bits = cur_mask.bits();
         let check_wan = force_wan || last_wan_check.elapsed() >= Duration::from_secs(15);
         if check_wan {
             last_wan_check = Instant::now();
@@ -293,13 +360,18 @@ fn run_telemetry_worker(
         on_battery = poll_once(
             &cfg,
             check_wan,
+            cur_mask,
+            slow_batt_atomic.load(Ordering::Acquire),
             &mut engine,
             &mut battery_mon,
             &mut net_mon,
             &mut usage,
+            &mut last_batt,
+            &mut last_net,
             &mut last_usage_tick,
             &mut last_wan_v4,
             &mut last_wan_v6,
+            &on_battery_atomic,
         );
         let next_interval = effective_interval(&poll_ms_atomic, &slow_batt_atomic, on_battery);
         if next_interval != last_interval {
@@ -407,22 +479,31 @@ pub fn run_shell(debug_desktop: bool) {
         );
     }
 
-    let probe = Rc::new(DisplayProbe::start(debug_desktop));
+    let mut initial_batt_mon = BatteryMonitor::new();
+    let initial_batt = initial_batt_mon.poll();
+    let initial_on_battery = initial_batt.has_battery && !initial_batt.on_ac;
+
+    let on_battery_atomic = Arc::new(AtomicBool::new(initial_on_battery));
+    let visibility_mask = Arc::new(AtomicU32::new(CardVisibilityMask::from_config(&cfg).bits()));
+
+    let probe = Rc::new(DisplayProbe::start(
+        debug_desktop,
+        Arc::clone(&on_battery_atomic),
+    ));
     let tray = Rc::new(SystemTray::start("SlateHUD"));
     tray.set_autostart_enabled(is_autostart_enabled());
     tray.set_privacy_mode(cfg.privacy_mode);
     let accent_watcher = Rc::new(AccentWatcher::start());
-
-    let mut initial_batt_mon = BatteryMonitor::new();
-    let initial_batt = initial_batt_mon.poll();
-    let initial_on_battery = initial_batt.has_battery && !initial_batt.on_ac;
 
     let vis_engine = Rc::new(VisualizerEngine::start(
         initial_on_battery,
         cfg.visualizer_battery_saver,
     ));
     vis_engine.set_decay(cfg.visualizer_decay);
-    let media_engine = Rc::new(MediaEngine::start(cache_dir.clone()));
+    let media_engine = Rc::new(MediaEngine::start_with_visibility(
+        cache_dir.clone(),
+        Arc::clone(&visibility_mask),
+    ));
     let audio_ctrl = AudioController::start()
         .map_err(|err| eprintln!("[audio] Core Audio unavailable: {err:#}"))
         .ok()
@@ -431,6 +512,10 @@ pub fn run_shell(debug_desktop: bool) {
     let initial_display = probe.snapshot();
     let initial_accent = accent_watcher.current();
     let initial_media = media_engine.snapshot();
+    let initial_media_cover_exists = initial_media
+        .cover_path
+        .as_ref()
+        .is_some_and(|p| p.is_file());
     let initial_audio = audio_ctrl
         .as_ref()
         .map(|c| c.state())
@@ -456,8 +541,11 @@ pub fn run_shell(debug_desktop: bool) {
         let cfg_clone = cfg.clone();
         let cfg_path_clone = cfg_path.clone();
         let cache_dir_clone = cache_dir.clone();
+        let initial_batt_worker = initial_batt.clone();
         let poll_ms_worker = Arc::clone(&telemetry_poll_ms_atomic);
         let slow_batt_worker = Arc::clone(&slow_poll_on_battery_atomic);
+        let vis_mask_worker = Arc::clone(&visibility_mask);
+        let on_batt_worker = Arc::clone(&on_battery_atomic);
         thread::Builder::new()
             .name("slate-telemetry-worker".to_string())
             .spawn(move || {
@@ -469,8 +557,11 @@ pub fn run_shell(debug_desktop: bool) {
                     tick_tx,
                     cfg_tx,
                     initial_batt_mon,
+                    initial_batt_worker,
                     poll_ms_worker,
                     slow_batt_worker,
+                    vis_mask_worker,
+                    on_batt_worker,
                 );
             })
             .expect("failed to spawn slate-telemetry-worker thread")
@@ -613,6 +704,8 @@ pub fn run_shell(debug_desktop: bool) {
                 fullscreen: initial_display.fullscreen,
                 layout_plan: initial_plan,
                 visualizer_hidden: false,
+                hud_covered_by_fullscreen: false,
+                applied_layout: None,
                 vis_caps_active: false,
                 target_dpi_scale: 1.0,
                 cpu: Default::default(),
@@ -634,7 +727,9 @@ pub fn run_shell(debug_desktop: bool) {
                 game_dialog_open: Arc::clone(&game_dialog_open),
                 telemetry_poll_ms_atomic: Arc::clone(&telemetry_poll_ms_atomic),
                 slow_poll_on_battery_atomic: Arc::clone(&slow_poll_on_battery_atomic),
+                visibility_mask: Arc::clone(&visibility_mask),
                 media: initial_media,
+                media_cover_exists: initial_media_cover_exists,
                 audio: initial_audio,
                 notes_store,
                 apps_catalog,
@@ -923,30 +1018,34 @@ pub fn run_shell(debug_desktop: bool) {
                         ShellEvent::Display(display_ev) => {
                             let st = Rc::clone(&state_ev);
                             cx.update(|cx| {
-                                let relayout = {
+                                let (changed, uncovered, hud_covered) = {
                                     let mut s = st.borrow_mut();
-                                    let mut r = false;
                                     match display_ev {
                                         DisplayEvent::MonitorsChanged(monitors) => {
                                             s.monitors = monitors;
-                                            r = true;
+                                            let (chg, unc) = s.apply_layout_if_changed();
+                                            (chg, unc, s.hud_covered_by_fullscreen)
                                         }
                                         DisplayEvent::FullscreenStableChanged(fs) => {
                                             s.fullscreen = fs;
-                                            r = true;
+                                            let (chg, unc) = s.apply_layout_if_changed();
+                                            (chg, unc, s.hud_covered_by_fullscreen)
                                         }
                                         DisplayEvent::FullscreenRawChanged(fs) => {
                                             s.fullscreen = fs;
+                                            (false, false, s.hud_covered_by_fullscreen)
                                         }
                                     }
-                                    if r {
-                                        s.apply_layout();
-                                    }
-                                    r
                                 };
-                                if relayout {
+                                if changed {
                                     sync_all_viewports(&st, cx);
-                                    notify_all_cards(&st, cx);
+                                    if uncovered {
+                                        refresh_cards_after_uncover(&st, cx);
+                                    } else if !hud_covered {
+                                        notify_all_cards(&st, cx);
+                                    }
+                                } else if uncovered {
+                                    refresh_cards_after_uncover(&st, cx);
                                 }
                             });
                         }
@@ -1044,37 +1143,65 @@ pub fn run_shell(debug_desktop: bool) {
                         ShellEvent::Media(snap) => {
                             let st = Rc::clone(&state_ev);
                             cx.update(|cx| {
-                                let (relayout, accent_changed) = {
+                                let (relayout, accent_changed, covered) = {
                                     let mut s = st.borrow_mut();
                                     let prev_idle = s.media_is_idle();
                                     let prev_accent = s.effective_media_accent();
-                                    s.media = *snap;
-                                    let next_idle = s.media_is_idle();
-                                    let next_accent = s.effective_media_accent();
-                                    let r = s.cfg.show_now_playing
-                                        && s.cfg.media_compact_idle
-                                        && prev_idle != next_idle;
-                                    if r {
-                                        s.apply_layout();
+                                    if snap.cover_path != s.media.cover_path
+                                        || (!s.media_cover_exists && snap.cover_path.is_some())
+                                    {
+                                        s.media_cover_exists = snap
+                                            .cover_path
+                                            .as_ref()
+                                            .is_some_and(|p| p.is_file());
                                     }
-                                    (r, prev_accent != next_accent)
+                                    s.media = *snap;
+                                    if s.hud_covered_by_fullscreen {
+                                        (false, false, true)
+                                    } else {
+                                        let next_idle = s.media_is_idle();
+                                        let next_accent = s.effective_media_accent();
+                                        let r = s.cfg.show_now_playing
+                                            && s.cfg.media_compact_idle
+                                            && prev_idle != next_idle;
+                                        if r {
+                                            s.apply_layout();
+                                        }
+                                        (r, prev_accent != next_accent, false)
+                                    }
                                 };
-                                if relayout {
-                                    sync_all_viewports(&st, cx);
-                                    notify_card(&st, CardId::Apps, cx);
-                                    notify_card(&st, CardId::Visualizer, cx);
-                                }
-                                notify_card(&st, CardId::NowPlaying, cx);
-                                if accent_changed && !relayout {
-                                    notify_card(&st, CardId::Visualizer, cx);
+                                if !covered {
+                                    if relayout {
+                                        sync_all_viewports(&st, cx);
+                                        notify_card(&st, CardId::Apps, cx);
+                                        notify_card(&st, CardId::Visualizer, cx);
+                                    }
+                                    notify_card(&st, CardId::NowPlaying, cx);
+                                    if accent_changed && !relayout {
+                                        notify_card(&st, CardId::Visualizer, cx);
+                                    }
                                 }
                             });
                         }
                         ShellEvent::Audio(ep) => {
                             let st = Rc::clone(&state_ev);
                             cx.update(|cx| {
-                                st.borrow_mut().audio = ep;
-                                notify_card(&st, CardId::NowPlaying, cx);
+                                let should_notify = {
+                                    let mut s = st.borrow_mut();
+                                    let same = (s.audio.volume - ep.volume).abs() <= 1e-4
+                                        && s.audio.muted == ep.muted
+                                        && s.audio.device_name == ep.device_name
+                                        && s.audio.device_id == ep.device_id;
+                                    if same {
+                                        false
+                                    } else {
+                                        s.audio = ep;
+                                        !s.hud_covered_by_fullscreen
+                                    }
+                                };
+                                if should_notify {
+                                    notify_card(&st, CardId::NowPlaying, cx);
+                                }
                             });
                         }
                         ShellEvent::AppsScanned(report) => {
@@ -1160,21 +1287,24 @@ pub fn run_shell(debug_desktop: bool) {
                                         s.last_wan_v6_at = ts;
                                     }
 
-                                    let cpu_val = s.cpu.usage_pct as f32;
-                                    let gpu_val = s
-                                        .gpu
-                                        .as_ref()
-                                        .filter(|g| !g.paused_on_battery)
-                                        .map(|g| g.usage_pct as f32)
-                                        .unwrap_or(0.0);
-                                    let down_val = s.network.down_rate_bps as f32;
-                                    let up_val = s.network.up_rate_bps as f32;
-
-                                    s.cpu_history.push(cpu_val);
-                                    s.gpu_history.push(gpu_val);
-                                    s.net_down_history.push(down_val);
-                                    s.net_up_history.push(up_val);
-                                    s.update_net_peaks();
+                                    if s.cfg.show_system {
+                                        let cpu_val = s.cpu.usage_pct as f32;
+                                        let gpu_val = s
+                                            .gpu
+                                            .as_ref()
+                                            .filter(|g| !g.paused_on_battery)
+                                            .map(|g| g.usage_pct as f32)
+                                            .unwrap_or(0.0);
+                                        s.cpu_history.push(cpu_val);
+                                        s.gpu_history.push(gpu_val);
+                                    }
+                                    if s.cfg.show_network {
+                                        let down_val = s.network.down_rate_bps as f32;
+                                        let up_val = s.network.up_rate_bps as f32;
+                                        s.net_down_history.push(down_val);
+                                        s.net_up_history.push(up_val);
+                                        s.update_net_peaks();
+                                    }
 
                                     let next_batt_sig = (
                                         s.battery.has_battery,
@@ -1187,19 +1317,30 @@ pub fn run_shell(debug_desktop: bool) {
                                         s.battery.rate_mw.map(|m| m / 100),
                                         s.battery.power_mode,
                                     );
-                                    if prev_has_batt != s.battery.has_battery && s.cfg.show_battery {
+                                    let covered = s.hud_covered_by_fullscreen;
+                                    let batt_vis =
+                                        prev_has_batt != s.battery.has_battery && s.cfg.show_battery;
+                                    if batt_vis && !covered {
                                         s.apply_layout();
                                     }
                                     (
-                                        prev_has_batt != s.battery.has_battery && s.cfg.show_battery,
+                                        batt_vis && !covered,
                                         prev_batt_sig != next_batt_sig,
                                         prev_on_ac != s.battery.on_ac,
                                         s.battery.has_battery && !s.battery.on_ac,
                                         s.cfg.visualizer_battery_saver,
-                                        s.is_card_visible(CardId::System).then(|| s.system_view.clone()).flatten(),
-                                        s.is_card_visible(CardId::Disks).then(|| s.disks_view.clone()).flatten(),
-                                        s.is_card_visible(CardId::Network).then(|| s.network_view.clone()).flatten(),
-                                        s.is_card_visible(CardId::Battery).then(|| s.battery_view.clone()).flatten(),
+                                        (!covered && s.is_card_visible(CardId::System))
+                                            .then(|| s.system_view.clone())
+                                            .flatten(),
+                                        (!covered && s.is_card_visible(CardId::Disks))
+                                            .then(|| s.disks_view.clone())
+                                            .flatten(),
+                                        (!covered && s.is_card_visible(CardId::Network))
+                                            .then(|| s.network_view.clone())
+                                            .flatten(),
+                                        (!covered && s.is_card_visible(CardId::Battery))
+                                            .then(|| s.battery_view.clone())
+                                            .flatten(),
                                     )
                                 };
 
@@ -1240,6 +1381,7 @@ pub fn run_shell(debug_desktop: bool) {
                                     s.slow_poll_on_battery_atomic
                                         .store(next_cfg.slow_poll_on_battery, Ordering::Release);
                                     s.cfg = next_cfg;
+                                    s.sync_visibility_mask();
                                     s.apply_layout();
                                     s.update_net_peaks();
                                 }

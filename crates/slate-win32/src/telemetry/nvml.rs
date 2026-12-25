@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
-use libloading::{Library, Symbol};
+use libloading::Library;
 use slate_core::{GpuSnapshot, SensorSource};
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
@@ -34,17 +34,23 @@ type FnGetPower = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
 type FnGetFan = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
 
 struct ActiveNvml {
-    lib: Library,
+    _lib: Library,
     device: *mut c_void,
+    shutdown: Option<FnNvmlShutdown>,
+    get_util: FnGetUtil,
+    get_mem: FnGetMem,
+    get_temp: Option<FnGetTemp>,
+    get_power: Option<FnGetPower>,
+    get_fan: Option<FnGetFan>,
     power_unsupported: bool,
     fan_unsupported: bool,
 }
 
 impl Drop for ActiveNvml {
     fn drop(&mut self) {
-        // SAFETY: call `nvmlShutdown` before `lib` is dropped and unmapped.
-        unsafe {
-            if let Ok(shutdown) = self.lib.get::<Symbol<'_, FnNvmlShutdown>>(b"nvmlShutdown\0") {
+        // SAFETY: `Drop::drop` runs before `_lib` is dropped and unmapped.
+        if let Some(shutdown) = self.shutdown {
+            unsafe {
                 let _ = shutdown();
             }
         }
@@ -91,29 +97,71 @@ impl NvmlClient {
             return false;
         };
         let init_ok = unsafe {
-            lib.get::<Symbol<'_, FnNvmlInitV2>>(b"nvmlInit_v2\0")
+            lib.get::<FnNvmlInitV2>(b"nvmlInit_v2\0")
                 .is_ok_and(|f| f() == 0)
         };
         if !init_ok {
             return false;
         }
+        let shutdown = unsafe { lib.get::<FnNvmlShutdown>(b"nvmlShutdown\0").ok().map(|s| *s) };
         let mut device: *mut c_void = std::ptr::null_mut();
         let handle_ok = unsafe {
-            lib.get::<Symbol<'_, FnGetHandle>>(b"nvmlDeviceGetHandleByIndex_v2\0")
+            lib.get::<FnGetHandle>(b"nvmlDeviceGetHandleByIndex_v2\0")
                 .is_ok_and(|f| f(0, &mut device) == 0 && !device.is_null())
         };
         if !handle_ok {
-            unsafe {
-                if let Ok(shutdown) = lib.get::<Symbol<'_, FnNvmlShutdown>>(b"nvmlShutdown\0") {
-                    let _ = shutdown();
+            if let Some(s) = shutdown {
+                unsafe {
+                    let _ = s();
                 }
             }
             return false;
         }
 
+        // Resolve and cache all 5 polling function pointers once (zero GetProcAddress per tick).
+        let get_util = unsafe {
+            lib.get::<FnGetUtil>(b"nvmlDeviceGetUtilizationRates\0")
+                .ok()
+                .map(|s| *s)
+        };
+        let get_mem = unsafe {
+            lib.get::<FnGetMem>(b"nvmlDeviceGetMemoryInfo\0")
+                .ok()
+                .map(|s| *s)
+        };
+        let (Some(get_util), Some(get_mem)) = (get_util, get_mem) else {
+            if let Some(s) = shutdown {
+                unsafe {
+                    let _ = s();
+                }
+            }
+            return false;
+        };
+        let get_temp = unsafe {
+            lib.get::<FnGetTemp>(b"nvmlDeviceGetTemperature\0")
+                .ok()
+                .map(|s| *s)
+        };
+        let get_power = unsafe {
+            lib.get::<FnGetPower>(b"nvmlDeviceGetPowerUsage\0")
+                .ok()
+                .map(|s| *s)
+        };
+        let get_fan = unsafe {
+            lib.get::<FnGetFan>(b"nvmlDeviceGetFanSpeed\0")
+                .ok()
+                .map(|s| *s)
+        };
+
         self.active = Some(ActiveNvml {
-            lib,
+            _lib: lib,
             device,
+            shutdown,
+            get_util,
+            get_mem,
+            get_temp,
+            get_power,
+            get_fan,
             power_unsupported: false,
             fan_unsupported: false,
         });
@@ -129,65 +177,49 @@ impl NvmlClient {
         let mut power_mw = 0u32;
         let mut fan_pct = 0u32;
 
-        // SAFETY: `nvml.device` is initialized and belongs to `nvml.lib`.
+        // SAFETY: `nvml.device` and all cached function pointers belong to `nvml._lib`.
         unsafe {
-            let get_util = nvml
-                .lib
-                .get::<Symbol<'_, FnGetUtil>>(b"nvmlDeviceGetUtilizationRates\0")
-                .ok()?;
-            let get_mem = nvml
-                .lib
-                .get::<Symbol<'_, FnGetMem>>(b"nvmlDeviceGetMemoryInfo\0")
-                .ok()?;
-            if get_util(nvml.device, &mut util) != 0
-                || get_mem(nvml.device, &mut mem) != 0
+            if (nvml.get_util)(nvml.device, &mut util) != 0
+                || (nvml.get_mem)(nvml.device, &mut mem) != 0
                 || mem.total == 0
             {
                 return None;
             }
 
             let temp = nvml
-                .lib
-                .get::<Symbol<'_, FnGetTemp>>(b"nvmlDeviceGetTemperature\0")
-                .ok()
+                .get_temp
                 .and_then(|f| (f(nvml.device, 0, &mut temp_c) == 0).then_some(f64::from(temp_c)));
 
             let power_w = if nvml.power_unsupported {
                 None
             } else {
-                nvml.lib
-                    .get::<Symbol<'_, FnGetPower>>(b"nvmlDeviceGetPowerUsage\0")
-                    .ok()
-                    .and_then(|f| {
-                        let rc = f(nvml.device, &mut power_mw);
-                        if rc == 0 {
-                            Some((f64::from(power_mw) / 1000.0).round())
-                        } else {
-                            if rc == NVML_ERROR_NOT_SUPPORTED {
-                                nvml.power_unsupported = true;
-                            }
-                            None
+                nvml.get_power.and_then(|f| {
+                    let rc = f(nvml.device, &mut power_mw);
+                    if rc == 0 {
+                        Some((f64::from(power_mw) / 1000.0).round())
+                    } else {
+                        if rc == NVML_ERROR_NOT_SUPPORTED {
+                            nvml.power_unsupported = true;
                         }
-                    })
+                        None
+                    }
+                })
             };
 
             let fan_value = if nvml.fan_unsupported {
                 None
             } else {
-                nvml.lib
-                    .get::<Symbol<'_, FnGetFan>>(b"nvmlDeviceGetFanSpeed\0")
-                    .ok()
-                    .and_then(|f| {
-                        let rc = f(nvml.device, &mut fan_pct);
-                        if rc == 0 {
-                            Some(fan_pct)
-                        } else {
-                            if rc == NVML_ERROR_NOT_SUPPORTED {
-                                nvml.fan_unsupported = true;
-                            }
-                            None
+                nvml.get_fan.and_then(|f| {
+                    let rc = f(nvml.device, &mut fan_pct);
+                    if rc == 0 {
+                        Some(fan_pct)
+                    } else {
+                        if rc == NVML_ERROR_NOT_SUPPORTED {
+                            nvml.fan_unsupported = true;
                         }
-                    })
+                        None
+                    }
+                })
             };
 
             Some(GpuSnapshot {

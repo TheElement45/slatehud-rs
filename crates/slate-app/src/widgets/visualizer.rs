@@ -23,6 +23,10 @@ use crate::theme::{card_container, to_hsla, with_alpha};
 pub struct VisualizerCardView {
     state: Rc<RefCell<AppState>>,
     levels: [f32; VIS_MAX_BAR_COUNT],
+    levels_count: usize,
+    cached_bar_count: usize,
+    cached_sensitivity: f32,
+    levels_valid: bool,
     peaks: VisualizerPeakState,
     last_update: Option<Instant>,
     decay_running: bool,
@@ -33,6 +37,10 @@ impl VisualizerCardView {
         Self {
             state,
             levels: [0.0; VIS_MAX_BAR_COUNT],
+            levels_count: 0,
+            cached_bar_count: 0,
+            cached_sensitivity: 0.0,
+            levels_valid: false,
             peaks: VisualizerPeakState::default(),
             last_update: None,
             decay_running: false,
@@ -63,6 +71,10 @@ impl VisualizerCardView {
         };
 
         let count = resample_spectrum(&bands, &mut self.levels, bar_count, sensitivity);
+        self.levels_count = count;
+        self.cached_bar_count = bar_count;
+        self.cached_sensitivity = sensitivity;
+        self.levels_valid = true;
         let capturing = vis_mode.captures_loopback();
 
         if style == VisualizerStyle::PeakCaps {
@@ -172,7 +184,21 @@ impl Render for VisualizerCardView {
             )
         };
 
-        let count = resample_spectrum(&bands, &mut self.levels, bar_count, sensitivity);
+        // Reuse already-resampled `self.levels` from `on_visualizer_snapshot` unless bar count
+        // or sensitivity changed in Settings since the last snapshot.
+        let count = if !self.levels_valid
+            || self.cached_bar_count != bar_count
+            || (self.cached_sensitivity - sensitivity).abs() > 1e-4
+        {
+            let c = resample_spectrum(&bands, &mut self.levels, bar_count, sensitivity);
+            self.levels_count = c;
+            self.cached_bar_count = bar_count;
+            self.cached_sensitivity = sensitivity;
+            self.levels_valid = true;
+            c
+        } else {
+            self.levels_count
+        };
         let levels = self.levels;
         let peaks_copy = self.peaks.clone();
         let has_active_caps = style == VisualizerStyle::PeakCaps && self.peaks.has_active(count);

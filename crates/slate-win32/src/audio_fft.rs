@@ -38,7 +38,6 @@ const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
     GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 const IDLE_METER_POLL_INTERVAL: Duration = Duration::from_millis(250);
-const SUSPENDED_SLEEP_INTERVAL: Duration = Duration::from_millis(250);
 const REFTIMES_PER_100MS: i64 = 1_000_000;
 
 /// Live snapshot emitted by `VisualizerEngine`.
@@ -441,6 +440,10 @@ fn visualizer_worker(
     let mut capture: Option<ActiveLoopback> = None;
     let mut mono_buf = Vec::<f32>::with_capacity(4096);
     let mut fullscreen_hidden = false;
+    let mut last_published_mode: Option<VisualizerMode> = None;
+    let mut last_published_loopback = false;
+    let mut last_published_device = String::new();
+    let mut last_published_sample_rate = 0u32;
     let start = Instant::now();
 
     loop {
@@ -538,19 +541,57 @@ fn visualizer_worker(
             }
         }
 
-        let snap = VisualizerSnapshot {
-            mode: sm.mode(),
-            bands: *analyzer.current_levels(),
-            peak,
-            loopback_active: capture.is_some(),
-            device_name: device_name.clone(),
-            sample_rate: analyzer.sample_rate(),
-            target_fps: sm.mode().target_fps(),
-        };
-        publish_snapshot(&shared, &events_tx, snap);
+        let cur_mode = sm.mode();
+        let cur_loopback = capture.is_some();
+        let cur_sr = analyzer.sample_rate();
+        let should_publish = cur_mode.captures_loopback()
+            || last_published_mode != Some(cur_mode)
+            || last_published_loopback != cur_loopback
+            || last_published_device != device_name
+            || last_published_sample_rate != cur_sr;
 
-        let wait = match sm.mode() {
-            VisualizerMode::Suspended => SUSPENDED_SLEEP_INTERVAL,
+        if should_publish {
+            last_published_mode = Some(cur_mode);
+            last_published_loopback = cur_loopback;
+            if last_published_device != device_name {
+                last_published_device.clone_from(&device_name);
+            }
+            last_published_sample_rate = cur_sr;
+            let snap = VisualizerSnapshot {
+                mode: cur_mode,
+                bands: *analyzer.current_levels(),
+                peak,
+                loopback_active: cur_loopback,
+                device_name: device_name.clone(),
+                sample_rate: cur_sr,
+                target_fps: cur_mode.target_fps(),
+            };
+            publish_snapshot(&shared, &events_tx, snap);
+        }
+
+        if cur_mode == VisualizerMode::Suspended {
+            // Strict zero-wakeup park while hidden or user-disabled (0 wakeups/sec).
+            match cmd_rx.recv() {
+                Ok(VisCmd::Power {
+                    on_battery: bat,
+                    battery_saver: saver,
+                }) => {
+                    on_battery = bat;
+                    battery_saver = saver;
+                }
+                Ok(VisCmd::FullscreenHidden(hidden)) => {
+                    fullscreen_hidden = hidden;
+                }
+                Ok(VisCmd::Decay(decay)) => {
+                    analyzer.set_decay(decay);
+                }
+                Ok(VisCmd::Shutdown) | Err(_) => break,
+            }
+            continue;
+        }
+
+        let wait = match cur_mode {
+            VisualizerMode::Suspended => unreachable!(),
             VisualizerMode::Idle => IDLE_METER_POLL_INTERVAL,
             VisualizerMode::Active => Duration::from_millis(40), // 25 FPS
             VisualizerMode::Economy => Duration::from_millis(67), // ~15 FPS

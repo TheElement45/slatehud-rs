@@ -55,7 +55,7 @@ pub use scanners::{
     read_legacy_scan_settings, read_lnk_shortcut, reapply_desktop_tidy_on_startup,
     rollback_copied_shortcuts, scan_apps, scan_games,
 };
-pub use telemetry::{TelemetryEngine, system_boot_unix_secs};
+pub use telemetry::{TelemetryEngine, TelemetryPollOptions, system_boot_unix_secs};
 pub use tray::{SystemTray, TrayEvent};
 
 use std::ffi::c_void;

@@ -2,9 +2,10 @@
 //! `GUID_DEVCLASS_BATTERY` IOCTLs, and Windows power mode read/cycle via `powrprof.dll`.
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use libloading::{Library, Symbol};
+use libloading::Library;
 use slate_core::{BatterySnapshot, PowerMode, compute_battery_health, next_power_mode};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
@@ -28,6 +29,7 @@ const IOCTL_BATTERY_QUERY_INFORMATION: u32 = 0x0029_4044;
 const IOCTL_BATTERY_QUERY_STATUS: u32 = 0x0029_404C;
 const BATTERY_UNKNOWN_RATE: i32 = i32::MIN;
 const BATTERY_CAPACITY_RELATIVE: u32 = 0x4000_0000;
+const BATTERY_INFO_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 const GUID_DEVCLASS_BATTERY: GUID = GUID::from_u128(0x7263_1e54_78a4_11d0_bcf7_00aa_00b7_b32a);
 
@@ -41,6 +43,39 @@ const SCHEME_HIGH_PERF: GUID = GUID::from_u128(0x8c5e_7fda_e8bf_4a96_9a85_a6e2_3
 
 type FnGetOverlay = unsafe extern "system" fn(*mut GUID) -> u32;
 type FnSetOverlay = unsafe extern "system" fn(*const GUID) -> u32;
+
+struct PowrProfApi {
+    _lib: Library,
+    get_overlay: Option<FnGetOverlay>,
+    set_overlay: Option<FnSetOverlay>,
+}
+
+static POWRPROF_API: OnceLock<Option<PowrProfApi>> = OnceLock::new();
+
+fn powrprof_api() -> Option<&'static PowrProfApi> {
+    POWRPROF_API
+        .get_or_init(|| {
+            // SAFETY: loading system `powrprof.dll` once for process lifetime; `_lib` stays
+            // alive inside this `'static` `OnceLock` so the cached function pointers remain valid.
+            let lib = unsafe { Library::new("powrprof.dll") }.ok()?;
+            let get_overlay = unsafe {
+                lib.get::<FnGetOverlay>(b"PowerGetEffectiveOverlayScheme\0")
+                    .ok()
+                    .map(|s| *s)
+            };
+            let set_overlay = unsafe {
+                lib.get::<FnSetOverlay>(b"PowerSetActiveOverlayScheme\0")
+                    .ok()
+                    .map(|s| *s)
+            };
+            Some(PowrProfApi {
+                _lib: lib,
+                get_overlay,
+                set_overlay,
+            })
+        })
+        .as_ref()
+}
 
 struct OwnedDevInfo(HDEVINFO);
 
@@ -127,12 +162,11 @@ fn scheme_guid_to_mode(g: GUID) -> PowerMode {
 
 /// Reads the current Windows power mode (`overlay` preferred, legacy scheme fallback).
 pub fn read_power_mode() -> PowerMode {
-    // SAFETY: dynamic lookup in system `powrprof.dll`.
-    if let Ok(lib) = unsafe { Library::new("powrprof.dll") }
-        && let Ok(get_overlay) =
-            unsafe { lib.get::<Symbol<'_, FnGetOverlay>>(b"PowerGetEffectiveOverlayScheme\0") }
+    if let Some(api) = powrprof_api()
+        && let Some(get_overlay) = api.get_overlay
     {
         let mut g = GUID::default();
+        // SAFETY: `get_overlay` was resolved from `powrprof.dll` kept alive by `POWRPROF_API`.
         if unsafe { get_overlay(&mut g) } == 0 {
             return overlay_guid_to_mode(g);
         }
@@ -157,9 +191,9 @@ pub fn set_power_mode(target: PowerMode) -> bool {
         PowerMode::Performance => (OVERLAY_PERFORMANCE, SCHEME_HIGH_PERF),
     };
 
-    if let Ok(lib) = unsafe { Library::new("powrprof.dll") }
-        && let Ok(set_overlay) =
-            unsafe { lib.get::<Symbol<'_, FnSetOverlay>>(b"PowerSetActiveOverlayScheme\0") }
+    if let Some(api) = powrprof_api()
+        && let Some(set_overlay) = api.set_overlay
+        // SAFETY: `set_overlay` was resolved from `powrprof.dll` kept alive by `POWRPROF_API`.
         && unsafe { set_overlay(&overlay) } == 0
     {
         return true;
@@ -251,17 +285,30 @@ fn enumerate_battery_paths() -> Vec<String> {
     paths
 }
 
-/// Stateful battery monitor caching device paths cleanly.
+#[derive(Clone, Copy)]
+struct CachedBatteryInfo {
+    tag: u32,
+    capabilities: u32,
+    designed_capacity: u32,
+    full_charged_capacity: u32,
+    refreshed_at: Instant,
+}
+
+/// Stateful battery monitor caching device paths and static battery capacity metadata cleanly.
 pub struct BatteryMonitor {
     paths: Vec<String>,
+    cached_info: Vec<Option<CachedBatteryInfo>>,
     paths_expire: Option<Instant>,
+    desktop_no_battery: bool,
 }
 
 impl BatteryMonitor {
     pub fn new() -> Self {
         Self {
             paths: Vec::new(),
+            cached_info: Vec::new(),
             paths_expire: None,
+            desktop_no_battery: false,
         }
     }
 
@@ -274,6 +321,30 @@ impl BatteryMonitor {
         } else {
             true
         };
+        let no_system_battery = status_ok && (status.BatteryFlag & 128) != 0;
+
+        // Desktop fast-path: once confirmed absent, skip SetupDi/CreateFile/IOCTL hardware queries
+        // while `GetSystemPowerStatus` continues reporting no system battery.
+        if no_system_battery && self.desktop_no_battery {
+            return BatterySnapshot {
+                has_battery: false,
+                percent: None,
+                on_ac,
+                charging: false,
+                remaining_secs: None,
+                design_mwh: None,
+                full_charge_mwh: None,
+                health_pct: None,
+                wear_pct: None,
+                rate_mw: None,
+                power_mode: read_power_mode(),
+            };
+        }
+        if !no_system_battery && self.desktop_no_battery {
+            self.desktop_no_battery = false;
+            self.paths_expire = None;
+        }
+
         let charging = status_ok && (status.BatteryFlag & 8) != 0;
         let percent = if status_ok && status.BatteryLifePercent <= 100 {
             Some(status.BatteryLifePercent)
@@ -290,9 +361,14 @@ impl BatteryMonitor {
         let now = Instant::now();
         if self.paths_expire.is_none_or(|t| now >= t) {
             self.paths = enumerate_battery_paths();
+            self.cached_info.clear();
+            self.cached_info.resize(self.paths.len(), None);
             self.paths_expire = Some(
-                now + Duration::from_secs(if self.paths.is_empty() { 30 } else { 60 }),
+                now + Duration::from_secs(if self.paths.is_empty() { 60 } else { 60 }),
             );
+            if self.paths.is_empty() && no_system_battery {
+                self.desktop_no_battery = true;
+            }
         }
 
         let mut total_design = 0u32;
@@ -300,10 +376,10 @@ impl BatteryMonitor {
         let mut combined_caps = 0u32;
         let mut total_rate = 0i32;
         let mut has_rate = false;
-        let mut found_battery = status_ok && (status.BatteryFlag & 128) == 0;
+        let mut found_battery = status_ok && !no_system_battery;
 
-        for path in &self.paths {
-            let path_w = windows::core::HSTRING::from(path);
+        for idx in 0..self.paths.len() {
+            let path_w = windows::core::HSTRING::from(&self.paths[idx]);
             let Ok(raw_h) = (unsafe {
                 CreateFileW(
                     &path_w,
@@ -316,6 +392,7 @@ impl BatteryMonitor {
                 )
             }) else {
                 self.paths_expire = None;
+                self.cached_info[idx] = None;
                 continue;
             };
             let h = OwnedHandle(raw_h);
@@ -340,35 +417,61 @@ impl BatteryMonitor {
             }
             .is_ok();
             if !tag_ok || tag == 0 {
+                self.cached_info[idx] = None;
                 continue;
             }
 
             found_battery = true;
-            let qinfo = BatteryQueryInformation {
-                battery_tag: tag,
-                information_level: 0,
-                at_rate: 0,
+            let static_info = match self.cached_info[idx] {
+                Some(cached)
+                    if cached.tag == tag
+                        && now.duration_since(cached.refreshed_at)
+                            < BATTERY_INFO_REFRESH_INTERVAL =>
+                {
+                    Some(cached)
+                }
+                _ => {
+                    let qinfo = BatteryQueryInformation {
+                        battery_tag: tag,
+                        information_level: 0,
+                        at_rate: 0,
+                    };
+                    let mut binfo = BatteryInformation::default();
+                    if unsafe {
+                        DeviceIoControl(
+                            h.0,
+                            IOCTL_BATTERY_QUERY_INFORMATION,
+                            Some((&raw const qinfo).cast()),
+                            std::mem::size_of::<BatteryQueryInformation>() as u32,
+                            Some((&raw mut binfo).cast()),
+                            std::mem::size_of::<BatteryInformation>() as u32,
+                            Some(&mut returned),
+                            None,
+                        )
+                    }
+                    .is_ok()
+                    {
+                        let fresh = CachedBatteryInfo {
+                            tag,
+                            capabilities: binfo.capabilities,
+                            designed_capacity: binfo.designed_capacity,
+                            full_charged_capacity: binfo.full_charged_capacity,
+                            refreshed_at: now,
+                        };
+                        self.cached_info[idx] = Some(fresh);
+                        Some(fresh)
+                    } else {
+                        self.cached_info[idx]
+                    }
+                }
             };
-            let mut binfo = BatteryInformation::default();
-            if unsafe {
-                DeviceIoControl(
-                    h.0,
-                    IOCTL_BATTERY_QUERY_INFORMATION,
-                    Some((&raw const qinfo).cast()),
-                    std::mem::size_of::<BatteryQueryInformation>() as u32,
-                    Some((&raw mut binfo).cast()),
-                    std::mem::size_of::<BatteryInformation>() as u32,
-                    Some(&mut returned),
-                    None,
-                )
-            }
-            .is_ok()
-            {
-                if (binfo.capabilities & BATTERY_CAPACITY_RELATIVE) != 0 {
+
+            if let Some(info) = static_info {
+                if (info.capabilities & BATTERY_CAPACITY_RELATIVE) != 0 {
                     combined_caps |= BATTERY_CAPACITY_RELATIVE;
-                } else if binfo.designed_capacity > 0 && binfo.full_charged_capacity > 0 {
-                    total_design = total_design.saturating_add(binfo.designed_capacity);
-                    total_full = total_full.saturating_add(binfo.full_charged_capacity);
+                } else if info.designed_capacity > 0 && info.full_charged_capacity > 0 {
+                    total_design = total_design.saturating_add(info.designed_capacity);
+                    total_full = total_full.saturating_add(info.full_charged_capacity);
                 }
             }
 

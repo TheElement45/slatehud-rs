@@ -37,13 +37,13 @@ pub use config::{
     write_bytes_atomic,
 };
 pub use layout::{
-    BATTERY_CARD_H, CARD_GAP, CardId, CardVisibility, DEFAULT_LAPTOP_SCALE, DISK_EXTRA_H,
-    HISTORY_STRIP_H, ICON_RAIL_W, LayoutInput, LayoutPlan, LogicalRect, MEDIA_CARD_H,
+    BATTERY_CARD_H, CARD_GAP, CardId, CardVisibility, CardVisibilityMask, DEFAULT_LAPTOP_SCALE,
+    DISK_EXTRA_H, HISTORY_STRIP_H, ICON_RAIL_W, LayoutInput, LayoutPlan, LogicalRect, MEDIA_CARD_H,
     MEDIA_COMPACT_IDLE_H, NET_BASE_EXTRA_H, NET_PING_EXTRA_H, NOTES_GAP, RESERVED_APPS_CARD_H,
     RESERVED_GAMES_CARD_H, RESERVED_NOTES_CARD_H, STAT_CARD_H, STAT_CARD_W, VISUALIZER_CARD_H,
     WIDE_CARD_W, WorkArea, card_base_height, classify_monitor_roles, fit_scale,
-    match_monitor_areas, monitor_dpi_scale, plan_layout, resolve_monitor_layout,
-    select_target_monitor, should_relocate_for_fullscreen, suite_row_width,
+    is_target_monitor_fullscreen_covered, match_monitor_areas, monitor_dpi_scale, plan_layout,
+    resolve_monitor_layout, select_target_monitor, should_relocate_for_fullscreen, suite_row_width,
 };
 pub use display::{
     CaptureOverlayInfo, DisplayEvent, DisplaySnapshot, FULLSCREEN_COVERAGE_THRESHOLD,
@@ -112,8 +112,9 @@ pub use telemetry::{
     ExternalSensorSample, ExternalTelemetry, GpuSnapshot, NetworkSnapshot, PagefileSnapshot,
     PowerMode, RamSnapshot, SensorSource, ShmParseDiag, TelemetrySample, WanIpInfo,
     classify_dns_server, compute_battery_health, detect_vpn_label, is_loopback_endpoint,
-    is_virtual_or_tunnel_nic, mask_ipv4, mask_ipv4_tail, next_power_mode, parse_afterburner_buffer,
-    parse_afterburner_buffer_diag, parse_hwinfo_buffer, parse_hwinfo_buffer_diag, parse_lhm_json,
+    is_shm_timestamp_fresh, is_virtual_or_tunnel_nic, mask_ipv4, mask_ipv4_tail, next_power_mode,
+    parse_afterburner_buffer, parse_afterburner_buffer_diag, parse_hwinfo_buffer,
+    parse_hwinfo_buffer_diag, parse_lhm_json, peek_afterburner_timestamp, peek_hwinfo_timestamp,
     resolve_external_telemetry, select_lhm_telemetry,
 };
 pub use usage::{

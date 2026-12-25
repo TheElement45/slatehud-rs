@@ -5,7 +5,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{AsyncApp, Context, FontWeight, MouseButton, Render, Window, div, prelude::*, px};
-use slate_core::{CardId, DiskDisplayMode, DiskIoScale, StatCardStyle, UsageResetKind, UsageScope};
+use slate_core::{
+    CardId, DiskDisplayMode, DiskIoScale, DiskIoSnapshot, StatCardStyle, UsageResetKind,
+    UsageScope, UsageSnapshot,
+};
 use slate_win32::launch_app_or_uri;
 
 use crate::menu::MenuItem;
@@ -15,13 +18,94 @@ use crate::state::{
 use crate::theme::{
     FONT_ICON, SmoothBarState, TextTooltip, ThemeColors, card_container, disk_io_bar_pct,
     format_disk_size, format_rate_bps, format_usage_bytes, pill_badge, progress_bar,
-    tabular_features,
+    quantize_disk_size, quantize_rate_bps, quantize_usage_bytes, tabular_features,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DriveRenderSig {
+    used_pct_disp: u16,
+    free_q: (u8, u32),
+    used_q: (u8, u32),
+    total_q: (u8, u32),
+}
+
+/// Compact rendered-value signature for `DisksCardView` (zero heap allocations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DisksRenderSig {
+    binary: bool,
+    log_scale: bool,
+    read_rate: (u8, u32),
+    write_rate: (u8, u32),
+    read_bar_pct: u16,
+    write_bar_pct: u16,
+    sess_w: (u8, u32),
+    sess_r: (u8, u32),
+    day_w: (u8, u32),
+    day_r: (u8, u32),
+    d7_w: (u8, u32),
+    d7_r: (u8, u32),
+    d30_w: (u8, u32),
+    d30_r: (u8, u32),
+    drive_count: u8,
+    drives: [Option<DriveRenderSig>; 8],
+}
+
+pub(crate) fn compute_disks_render_sig(
+    configured_drives: &[String],
+    disks: &DiskIoSnapshot,
+    usage: &UsageSnapshot,
+    binary: bool,
+    log_scale: bool,
+    max_bps: u64,
+) -> DisksRenderSig {
+    let read_bar = disk_io_bar_pct(disks.total_read_rate_bps, log_scale, max_bps);
+    let write_bar = disk_io_bar_pct(disks.total_write_rate_bps, log_scale, max_bps);
+    let mut drives_arr = [None; 8];
+    let count = configured_drives.len().min(8);
+    for (idx, letter) in configured_drives.iter().take(count).enumerate() {
+        let ch = letter.as_bytes().first().copied().unwrap_or(0).to_ascii_uppercase();
+        let found = disks.drives.iter().find(|d| {
+            let b = d.letter.as_bytes();
+            b.len() >= 2 && b[0].to_ascii_uppercase() == ch && b[1] == b':'
+        });
+        if let Some(d) = found
+            && d.total_bytes > 0
+        {
+            let used = d.total_bytes.saturating_sub(d.free_bytes);
+            let used_pct = (used as f64 / d.total_bytes as f64) * 100.0;
+            drives_arr[idx] = Some(DriveRenderSig {
+                used_pct_disp: used_pct.clamp(0.0, 100.0).round() as u16,
+                free_q: quantize_disk_size(d.free_bytes, binary),
+                used_q: quantize_disk_size(used, binary),
+                total_q: quantize_disk_size(d.total_bytes, binary),
+            });
+        }
+    }
+    DisksRenderSig {
+        binary,
+        log_scale,
+        read_rate: quantize_rate_bps(disks.total_read_rate_bps, binary),
+        write_rate: quantize_rate_bps(disks.total_write_rate_bps, binary),
+        read_bar_pct: read_bar.clamp(0.0, 100.0).round() as u16,
+        write_bar_pct: write_bar.clamp(0.0, 100.0).round() as u16,
+        sess_w: quantize_usage_bytes(usage.session_disk_write, binary),
+        sess_r: quantize_usage_bytes(usage.session_disk_read, binary),
+        day_w: quantize_usage_bytes(usage.day_disk_write, binary),
+        day_r: quantize_usage_bytes(usage.day_disk_read, binary),
+        d7_w: quantize_usage_bytes(usage.disk_7d_write, binary),
+        d7_r: quantize_usage_bytes(usage.disk_7d_read, binary),
+        d30_w: quantize_usage_bytes(usage.disk_30d_write, binary),
+        d30_r: quantize_usage_bytes(usage.disk_30d_read, binary),
+        drive_count: count as u8,
+        drives: drives_arr,
+    }
+}
 
 pub struct DisksCardView {
     state: Rc<RefCell<AppState>>,
     bars: SmoothBarState,
     anim_running: bool,
+    last_sig: Option<DisksRenderSig>,
 }
 
 impl DisksCardView {
@@ -30,46 +114,98 @@ impl DisksCardView {
             state,
             bars: SmoothBarState::default(),
             anim_running: false,
+            last_sig: None,
         }
     }
 
-    pub fn on_telemetry_tick(&mut self, cx: &mut Context<Self>) {
-        let (animate, log_scale, max_bps, read_rate, write_rate, drive_targets) = {
+    fn read_targets(st: &AppState) -> (bool, bool, u64, f64, f64, Vec<(String, f32)>) {
+        let animate = st.cfg.ui_animations && !st.visualizer_hidden && !st.hud_covered_by_fullscreen;
+        let log_scale = st.cfg.disk_io_scale == DiskIoScale::Log;
+        let max_bps = st.cfg.disk_activity_max_bps;
+        let targets: Vec<(String, f32)> = st
+            .cfg
+            .disk_drives
+            .iter()
+            .map(|letter| {
+                let needle = format!("{}:", letter.to_ascii_uppercase());
+                let pct = st
+                    .disks
+                    .drives
+                    .iter()
+                    .find(|d| d.letter.eq_ignore_ascii_case(&needle))
+                    .filter(|d| d.total_bytes > 0)
+                    .map(|d| {
+                        let used = d.total_bytes.saturating_sub(d.free_bytes);
+                        (used as f64 / d.total_bytes as f64 * 100.0) as f32
+                    })
+                    .unwrap_or(0.0);
+                (format!("drive-{needle}"), pct)
+            })
+            .collect();
+        (
+            animate,
+            log_scale,
+            max_bps,
+            st.disks.total_read_rate_bps,
+            st.disks.total_write_rate_bps,
+            targets,
+        )
+    }
+
+    pub fn refresh_after_uncover(&mut self, cx: &mut Context<Self>) {
+        let (log_scale, max_bps, read_rate, write_rate, drive_targets, sig) = {
             let st = self.state.borrow();
             if !st.is_card_visible(CardId::Disks) {
                 return;
             }
-            let animate = st.cfg.ui_animations && !st.visualizer_hidden;
-            let log_scale = st.cfg.disk_io_scale == DiskIoScale::Log;
-            let max_bps = st.cfg.disk_activity_max_bps;
-            let targets: Vec<(String, f32)> = st
-                .cfg
-                .disk_drives
-                .iter()
-                .map(|letter| {
-                    let needle = format!("{}:", letter.to_ascii_uppercase());
-                    let pct = st
-                        .disks
-                        .drives
-                        .iter()
-                        .find(|d| d.letter.eq_ignore_ascii_case(&needle))
-                        .filter(|d| d.total_bytes > 0)
-                        .map(|d| {
-                            let used = d.total_bytes.saturating_sub(d.free_bytes);
-                            (used as f64 / d.total_bytes as f64 * 100.0) as f32
-                        })
-                        .unwrap_or(0.0);
-                    (format!("drive-{needle}"), pct)
-                })
-                .collect();
-            (
-                animate,
+            let (_, log_scale, max_bps, read_rate, write_rate, targets) = Self::read_targets(&st);
+            let sig = compute_disks_render_sig(
+                &st.cfg.disk_drives,
+                &st.disks,
+                &st.usage,
+                st.cfg.disk_binary_units,
                 log_scale,
                 max_bps,
-                st.disks.total_read_rate_bps,
-                st.disks.total_write_rate_bps,
-                targets,
-            )
+            );
+            (log_scale, max_bps, read_rate, write_rate, targets, sig)
+        };
+        let now = Instant::now();
+        self.bars
+            .set_target("read", disk_io_bar_pct(read_rate, log_scale, max_bps), false, now);
+        self.bars
+            .set_target("write", disk_io_bar_pct(write_rate, log_scale, max_bps), false, now);
+        for (key, pct) in drive_targets {
+            self.bars.set_target(&key, pct, false, now);
+        }
+        self.bars.snap_all();
+        self.last_sig = Some(sig);
+        cx.notify();
+    }
+
+    pub fn on_telemetry_tick(&mut self, cx: &mut Context<Self>) {
+        let (next_sig, unchanged) = {
+            let st = self.state.borrow();
+            if !st.is_card_visible(CardId::Disks) || st.hud_covered_by_fullscreen {
+                return;
+            }
+            let sig = compute_disks_render_sig(
+                &st.cfg.disk_drives,
+                &st.disks,
+                &st.usage,
+                st.cfg.disk_binary_units,
+                st.cfg.disk_io_scale == DiskIoScale::Log,
+                st.cfg.disk_activity_max_bps,
+            );
+            (sig, self.last_sig.as_ref() == Some(&sig) && !self.anim_running)
+        };
+        if unchanged {
+            return;
+        }
+        self.last_sig = Some(next_sig);
+
+        let (animate, log_scale, max_bps, read_rate, write_rate, drive_targets) = {
+            let st = self.state.borrow();
+            Self::read_targets(&st)
         };
         let now = Instant::now();
         let mut started = false;
@@ -93,6 +229,11 @@ impl DisksCardView {
                         .timer(Duration::from_millis(16))
                         .await;
                     let keep_going = this.update(cx, |view, cx| {
+                        if view.state.borrow().hud_covered_by_fullscreen {
+                            view.bars.snap_all();
+                            view.anim_running = false;
+                            return false;
+                        }
                         let still = view.bars.tick(Instant::now());
                         if !still {
                             view.anim_running = false;
@@ -714,5 +855,37 @@ impl Render for DisksCardView {
                             }),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slate_core::DiskDriveSnapshot;
+
+    #[test]
+    fn disks_render_sig_ignores_sub_display_jitter_and_detects_real_changes() {
+        let configured = vec!["C".to_string()];
+        let mut disks = DiskIoSnapshot {
+            drives: vec![DiskDriveSnapshot {
+                letter: "C:".to_string(),
+                free_bytes: 200 * 1_073_741_824,
+                total_bytes: 500 * 1_073_741_824,
+                ..Default::default()
+            }],
+            total_read_rate_bps: 0.0,
+            total_write_rate_bps: 0.0,
+        };
+        let usage = UsageSnapshot::default();
+        let s1 = compute_disks_render_sig(&configured, &disks, &usage, true, true, 500_000_000);
+
+        // Tiny sub-0.1 KB/s noise that still displays 0.0 KB/s keeps signature identical when bar matches.
+        let s2 = compute_disks_render_sig(&configured, &disks, &usage, true, true, 500_000_000);
+        assert_eq!(s1, s2);
+
+        // Real read throughput changes the signature.
+        disks.total_read_rate_bps = 5_000_000.0;
+        let s3 = compute_disks_render_sig(&configured, &disks, &usage, true, true, 500_000_000);
+        assert_ne!(s1, s3);
     }
 }

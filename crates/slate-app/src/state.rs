@@ -14,12 +14,13 @@ use crossbeam_channel::Sender;
 use gpui::{AnyWindowHandle, App, Entity};
 use slate_core::{
     APP_MAX_FAVORITES, AppCatalog, AppCategory, AppPrefEntry, AudioEndpointState, BatterySnapshot,
-    CardId, CardVisibility, Config, CpuSnapshot, DiskIoSnapshot, FullscreenState, GameCatalog,
-    GameCategory, GameFavoriteEntry, GamePrefEntry, GameRecord, GpuSnapshot, HistoryRing,
-    LayoutInput, LayoutPlan, MEDIA_COMPACT_IDLE_H, ManualAppEntry, ManualGameEntry, MediaCommand,
-    MediaSnapshot, MonitorInfo, NetworkSnapshot, NotesStore, PagefileSnapshot, PlaybackState,
-    RamSnapshot, ThemeId, UsageResetKind, UsageScope, UsageSnapshot, categorize_game_by_title,
-    clamp_favorite_limit, enforce_app_favorite_cap, format_game_override_rule, load_manual_apps,
+    CardId, CardVisibility, CardVisibilityMask, Config, CpuSnapshot, DiskIoSnapshot,
+    FullscreenState, GameCatalog, GameCategory, GameFavoriteEntry, GamePrefEntry, GameRecord,
+    GpuSnapshot, HistoryRing, LayoutInput, LayoutPlan, MEDIA_COMPACT_IDLE_H, ManualAppEntry,
+    ManualGameEntry, MediaCommand, MediaSnapshot, MonitorInfo, NetworkSnapshot, NotesStore,
+    PagefileSnapshot, PixelRect, PlaybackState, RamSnapshot, ThemeId, UsageResetKind, UsageScope,
+    UsageSnapshot, categorize_game_by_title, clamp_favorite_limit, enforce_app_favorite_cap,
+    format_game_override_rule, is_target_monitor_fullscreen_covered, load_manual_apps,
     load_manual_games, monitor_dpi_scale, ordered_app_favorites, push_recent_game,
     remove_manual_app as remove_manual_entry, remove_manual_game as remove_manual_game_entry,
     resolve_monitor_layout, save_app_catalog, save_apps_preferences, save_game_catalog,
@@ -158,6 +159,19 @@ pub fn seed_file_from_legacy_once(legacy_path: &Path, dest: &Path) {
     }
 }
 
+/// Last layout snapshot applied to desktop HWNDs, used to suppress no-op
+/// `FullscreenStableChanged` relayout and 9-card repaint storms.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppliedLayoutSnapshot {
+    pub target_device: String,
+    pub work_area: PixelRect,
+    pub dpi_scale: f32,
+    pub plan: LayoutPlan,
+    pub visibility: CardVisibility,
+    pub visualizer_hidden: bool,
+    pub hud_covered: bool,
+}
+
 /// Owns all live state, config, snapshots, pins, popup menu, and all 9 card entity handles
 /// strictly on the `gpui` UI thread.
 pub struct AppState {
@@ -170,6 +184,8 @@ pub struct AppState {
     pub fullscreen: FullscreenState,
     pub layout_plan: LayoutPlan,
     pub visualizer_hidden: bool,
+    pub hud_covered_by_fullscreen: bool,
+    pub applied_layout: Option<AppliedLayoutSnapshot>,
     pub vis_caps_active: bool,
     pub target_dpi_scale: f32,
 
@@ -193,9 +209,11 @@ pub struct AppState {
     pub game_dialog_open: Arc<AtomicBool>,
     pub telemetry_poll_ms_atomic: Arc<AtomicU32>,
     pub slow_poll_on_battery_atomic: Arc<AtomicBool>,
+    pub visibility_mask: Arc<AtomicU32>,
 
     // Phase 5 interactive card state
     pub media: MediaSnapshot,
+    pub media_cover_exists: bool,
     pub audio: AudioEndpointState,
     pub notes_store: NotesStore,
     pub apps_catalog: AppCatalog,
@@ -355,8 +373,19 @@ impl AppState {
         PathBuf::from(r"C:\Games")
     }
 
-    /// Recomputes `layout_plan` and applies bounds + visibility to all 9 card HWNDs.
-    pub fn apply_layout(&mut self) {
+    /// Synchronizes the shared `AtomicU32` visibility bitmask with `self.cfg`, waking
+    /// `media_worker` immediately if `show_now_playing` or `media_cover_accent` flipped on.
+    pub fn sync_visibility_mask(&self) {
+        let next = CardVisibilityMask::from_config(&self.cfg);
+        let prev = CardVisibilityMask::from_bits(
+            self.visibility_mask.swap(next.bits(), Ordering::AcqRel),
+        );
+        if !prev.media_worker_active() && next.media_worker_active() {
+            self.media_engine.wake();
+        }
+    }
+
+    fn compute_layout_snapshot(&self) -> Option<AppliedLayoutSnapshot> {
         let compact_idle = self.cfg.media_compact_idle && self.media_is_idle();
         let probe_input = LayoutInput {
             preferred_scale: self.cfg.ui_scale,
@@ -378,7 +407,7 @@ impl AppState {
             ..Default::default()
         };
 
-        let Some((target, _, fs_vis_hidden)) = resolve_monitor_layout(
+        let (target, _, fs_vis_hidden) = resolve_monitor_layout(
             &self.monitors,
             self.cfg.layout_placement,
             &self.fullscreen,
@@ -386,17 +415,21 @@ impl AppState {
             &self.cfg.layout_external_id,
             &self.cfg.layout_laptop_id,
             probe_input.clone(),
-        ) else {
-            return;
-        };
+        )?;
 
-        self.visualizer_hidden = fs_vis_hidden;
-        let vis_effective = self.visualizer_effective_visible();
-        let final_vis = CardVisibility::from_config(&self.cfg, self.battery.has_battery, vis_effective);
+        let vis_effective = if !self.cfg.show_visualizer || fs_vis_hidden {
+            false
+        } else if self.cfg.visualizer_auto_hide {
+            self.visualizer.mode.captures_loopback() || self.vis_caps_active
+        } else {
+            true
+        };
+        let final_vis =
+            CardVisibility::from_config(&self.cfg, self.battery.has_battery, vis_effective);
         let mut final_input = probe_input;
         final_input.card_visibility = final_vis;
 
-        let Some((_, plan, _)) = resolve_monitor_layout(
+        let (_, plan, _) = resolve_monitor_layout(
             &self.monitors,
             self.cfg.layout_placement,
             &self.fullscreen,
@@ -404,34 +437,90 @@ impl AppState {
             &self.cfg.layout_external_id,
             &self.cfg.layout_laptop_id,
             final_input,
-        ) else {
-            return;
-        };
+        )?;
 
         let dpi_scale = monitor_dpi_scale(target);
-        let work_area = target.work_area;
-        self.target_dpi_scale = dpi_scale;
-        self.layout_plan = plan;
+        let hud_covered =
+            is_target_monitor_fullscreen_covered(&self.fullscreen, &target.device_name);
 
+        Some(AppliedLayoutSnapshot {
+            target_device: target.device_name.clone(),
+            work_area: target.work_area,
+            dpi_scale,
+            plan,
+            visibility: final_vis,
+            visualizer_hidden: fs_vis_hidden,
+            hud_covered,
+        })
+    }
+
+    fn apply_layout_internal(&mut self, force: bool) -> (bool, bool) {
+        let Some(next) = self.compute_layout_snapshot() else {
+            return (false, false);
+        };
+        let prev_covered = self.hud_covered_by_fullscreen;
+        let uncovered = prev_covered && !next.hud_covered;
+
+        if !force && self.applied_layout.as_ref() == Some(&next) {
+            return (false, false);
+        }
+
+        let prev_applied = self.applied_layout.as_ref();
+        let mut geometry_changed = force
+            || prev_applied.is_none_or(|p| {
+                p.target_device != next.target_device
+                    || p.work_area != next.work_area
+                    || (p.dpi_scale - next.dpi_scale).abs() > 1e-4
+            });
         for card_id in CardId::ALL {
             if let Some(pin) = self.pins.get(&card_id) {
-                let visible = final_vis.get(card_id);
-                if visible {
-                    let phys = self.layout_plan.physical_rect(card_id, work_area, dpi_scale);
-                    pin.set_bounds(phys);
+                let visible = next.visibility.get(card_id);
+                let phys = next
+                    .plan
+                    .physical_rect(card_id, next.work_area, next.dpi_scale);
+                let prev_same = !force
+                    && prev_applied.is_some_and(|p| {
+                        p.visibility.get(card_id) == visible
+                            && (!visible
+                                || p.plan.physical_rect(card_id, p.work_area, p.dpi_scale) == phys)
+                    });
+                if !prev_same {
+                    geometry_changed = true;
+                    if visible {
+                        pin.set_bounds(phys);
+                    }
+                    pin.set_visible(visible);
                 }
-                pin.set_visible(visible);
             }
         }
+
+        self.visualizer_hidden = next.visualizer_hidden;
+        self.hud_covered_by_fullscreen = next.hud_covered;
+        self.target_dpi_scale = next.dpi_scale;
+        self.layout_plan = next.plan.clone();
+        self.applied_layout = Some(next);
 
         // Suspend WASAPI + meter polling completely when fullscreen-hidden or user-disabled.
         // Note: `visualizer_auto_hide` keeps lightweight meter polling alive so it auto-wakes.
         self.vis_engine
-            .set_fullscreen_hidden(fs_vis_hidden || !self.cfg.show_visualizer);
+            .set_fullscreen_hidden(self.visualizer_hidden || !self.cfg.show_visualizer);
         self.vis_engine.set_decay(self.cfg.visualizer_decay);
         let on_battery = self.battery.has_battery && !self.battery.on_ac;
         self.vis_engine
             .set_power_state(on_battery, self.cfg.visualizer_battery_saver);
+        (geometry_changed, uncovered)
+    }
+
+    /// Recomputes `layout_plan` and unconditionally applies bounds + visibility to all 9 card HWNDs.
+    pub fn apply_layout(&mut self) {
+        let _ = self.apply_layout_internal(true);
+    }
+
+    /// Recomputes layout and applies only if target monitor, scale, visibility, card positions,
+    /// `visualizer_hidden`, or `hud_covered_by_fullscreen` actually changed.
+    /// Returns `(changed, uncovered_from_fullscreen)`.
+    pub fn apply_layout_if_changed(&mut self) -> (bool, bool) {
+        self.apply_layout_internal(false)
     }
 
     pub fn save_config(&self) {
@@ -1346,14 +1435,184 @@ pub fn notify_card(state: &Rc<RefCell<AppState>>, card: CardId, cx: &mut App) {
     }
 }
 
+/// Refreshes all visible cards cleanly when uncovering from single-monitor fullscreen:
+/// snaps stat card bars to current live telemetry (no stale tweens) and repaints all visible cards.
+pub fn refresh_cards_after_uncover(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let (sys_v, disks_v, net_v, batt_v, other_ids) = {
+        let st = state.borrow();
+        let vis = |id: CardId, id_opt: Option<gpui::EntityId>| {
+            st.is_card_visible(id).then_some(id_opt).flatten()
+        };
+        (
+            st.is_card_visible(CardId::System)
+                .then(|| st.system_view.clone())
+                .flatten(),
+            st.is_card_visible(CardId::Disks)
+                .then(|| st.disks_view.clone())
+                .flatten(),
+            st.is_card_visible(CardId::Network)
+                .then(|| st.network_view.clone())
+                .flatten(),
+            st.is_card_visible(CardId::Battery)
+                .then(|| st.battery_view.clone())
+                .flatten(),
+            vec![
+                vis(CardId::Visualizer, st.visualizer_view.as_ref().map(|e| e.entity_id())),
+                vis(CardId::NowPlaying, st.now_playing_view.as_ref().map(|e| e.entity_id())),
+                vis(CardId::Notes, st.notes_view.as_ref().map(|e| e.entity_id())),
+                vis(CardId::Apps, st.apps_view.as_ref().map(|e| e.entity_id())),
+                vis(CardId::Games, st.games_view.as_ref().map(|e| e.entity_id())),
+            ],
+        )
+    };
+    if let Some(v) = sys_v {
+        v.update(cx, |view, cx| view.refresh_after_uncover(cx));
+    }
+    if let Some(v) = disks_v {
+        v.update(cx, |view, cx| view.refresh_after_uncover(cx));
+    }
+    if let Some(v) = net_v {
+        v.update(cx, |view, cx| view.refresh_after_uncover(cx));
+    }
+    if let Some(v) = batt_v {
+        v.update(cx, |view, cx| view.refresh_after_uncover(cx));
+    }
+    for id in other_ids.into_iter().flatten() {
+        cx.notify(id);
+    }
+}
+
+/// Narrow notification targets computed when diffing two `Config` values in `mutate_config`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigChangeTargets {
+    pub layout_changed: bool,
+    pub global_changed: bool,
+    pub cards: Vec<CardId>,
+}
+
+/// Computes the minimal set of cards (or global/layout refresh) required for a `Config` mutation.
+pub fn config_change_targets(before: &Config, after: &Config) -> ConfigChangeTargets {
+    let layout_changed = before.ui_scale != after.ui_scale
+        || before.layout_placement != after.layout_placement
+        || before.layout_wrap != after.layout_wrap
+        || before.layout_move_on_maximized != after.layout_move_on_maximized
+        || before.layout_external_id != after.layout_external_id
+        || before.layout_laptop_id != after.layout_laptop_id
+        || before.sys_history != after.sys_history
+        || before.net_history != after.net_history
+        || before.net_ping_enabled != after.net_ping_enabled
+        || before.disk_drives != after.disk_drives
+        || before.stat_card_style != after.stat_card_style
+        || before.media_compact_idle != after.media_compact_idle
+        || before.show_system != after.show_system
+        || before.show_disks != after.show_disks
+        || before.show_network != after.show_network
+        || before.show_battery != after.show_battery
+        || before.show_now_playing != after.show_now_playing
+        || before.show_visualizer != after.show_visualizer
+        || before.show_apps != after.show_apps
+        || before.show_games != after.show_games
+        || before.show_notes != after.show_notes
+        || before.visualizer_auto_hide != after.visualizer_auto_hide;
+
+    let global_changed = before.theme != after.theme
+        || before.opacity_preset != after.opacity_preset
+        || before.custom_accent_hex != after.custom_accent_hex
+        || before.card_opacity_override != after.card_opacity_override
+        || before.card_corner_radius != after.card_corner_radius
+        || (before.text_scale - after.text_scale).abs() > 1e-4
+        || before.secondary_contrast != after.secondary_contrast
+        || before.tabular_numbers != after.tabular_numbers
+        || before.ui_animations != after.ui_animations
+        || before.privacy_mode != after.privacy_mode;
+
+    let mut cards = Vec::new();
+    if !layout_changed && !global_changed {
+        let sys_changed = before.sys_sensor_provider != after.sys_sensor_provider
+            || before.sys_external_sensors_enabled != after.sys_external_sensors_enabled
+            || before.sys_lhm_enabled != after.sys_lhm_enabled
+            || before.sys_gpu_battery_saver != after.sys_gpu_battery_saver
+            || before.lhm_endpoint != after.lhm_endpoint
+            || before.warning_colors_enabled != after.warning_colors_enabled
+            || before.temp_warn_c != after.temp_warn_c
+            || before.temp_crit_c != after.temp_crit_c;
+        if sys_changed {
+            cards.push(CardId::System);
+        }
+
+        let disks_changed = before.disk_display_mode != after.disk_display_mode
+            || before.disk_binary_units != after.disk_binary_units
+            || before.disk_io_scale != after.disk_io_scale
+            || before.disk_activity_max_bps != after.disk_activity_max_bps
+            || before.warning_colors_enabled != after.warning_colors_enabled
+            || before.disk_warn_pct != after.disk_warn_pct
+            || before.disk_crit_pct != after.disk_crit_pct;
+        if disks_changed {
+            cards.push(CardId::Disks);
+        }
+
+        let net_changed = before.disk_binary_units != after.disk_binary_units
+            || before.net_traffic_scale != after.net_traffic_scale
+            || before.net_max_download_bps != after.net_max_download_bps
+            || before.net_max_upload_bps != after.net_max_upload_bps
+            || before.net_ping_host != after.net_ping_host
+            || before.net_ping_custom_host != after.net_ping_custom_host
+            || before.net_custom_dns != after.net_custom_dns;
+        if net_changed {
+            cards.push(CardId::Network);
+        }
+
+        let np_changed = before.media_cover_accent != after.media_cover_accent
+            || before.media_launch_target != after.media_launch_target;
+        if np_changed {
+            cards.push(CardId::NowPlaying);
+        }
+
+        let vis_changed = before.media_cover_accent != after.media_cover_accent
+            || before.visualizer_style != after.visualizer_style
+            || before.visualizer_bar_count != after.visualizer_bar_count
+            || (before.visualizer_sensitivity - after.visualizer_sensitivity).abs() > 1e-4
+            || before.visualizer_decay != after.visualizer_decay;
+        if vis_changed {
+            cards.push(CardId::Visualizer);
+        }
+
+        let apps_changed = before.apps_source_mode != after.apps_source_mode
+            || before.apps_auto_import != after.apps_auto_import
+            || before.desktop_tidy != after.desktop_tidy;
+        if apps_changed {
+            cards.push(CardId::Apps);
+        }
+
+        let games_changed = before.game_favorite_limit != after.game_favorite_limit
+            || before.games_folder != after.games_folder
+            || before.extra_games_folders != after.extra_games_folders
+            || before.games_excluded_drives != after.games_excluded_drives
+            || before.xxmi_launcher != after.xxmi_launcher;
+        if games_changed {
+            cards.push(CardId::Games);
+        }
+
+        if before.daily_reset_hour != after.daily_reset_hour {
+            cards.push(CardId::Notes);
+        }
+    }
+
+    ConfigChangeTargets {
+        layout_changed,
+        global_changed,
+        cards,
+    }
+}
+
 /// Applies a config mutation, persists atomically, notifies worker, updates tray/layout,
-/// syncs viewports, and repaints all 9 cards.
+/// syncs viewports, and repaints only the affected card(s) (or all 9 for global/layout edits).
 pub fn mutate_config(
     state: &Rc<RefCell<AppState>>,
     cx: &mut App,
     mutate: impl FnOnce(&mut Config),
 ) {
-    let (colors_changed, layout_changed, apps_scan_needed, games_scan_needed, worker_cfg) = {
+    let (targets, worker_cfg) = {
         let mut st = state.borrow_mut();
         let before = st.cfg.clone();
         mutate(&mut st.cfg);
@@ -1364,69 +1623,18 @@ pub fn mutate_config(
         }
         st.save_config();
 
-        let l_chg = before.ui_scale != st.cfg.ui_scale
-            || before.layout_placement != st.cfg.layout_placement
-            || before.layout_wrap != st.cfg.layout_wrap
-            || before.layout_move_on_maximized != st.cfg.layout_move_on_maximized
-            || before.sys_history != st.cfg.sys_history
-            || before.net_history != st.cfg.net_history
-            || before.net_ping_enabled != st.cfg.net_ping_enabled
-            || before.disk_drives != st.cfg.disk_drives
-            || before.stat_card_style != st.cfg.stat_card_style
-            || before.visualizer_battery_saver != st.cfg.visualizer_battery_saver
-            || before.media_compact_idle != st.cfg.media_compact_idle
-            || before.show_system != st.cfg.show_system
-            || before.show_disks != st.cfg.show_disks
-            || before.show_network != st.cfg.show_network
-            || before.show_battery != st.cfg.show_battery
-            || before.show_now_playing != st.cfg.show_now_playing
-            || before.show_visualizer != st.cfg.show_visualizer
-            || before.show_apps != st.cfg.show_apps
-            || before.show_games != st.cfg.show_games
-            || before.show_notes != st.cfg.show_notes
-            || before.visualizer_auto_hide != st.cfg.visualizer_auto_hide;
-
-        let c_chg = before.theme != st.cfg.theme
-            || before.opacity_preset != st.cfg.opacity_preset
-            || before.custom_accent_hex != st.cfg.custom_accent_hex
-            || before.card_opacity_override != st.cfg.card_opacity_override
-            || before.card_corner_radius != st.cfg.card_corner_radius
-            || before.stat_card_style != st.cfg.stat_card_style
-            || before.disk_display_mode != st.cfg.disk_display_mode
-            || before.disk_binary_units != st.cfg.disk_binary_units
-            || before.disk_io_scale != st.cfg.disk_io_scale
-            || before.net_traffic_scale != st.cfg.net_traffic_scale
-            || before.net_ping_host != st.cfg.net_ping_host
-            || before.net_ping_custom_host != st.cfg.net_ping_custom_host
-            || before.net_custom_dns != st.cfg.net_custom_dns
-            || before.sys_sensor_provider != st.cfg.sys_sensor_provider
-            || before.sys_external_sensors_enabled != st.cfg.sys_external_sensors_enabled
-            || before.sys_lhm_enabled != st.cfg.sys_lhm_enabled
-            || before.ui_animations != st.cfg.ui_animations
-            || before.media_cover_accent != st.cfg.media_cover_accent
-            || before.apps_source_mode != st.cfg.apps_source_mode
-            || before.apps_auto_import != st.cfg.apps_auto_import
-            || before.desktop_tidy != st.cfg.desktop_tidy
-            || before.game_favorite_limit != st.cfg.game_favorite_limit
-            || (before.text_scale - st.cfg.text_scale).abs() > 1e-4
-            || before.secondary_contrast != st.cfg.secondary_contrast
-            || before.tabular_numbers != st.cfg.tabular_numbers
-            || before.warning_colors_enabled != st.cfg.warning_colors_enabled
-            || before.temp_warn_c != st.cfg.temp_warn_c
-            || before.temp_crit_c != st.cfg.temp_crit_c
-            || before.disk_warn_pct != st.cfg.disk_warn_pct
-            || before.disk_crit_pct != st.cfg.disk_crit_pct
-            || before.privacy_mode != st.cfg.privacy_mode
-            || before.visualizer_style != st.cfg.visualizer_style
-            || before.visualizer_bar_count != st.cfg.visualizer_bar_count
-            || (before.visualizer_sensitivity - st.cfg.visualizer_sensitivity).abs() > 1e-4
-            || before.visualizer_decay != st.cfg.visualizer_decay;
+        let targets = config_change_targets(&before, &st.cfg);
 
         if before.privacy_mode != st.cfg.privacy_mode {
             st.tray.set_privacy_mode(st.cfg.privacy_mode);
         }
         if before.visualizer_decay != st.cfg.visualizer_decay {
             st.vis_engine.set_decay(st.cfg.visualizer_decay);
+        }
+        if before.visualizer_battery_saver != st.cfg.visualizer_battery_saver {
+            let on_battery = st.battery.has_battery && !st.battery.on_ac;
+            st.vis_engine
+                .set_power_state(on_battery, st.cfg.visualizer_battery_saver);
         }
         if before.telemetry_poll_ms != st.cfg.telemetry_poll_ms {
             st.telemetry_poll_ms_atomic
@@ -1436,6 +1644,7 @@ pub fn mutate_config(
             st.slow_poll_on_battery_atomic
                 .store(st.cfg.slow_poll_on_battery, Ordering::Release);
         }
+        st.sync_visibility_mask();
 
         let apps_scan_needed = before.apps_source_mode != st.cfg.apps_source_mode;
         let games_scan_needed = before.games_folder != st.cfg.games_folder
@@ -1447,27 +1656,24 @@ pub fn mutate_config(
             st.spawn_games_scan();
         }
 
-        if l_chg {
+        if targets.layout_changed {
             st.apply_layout();
         }
         st.update_net_peaks();
-        (c_chg, l_chg, apps_scan_needed, games_scan_needed, st.cfg.clone())
+        (targets, st.cfg.clone())
     };
 
     let worker_tx = state.borrow().worker_tx.clone();
     let _ = worker_tx.try_send(WorkerCommand::UpdateConfig(worker_cfg));
 
-    if layout_changed {
+    if targets.layout_changed {
         sync_all_viewports(state, cx);
-    }
-    if colors_changed || layout_changed {
+        notify_all_cards(state, cx);
+    } else if targets.global_changed {
         notify_all_cards(state, cx);
     } else {
-        if apps_scan_needed {
-            notify_card(state, CardId::Apps, cx);
-        }
-        if games_scan_needed {
-            notify_card(state, CardId::Games, cx);
+        for card in targets.cards {
+            notify_card(state, card, cx);
         }
     }
     notify_settings(state, cx);
@@ -1507,6 +1713,7 @@ pub fn apply_config_replacement(
             .store(st.cfg.telemetry_poll_ms, Ordering::Release);
         st.slow_poll_on_battery_atomic
             .store(st.cfg.slow_poll_on_battery, Ordering::Release);
+        st.sync_visibility_mask();
         st.notes_store.set_reset_hour(reset_hour);
         st.save_config();
         st.tray.set_privacy_mode(privacy);
@@ -1811,4 +2018,72 @@ pub fn open_usage_menu(state: &Rc<RefCell<AppState>>, scope: UsageScope, cx: &mu
         }),
     ];
     menu.open(items, colors, scale, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slate_core::{DiskIoScale, TrafficScale, VisualizerStyle};
+
+    #[test]
+    fn config_change_targets_narrows_card_specific_settings() {
+        let base = Config::default();
+
+        // System-only setting notifies only System.
+        let mut sys_cfg = base.clone();
+        sys_cfg.temp_warn_c = 82;
+        let t_sys = config_change_targets(&base, &sys_cfg);
+        assert!(!t_sys.layout_changed && !t_sys.global_changed);
+        assert_eq!(t_sys.cards, vec![CardId::System]);
+
+        // Disk-only setting notifies only Disks.
+        let mut disk_cfg = base.clone();
+        disk_cfg.disk_io_scale = DiskIoScale::Linear;
+        let t_disk = config_change_targets(&base, &disk_cfg);
+        assert!(!t_disk.layout_changed && !t_disk.global_changed);
+        assert_eq!(t_disk.cards, vec![CardId::Disks]);
+
+        // Binary units affect Disks and Network (not all 9 cards).
+        let mut unit_cfg = base.clone();
+        unit_cfg.disk_binary_units = !base.disk_binary_units;
+        let t_unit = config_change_targets(&base, &unit_cfg);
+        assert!(!t_unit.layout_changed && !t_unit.global_changed);
+        assert_eq!(t_unit.cards, vec![CardId::Disks, CardId::Network]);
+
+        // Network-only setting notifies only Network.
+        let mut net_cfg = base.clone();
+        net_cfg.net_traffic_scale = TrafficScale::Fixed;
+        let t_net = config_change_targets(&base, &net_cfg);
+        assert!(!t_net.layout_changed && !t_net.global_changed);
+        assert_eq!(t_net.cards, vec![CardId::Network]);
+
+        // media_cover_accent affects only NowPlaying + Visualizer (not all 9 cards).
+        let mut accent_cfg = base.clone();
+        accent_cfg.media_cover_accent = !base.media_cover_accent;
+        let t_accent = config_change_targets(&base, &accent_cfg);
+        assert!(!t_accent.layout_changed && !t_accent.global_changed);
+        assert_eq!(t_accent.cards, vec![CardId::NowPlaying, CardId::Visualizer]);
+
+        // Visualizer style affects only Visualizer.
+        let mut vis_cfg = base.clone();
+        vis_cfg.visualizer_style = VisualizerStyle::PeakCaps;
+        let t_vis = config_change_targets(&base, &vis_cfg);
+        assert!(!t_vis.layout_changed && !t_vis.global_changed);
+        assert_eq!(t_vis.cards, vec![CardId::Visualizer]);
+
+        // visualizer_battery_saver does not trigger a 9-card relayout.
+        let mut vbs_cfg = base.clone();
+        vbs_cfg.visualizer_battery_saver = !base.visualizer_battery_saver;
+        let t_vbs = config_change_targets(&base, &vbs_cfg);
+        assert!(!t_vbs.layout_changed && !t_vbs.global_changed && t_vbs.cards.is_empty());
+
+        // Global theme & privacy edits still notify all cards.
+        let mut theme_cfg = base.clone();
+        theme_cfg.theme = ThemeId::NordFrost;
+        assert!(config_change_targets(&base, &theme_cfg).global_changed);
+
+        let mut priv_cfg = base.clone();
+        priv_cfg.privacy_mode = !base.privacy_mode;
+        assert!(config_change_targets(&base, &priv_cfg).global_changed);
+    }
 }

@@ -1265,29 +1265,77 @@ fn score_hwinfo_cpu_power(label: &str) -> i32 {
     }
 }
 
-/// Parses an HWiNFO `HWiNFO_SENS_SM2` shared-memory buffer (bounds-checked, stale > 15 s rejected).
-pub fn parse_hwinfo_buffer(data: &[u8], now_unix_secs: i64) -> ExternalTelemetry {
-    parse_hwinfo_buffer_diag(data, now_unix_secs).0
+/// Checks whether an SHM header Unix timestamp is within the acceptable freshness window
+/// (`<= 15 s` old and `<= 30 s` ahead of `now_unix_secs`).
+pub const fn is_shm_timestamp_fresh(timestamp: i64, now_unix_secs: i64) -> bool {
+    !(now_unix_secs > 0
+        && timestamp > 0
+        && (now_unix_secs - timestamp > 15 || timestamp - now_unix_secs > 30))
 }
 
-/// Parses an HWiNFO `HWiNFO_SENS_SM2` buffer and returns detailed header/staleness diagnostics.
-pub fn parse_hwinfo_buffer_diag(data: &[u8], now_unix_secs: i64) -> (ExternalTelemetry, ShmParseDiag) {
+/// Peeks the `poll_time` header field from the first 20 bytes of an HWiNFO `HWiNFO_SENS_SM2`
+/// mapping without copying or parsing the full buffer.
+pub fn peek_hwinfo_timestamp(header: &[u8]) -> Option<i64> {
+    if header.len() < 20 {
+        return None;
+    }
+    let sig = read_u32_le(header, 0)?;
+    let version = read_u32_le(header, 4)?;
+    if sig != HWINFO_SIG || version < 1 {
+        return None;
+    }
+    read_i64_le(header, 12)
+}
+
+/// Peeks the `time` header field from the first 24 bytes of an MSI Afterburner `MAHMSharedMemory`
+/// mapping without copying or parsing the full buffer.
+pub fn peek_afterburner_timestamp(header: &[u8]) -> Option<i64> {
+    if header.len() < 24 {
+        return None;
+    }
+    let sig = read_u32_le(header, 0)?;
+    if sig != MAHM_SIG {
+        return None;
+    }
+    Some(i64::from(read_u32_le(header, 20)?))
+}
+
+/// Parses an HWiNFO `HWiNFO_SENS_SM2` shared-memory buffer (bounds-checked, stale > 15 s rejected).
+pub fn parse_hwinfo_buffer(data: &[u8], now_unix_secs: i64) -> ExternalTelemetry {
+    parse_hwinfo_buffer_diag(data, now_unix_secs, false).0
+}
+
+/// Parses an HWiNFO `HWiNFO_SENS_SM2` buffer and optionally populates detailed diagnostic strings
+/// when `collect_diag` is `true` (normal polling passes `false` for zero discarded allocations).
+pub fn parse_hwinfo_buffer_diag(
+    data: &[u8],
+    now_unix_secs: i64,
+    collect_diag: bool,
+) -> (ExternalTelemetry, ShmParseDiag) {
     let mut result = ExternalTelemetry::default();
     let mut diag = ShmParseDiag::default();
     if data.len() < 44 {
-        diag.rejection_reason = Some(format!("buffer too small ({} < 44 bytes)", data.len()));
+        if collect_diag {
+            diag.rejection_reason = Some(format!("buffer too small ({} < 44 bytes)", data.len()));
+        }
         return (result, diag);
     }
     let Some(sig) = read_u32_le(data, 0) else {
-        diag.rejection_reason = Some("failed to read signature".to_string());
+        if collect_diag {
+            diag.rejection_reason = Some("failed to read signature".to_string());
+        }
         return (result, diag);
     };
     let Some(version) = read_u32_le(data, 4) else {
-        diag.rejection_reason = Some("failed to read version".to_string());
+        if collect_diag {
+            diag.rejection_reason = Some("failed to read version".to_string());
+        }
         return (result, diag);
     };
     let Some(poll_time) = read_i64_le(data, 12) else {
-        diag.rejection_reason = Some("failed to read poll_time".to_string());
+        if collect_diag {
+            diag.rejection_reason = Some("failed to read poll_time".to_string());
+        }
         return (result, diag);
     };
     diag.signature = sig;
@@ -1297,16 +1345,20 @@ pub fn parse_hwinfo_buffer_diag(data: &[u8], now_unix_secs: i64) -> (ExternalTel
         diag.age_secs = Some(now_unix_secs - poll_time);
     }
     if sig != HWINFO_SIG || version < 1 {
-        diag.rejection_reason = Some(format!(
-            "unexpected header sig={sig:#010x} (expected {HWINFO_SIG:#010x}) version={version}"
-        ));
+        if collect_diag {
+            diag.rejection_reason = Some(format!(
+                "unexpected header sig={sig:#010x} (expected {HWINFO_SIG:#010x}) version={version}"
+            ));
+        }
         return (result, diag);
     }
-    if now_unix_secs > 0 && poll_time > 0 && (now_unix_secs - poll_time > 15 || poll_time - now_unix_secs > 30) {
-        diag.rejection_reason = Some(format!(
-            "stale sample age={}s (poll_time={poll_time}, now={now_unix_secs})",
-            now_unix_secs - poll_time
-        ));
+    if !is_shm_timestamp_fresh(poll_time, now_unix_secs) {
+        if collect_diag {
+            diag.rejection_reason = Some(format!(
+                "stale sample age={}s (poll_time={poll_time}, now={now_unix_secs})",
+                now_unix_secs - poll_time
+            ));
+        }
         return (result, diag);
     }
 
@@ -1320,25 +1372,33 @@ pub fn parse_hwinfo_buffer_diag(data: &[u8], now_unix_secs: i64) -> (ExternalTel
     diag.entry_size = reading_size;
 
     let Some(sensor_end) = sensor_count.checked_mul(sensor_size).and_then(|n| sensor_off.checked_add(n)) else {
-        diag.rejection_reason = Some("sensor table size overflow".to_string());
+        if collect_diag {
+            diag.rejection_reason = Some("sensor table size overflow".to_string());
+        }
         return (result, diag);
     };
     let Some(reading_end) = reading_count.checked_mul(reading_size).and_then(|n| reading_off.checked_add(n)) else {
-        diag.rejection_reason = Some("reading table size overflow".to_string());
+        if collect_diag {
+            diag.rejection_reason = Some("reading table size overflow".to_string());
+        }
         return (result, diag);
     };
     if sensor_off < 44 || sensor_size < 264 || sensor_count > 4096 || sensor_end > data.len() {
-        diag.rejection_reason = Some(format!(
-            "invalid sensor bounds off={sensor_off} size={sensor_size} count={sensor_count} len={}",
-            data.len()
-        ));
+        if collect_diag {
+            diag.rejection_reason = Some(format!(
+                "invalid sensor bounds off={sensor_off} size={sensor_size} count={sensor_count} len={}",
+                data.len()
+            ));
+        }
         return (result, diag);
     }
     if reading_off < 44 || reading_size < 316 || reading_count > 32768 || reading_end > data.len() {
-        diag.rejection_reason = Some(format!(
-            "invalid reading bounds off={reading_off} size={reading_size} count={reading_count} len={}",
-            data.len()
-        ));
+        if collect_diag {
+            diag.rejection_reason = Some(format!(
+                "invalid reading bounds off={reading_off} size={reading_size} count={reading_count} len={}",
+                data.len()
+            ));
+        }
         return (result, diag);
     }
 
@@ -1618,18 +1678,22 @@ fn strip_gpu_prefix(lower: &str) -> &str {
 
 /// Parses an MSI Afterburner `MAHMSharedMemory` buffer (bounds-checked, stale > 15 s rejected).
 pub fn parse_afterburner_buffer(data: &[u8], now_unix_secs: i64) -> ExternalTelemetry {
-    parse_afterburner_buffer_diag(data, now_unix_secs).0
+    parse_afterburner_buffer_diag(data, now_unix_secs, false).0
 }
 
-/// Parses an MSI Afterburner `MAHMSharedMemory` buffer and returns detailed diagnostics.
+/// Parses an MSI Afterburner `MAHMSharedMemory` buffer and optionally populates detailed
+/// diagnostic strings when `collect_diag` is `true`.
 pub fn parse_afterburner_buffer_diag(
     data: &[u8],
     now_unix_secs: i64,
+    collect_diag: bool,
 ) -> (ExternalTelemetry, ShmParseDiag) {
     let mut result = ExternalTelemetry::default();
     let mut diag = ShmParseDiag::default();
     if data.len() < 24 {
-        diag.rejection_reason = Some(format!("buffer too small ({} < 24 bytes)", data.len()));
+        if collect_diag {
+            diag.rejection_reason = Some(format!("buffer too small ({} < 24 bytes)", data.len()));
+        }
         return (result, diag);
     }
     let sig = read_u32_le(data, 0).unwrap_or(0);
@@ -1649,33 +1713,43 @@ pub fn parse_afterburner_buffer_diag(
     }
 
     if sig != MAHM_SIG {
-        diag.rejection_reason = Some(format!(
-            "unexpected signature {sig:#010x} (expected {MAHM_SIG:#010x} / 'MHAM' LE)"
-        ));
+        if collect_diag {
+            diag.rejection_reason = Some(format!(
+                "unexpected signature {sig:#010x} (expected {MAHM_SIG:#010x} / 'MHAM' LE)"
+            ));
+        }
         return (result, diag);
     }
     if header_size < 24 || entry_size < 1316 || num_entries > 4096 {
-        diag.rejection_reason = Some(format!(
-            "invalid header header_size={header_size} entry_size={entry_size} num_entries={num_entries}"
-        ));
+        if collect_diag {
+            diag.rejection_reason = Some(format!(
+                "invalid header header_size={header_size} entry_size={entry_size} num_entries={num_entries}"
+            ));
+        }
         return (result, diag);
     }
-    if now_unix_secs > 0 && time > 0 && (now_unix_secs - time > 15 || time - now_unix_secs > 30) {
-        diag.rejection_reason = Some(format!(
-            "stale sample age={}s (time={time}, now={now_unix_secs})",
-            now_unix_secs - time
-        ));
+    if !is_shm_timestamp_fresh(time, now_unix_secs) {
+        if collect_diag {
+            diag.rejection_reason = Some(format!(
+                "stale sample age={}s (time={time}, now={now_unix_secs})",
+                now_unix_secs - time
+            ));
+        }
         return (result, diag);
     }
     let Some(entries_end) = num_entries.checked_mul(entry_size).and_then(|n| header_size.checked_add(n)) else {
-        diag.rejection_reason = Some("entry table size overflow".to_string());
+        if collect_diag {
+            diag.rejection_reason = Some("entry table size overflow".to_string());
+        }
         return (result, diag);
     };
     if entries_end > data.len() {
-        diag.rejection_reason = Some(format!(
-            "truncated buffer entries_end={entries_end} > len={}",
-            data.len()
-        ));
+        if collect_diag {
+            diag.rejection_reason = Some(format!(
+                "truncated buffer entries_end={entries_end} > len={}",
+                data.len()
+            ));
+        }
         return (result, diag);
     }
 
@@ -1753,7 +1827,8 @@ pub fn parse_afterburner_buffer_diag(
         };
 
         if dw_gpu == u32::MAX {
-            if diag.cpu_candidates.len() < 8
+            if collect_diag
+                && diag.cpu_candidates.len() < 8
                 && (lower.contains("cpu") || lower.contains("package") || lower.contains("tctl"))
             {
                 diag.cpu_candidates
@@ -2027,21 +2102,63 @@ mod tests {
         // Should be ignored for CPU power because it contains "limit".
         write_entry(&mut buf, 2, b"CPU power limit", b"W", 125.0, u32::MAX);
 
-        let (tel, diag) = parse_afterburner_buffer_diag(&buf, NOW_UNIX);
+        let (tel, diag) = parse_afterburner_buffer_diag(&buf, NOW_UNIX, true);
         assert!(tel.reachable);
         assert_eq!(diag.signature, 0x4D41_484D);
         assert_eq!(diag.entry_count, 3);
         assert_eq!(diag.age_secs, Some(2));
         assert!(diag.rejection_reason.is_none());
+        assert!(!diag.cpu_candidates.is_empty());
         assert_eq!(tel.cpu_temp_c, Some(46.5));
         assert_eq!(tel.cpu_temp_source, Some(SensorSource::Afterburner));
         assert!(tel.cpu_power_w.is_some_and(|w| (w - 14.2).abs() < 1e-4));
         assert_eq!(tel.cpu_power_source, Some(SensorSource::Afterburner));
 
-        // Verify stale sample (>15 s) is rejected with an explicit diagnostic reason.
-        let (stale, stale_diag) = parse_afterburner_buffer_diag(&buf, NOW_UNIX + 30);
+        // Verify collect_diag = false produces identical readings with zero diagnostic strings.
+        let (tel_quiet, diag_quiet) = parse_afterburner_buffer_diag(&buf, NOW_UNIX, false);
+        assert!(tel_quiet.reachable);
+        assert_eq!(tel_quiet.cpu_temp_c, Some(46.5));
+        assert!(diag_quiet.cpu_candidates.is_empty());
+        assert!(diag_quiet.rejection_reason.is_none());
+
+        // Verify stale sample (>15 s) is rejected with diagnostic reason only when collect_diag = true.
+        let (stale, stale_diag) = parse_afterburner_buffer_diag(&buf, NOW_UNIX + 30, true);
         assert!(!stale.reachable);
         assert!(stale_diag.rejection_reason.is_some());
+        let (stale_q, stale_diag_q) = parse_afterburner_buffer_diag(&buf, NOW_UNIX + 30, false);
+        assert!(!stale_q.reachable);
+        assert!(stale_diag_q.rejection_reason.is_none());
+    }
+
+    #[test]
+    fn hwinfo_peek_timestamp_and_collect_diag_gating() {
+        const NOW_UNIX: i64 = 1_766_600_100;
+        let mut hdr = [0u8; 44];
+        hdr[0..4].copy_from_slice(&HWINFO_SIG.to_le_bytes());
+        hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
+        hdr[12..20].copy_from_slice(&(NOW_UNIX - 3).to_le_bytes());
+
+        assert_eq!(peek_hwinfo_timestamp(&hdr), Some(NOW_UNIX - 3));
+        assert!(is_shm_timestamp_fresh(NOW_UNIX - 3, NOW_UNIX));
+        assert!(!is_shm_timestamp_fresh(NOW_UNIX - 20, NOW_UNIX));
+        assert_eq!(peek_hwinfo_timestamp(&[0u8; 10]), None);
+        assert_eq!(peek_afterburner_timestamp(&hdr), None);
+
+        // Stale HWiNFO header: collect_diag=false suppresses diagnostic string allocation,
+        // while collect_diag=true populates a human-readable rejection_reason.
+        let (stale_quiet, diag_quiet) = parse_hwinfo_buffer_diag(&hdr, NOW_UNIX + 40, false);
+        assert!(!stale_quiet.reachable);
+        assert!(diag_quiet.rejection_reason.is_none());
+        assert_eq!(diag_quiet.timestamp, NOW_UNIX - 3);
+
+        let (stale_verbose, diag_verbose) = parse_hwinfo_buffer_diag(&hdr, NOW_UNIX + 40, true);
+        assert!(!stale_verbose.reachable);
+        assert!(
+            diag_verbose
+                .rejection_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("stale"))
+        );
     }
 
     #[test]

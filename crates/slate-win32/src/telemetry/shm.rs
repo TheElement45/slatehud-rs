@@ -3,7 +3,8 @@
 use std::time::{Duration, Instant};
 
 use slate_core::{
-    ExternalTelemetry, ShmParseDiag, parse_afterburner_buffer_diag, parse_hwinfo_buffer_diag,
+    ExternalTelemetry, ShmParseDiag, is_shm_timestamp_fresh, parse_afterburner_buffer_diag,
+    parse_hwinfo_buffer_diag, peek_afterburner_timestamp, peek_hwinfo_timestamp,
 };
 use windows::Win32::System::Memory::{
     FILE_MAP_READ, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
@@ -14,6 +15,7 @@ use windows::core::HSTRING;
 use crate::OwnedHandle;
 
 const MAX_SHM_BYTES: usize = 4 * 1024 * 1024; // 4 MiB hard cap
+const HEADER_PEEK_BYTES: usize = 24;
 const RETRY_INTERVAL: Duration = Duration::from_secs(15);
 
 const HWINFO_NAMES: &[&str] = &[
@@ -32,30 +34,40 @@ struct MappedView {
 }
 
 impl MappedView {
-    fn open_any(names: &[&'static str]) -> Result<Self, String> {
-        let mut errors = Vec::with_capacity(names.len());
+    fn open_any(names: &[&'static str], collect_diag: bool) -> Result<Self, String> {
+        let mut errors = if collect_diag {
+            Vec::with_capacity(names.len())
+        } else {
+            Vec::new()
+        };
         for &name in names {
             let name_w = HSTRING::from(name);
             // SAFETY: read-only mapping (`FILE_MAP_READ`) wrapped immediately in `OwnedHandle`.
             let handle = match unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, &name_w) } {
                 Ok(h) => h,
                 Err(err) => {
-                    errors.push(format!("{name}: {err}"));
+                    if collect_diag {
+                        errors.push(format!("{name}: {err}"));
+                    }
                     continue;
                 }
             };
             let map_handle = OwnedHandle(handle);
             if !map_handle.is_valid() {
-                errors.push(format!("{name}: invalid handle"));
+                if collect_diag {
+                    errors.push(format!("{name}: invalid handle"));
+                }
                 continue;
             }
             // SAFETY: mapping read-only view of valid section handle.
             let view = unsafe { MapViewOfFile(map_handle.0, FILE_MAP_READ, 0, 0, 0) };
             if view.Value.is_null() {
-                errors.push(format!(
-                    "{name}: MapViewOfFile failed ({})",
-                    std::io::Error::last_os_error()
-                ));
+                if collect_diag {
+                    errors.push(format!(
+                        "{name}: MapViewOfFile failed ({})",
+                        std::io::Error::last_os_error()
+                    ));
+                }
                 continue;
             }
             let mut mbi = MEMORY_BASIC_INFORMATION::default();
@@ -68,10 +80,12 @@ impl MappedView {
                 )
             };
             if queried == 0 || mbi.RegionSize == 0 {
-                errors.push(format!(
-                    "{name}: VirtualQuery failed ({})",
-                    std::io::Error::last_os_error()
-                ));
+                if collect_diag {
+                    errors.push(format!(
+                        "{name}: VirtualQuery failed ({})",
+                        std::io::Error::last_os_error()
+                    ));
+                }
                 unsafe {
                     let _ = UnmapViewOfFile(view);
                 }
@@ -84,7 +98,23 @@ impl MappedView {
                 _map_handle: map_handle,
             });
         }
-        Err(errors.join("; "))
+        Err(if collect_diag {
+            errors.join("; ")
+        } else {
+            String::new()
+        })
+    }
+
+    fn peek_header(&self, out: &mut [u8; HEADER_PEEK_BYTES]) -> usize {
+        let len = out.len().min(self.region_size);
+        if len == 0 {
+            return 0;
+        }
+        // SAFETY: `self.view.Value` is readable for at least `self.region_size` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.view.Value.cast::<u8>(), out.as_mut_ptr(), len);
+        }
+        len
     }
 
     fn copy_capped(&self, needed: usize, out: &mut Vec<u8>) -> bool {
@@ -110,6 +140,48 @@ impl Drop for MappedView {
     }
 }
 
+/// Pure timestamp-aware SHM read cache shared by live `MappedView` reads and unit tests.
+#[derive(Default)]
+struct ShmTimestampCache {
+    last_timestamp: Option<i64>,
+    last_reading: Option<ExternalTelemetry>,
+}
+
+impl ShmTimestampCache {
+    fn clear(&mut self) {
+        self.last_timestamp = None;
+        self.last_reading = None;
+    }
+
+    /// Checks `header` before copying/parsing the full mapping. Returns `Some(cached)` when the
+    /// header timestamp is non-zero, unchanged, and still fresh (`<= 15 s` old).
+    fn try_hit(
+        &self,
+        header: &[u8],
+        now_unix: i64,
+        peek_ts: impl FnOnce(&[u8]) -> Option<i64>,
+    ) -> Option<(ExternalTelemetry, i64)> {
+        let ts = peek_ts(header)?;
+        if ts > 0
+            && self.last_timestamp == Some(ts)
+            && is_shm_timestamp_fresh(ts, now_unix)
+            && let Some(ref reading) = self.last_reading
+        {
+            return Some((reading.clone(), ts));
+        }
+        None
+    }
+
+    fn store(&mut self, timestamp: i64, reading: &ExternalTelemetry) {
+        if timestamp > 0 && reading.reachable {
+            self.last_timestamp = Some(timestamp);
+            self.last_reading = Some(reading.clone());
+        } else {
+            self.clear();
+        }
+    }
+}
+
 struct CachedShm {
     label: &'static str,
     names: &'static [&'static str],
@@ -117,6 +189,7 @@ struct CachedShm {
     next_retry: Option<Instant>,
     last_open_error: String,
     scratch: Vec<u8>,
+    cache: ShmTimestampCache,
 }
 
 impl CachedShm {
@@ -128,40 +201,50 @@ impl CachedShm {
             next_retry: None,
             last_open_error: String::new(),
             scratch: Vec::new(),
+            cache: ShmTimestampCache::default(),
         }
     }
 
     fn read(
         &mut self,
         now: Instant,
-        parse: impl FnOnce(&[u8]) -> (ExternalTelemetry, ShmParseDiag),
+        now_unix: i64,
+        collect_diag: bool,
+        peek_ts: impl FnOnce(&[u8]) -> Option<i64>,
+        parse: impl FnOnce(&[u8], bool) -> (ExternalTelemetry, ShmParseDiag),
     ) -> (ExternalTelemetry, String) {
         if self.mapping.is_none() {
             if let Some(retry_at) = self.next_retry
                 && now < retry_at
             {
-                let rem = retry_at.saturating_duration_since(now).as_secs();
-                return (
-                    ExternalTelemetry::default(),
+                let status = if collect_diag {
+                    let rem = retry_at.saturating_duration_since(now).as_secs();
                     format!(
                         "{}: unavailable (backoff {rem}s; last: {})",
                         self.label, self.last_open_error
-                    ),
-                );
+                    )
+                } else {
+                    String::new()
+                };
+                return (ExternalTelemetry::default(), status);
             }
-            match MappedView::open_any(self.names) {
+            match MappedView::open_any(self.names, collect_diag) {
                 Ok(m) => {
                     self.mapping = Some(m);
                     self.next_retry = None;
                     self.last_open_error.clear();
+                    self.cache.clear();
                 }
                 Err(err) => {
                     self.last_open_error = err;
                     self.next_retry = Some(now + RETRY_INTERVAL);
-                    return (
-                        ExternalTelemetry::default(),
-                        format!("{}: open failed [{}]", self.label, self.last_open_error),
-                    );
+                    self.cache.clear();
+                    let status = if collect_diag {
+                        format!("{}: open failed [{}]", self.label, self.last_open_error)
+                    } else {
+                        String::new()
+                    };
+                    return (ExternalTelemetry::default(), status);
                 }
             }
         }
@@ -169,34 +252,71 @@ impl CachedShm {
         let Some(map) = self.mapping.as_ref() else {
             return (
                 ExternalTelemetry::default(),
-                format!("{}: unavailable", self.label),
+                if collect_diag {
+                    format!("{}: unavailable", self.label)
+                } else {
+                    String::new()
+                },
             );
         };
         let mapped_name = map.name;
         let region_size = map.region_size;
-        if !map.copy_capped(MAX_SHM_BYTES, &mut self.scratch) {
-            self.mapping = None;
-            self.next_retry = Some(now + RETRY_INTERVAL);
-            self.last_open_error = format!("{mapped_name}: empty mapped region ({region_size} B)");
-            return (
-                ExternalTelemetry::default(),
-                format!("{}: {}", self.label, self.last_open_error),
-            );
+
+        // Fast-path: peek only the 24-byte header directly in the mapped view before copying up
+        // to 4 MiB; if the producer timestamp is unchanged and still fresh, skip copy & parse.
+        let mut hdr = [0u8; HEADER_PEEK_BYTES];
+        let hdr_len = map.peek_header(&mut hdr);
+        if let Some((cached, ts)) = self.cache.try_hit(&hdr[..hdr_len], now_unix, peek_ts) {
+            let status = if collect_diag {
+                let age_text = if now_unix > 0 {
+                    format!("{}s", now_unix - ts)
+                } else {
+                    "n/a".to_string()
+                };
+                format!("{}: cached {mapped_name} (ts={ts} age={age_text})", self.label)
+            } else {
+                String::new()
+            };
+            return (cached, status);
         }
 
-        let (parsed, diag) = parse(&self.scratch);
-        let status = if !parsed.reachable {
-            let reason = diag
-                .rejection_reason
-                .unwrap_or_else(|| "invalid/unreachable buffer".to_string());
-            self.last_open_error = format!("{mapped_name}: rejected ({reason})");
+        if !map.copy_capped(MAX_SHM_BYTES, &mut self.scratch) {
             self.mapping = None;
+            self.cache.clear();
             self.next_retry = Some(now + RETRY_INTERVAL);
-            format!(
-                "{}: opened {mapped_name} ({region_size} B) REJECTED: {reason}",
-                self.label
-            )
-        } else {
+            if collect_diag {
+                self.last_open_error =
+                    format!("{mapped_name}: empty mapped region ({region_size} B)");
+                return (
+                    ExternalTelemetry::default(),
+                    format!("{}: {}", self.label, self.last_open_error),
+                );
+            }
+            return (ExternalTelemetry::default(), String::new());
+        }
+
+        let (parsed, diag) = parse(&self.scratch, collect_diag);
+        if !parsed.reachable {
+            self.mapping = None;
+            self.cache.clear();
+            self.next_retry = Some(now + RETRY_INTERVAL);
+            if collect_diag {
+                let reason = diag
+                    .rejection_reason
+                    .unwrap_or_else(|| "invalid/unreachable buffer".to_string());
+                self.last_open_error = format!("{mapped_name}: rejected ({reason})");
+                let status = format!(
+                    "{}: opened {mapped_name} ({region_size} B) REJECTED: {reason}",
+                    self.label
+                );
+                return (parsed, status);
+            }
+            return (parsed, String::new());
+        }
+
+        self.cache.store(diag.timestamp, &parsed);
+
+        let status = if collect_diag {
             let age_text = diag
                 .age_secs
                 .map(|a| format!("{a}s"))
@@ -227,6 +347,8 @@ impl CachedShm {
                 "{}: opened {mapped_name} (sig={:#010x} ver={:#010x} entries={} entry_size={} age={age_text}) -> matched CPU temp={temp_text} power={pwr_text} GPU={gpu_text}{extra}",
                 self.label, diag.signature, diag.version, diag.entry_count, diag.entry_size
             )
+        } else {
+            String::new()
         };
 
         (parsed, status)
@@ -246,17 +368,102 @@ impl SharedMemorySensors {
         }
     }
 
-    pub(crate) fn read_hwinfo(&mut self, now: Instant, now_unix: i64) -> (ExternalTelemetry, String) {
-        self.hwinfo
-            .read(now, |buf| parse_hwinfo_buffer_diag(buf, now_unix))
+    pub(crate) fn read_hwinfo(
+        &mut self,
+        now: Instant,
+        now_unix: i64,
+        collect_diag: bool,
+    ) -> (ExternalTelemetry, String) {
+        self.hwinfo.read(
+            now,
+            now_unix,
+            collect_diag,
+            peek_hwinfo_timestamp,
+            |buf, diag| parse_hwinfo_buffer_diag(buf, now_unix, diag),
+        )
     }
 
     pub(crate) fn read_afterburner(
         &mut self,
         now: Instant,
         now_unix: i64,
+        collect_diag: bool,
     ) -> (ExternalTelemetry, String) {
-        self.afterburner
-            .read(now, |buf| parse_afterburner_buffer_diag(buf, now_unix))
+        self.afterburner.read(
+            now,
+            now_unix,
+            collect_diag,
+            peek_afterburner_timestamp,
+            |buf, diag| parse_afterburner_buffer_diag(buf, now_unix, diag),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_mahm_buf(timestamp: u32, cpu_temp: f32) -> Vec<u8> {
+        const HEADER_SIZE: usize = 32;
+        const ENTRY_SIZE: usize = 1324;
+        let mut buf = vec![0u8; HEADER_SIZE + ENTRY_SIZE];
+        buf[0..4].copy_from_slice(&0x4D41_484Du32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        buf[8..12].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
+        buf[12..16].copy_from_slice(&1u32.to_le_bytes());
+        buf[16..20].copy_from_slice(&(ENTRY_SIZE as u32).to_le_bytes());
+        buf[20..24].copy_from_slice(&timestamp.to_le_bytes());
+        let base = HEADER_SIZE;
+        buf[base..base + 15].copy_from_slice(b"CPU temperature");
+        buf[base + 260..base + 261].copy_from_slice(b"C");
+        buf[base + 1300..base + 1304].copy_from_slice(&cpu_temp.to_le_bytes());
+        buf[base + 1316..base + 1320].copy_from_slice(&u32::MAX.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn shm_timestamp_cache_skips_reparse_until_timestamp_advances_or_expires() {
+        const T0: i64 = 1_766_600_000;
+        let mut cache = ShmTimestampCache::default();
+        let mut parse_calls = 0usize;
+
+        fn read_once(
+            cache: &mut ShmTimestampCache,
+            parse_calls: &mut usize,
+            buf: &[u8],
+            now_unix: i64,
+        ) -> ExternalTelemetry {
+            if let Some((cached, _)) =
+                cache.try_hit(&buf[..24], now_unix, peek_afterburner_timestamp)
+            {
+                return cached;
+            }
+            *parse_calls += 1;
+            let (parsed, diag) = parse_afterburner_buffer_diag(buf, now_unix, false);
+            cache.store(diag.timestamp, &parsed);
+            parsed
+        }
+
+        let buf_t0 = sample_mahm_buf((T0 - 1) as u32, 51.0);
+        let r1 = read_once(&mut cache, &mut parse_calls, &buf_t0, T0);
+        assert!(r1.reachable);
+        assert_eq!(r1.cpu_temp_c, Some(51.0));
+        assert_eq!(parse_calls, 1);
+
+        // Same timestamp & still fresh -> cache hit, zero re-parse.
+        let r2 = read_once(&mut cache, &mut parse_calls, &buf_t0, T0 + 2);
+        assert_eq!(r2.cpu_temp_c, Some(51.0));
+        assert_eq!(parse_calls, 1);
+
+        // Producer updates timestamp -> cache miss, re-parses new reading.
+        let buf_t1 = sample_mahm_buf((T0 + 3) as u32, 57.5);
+        let r3 = read_once(&mut cache, &mut parse_calls, &buf_t1, T0 + 4);
+        assert_eq!(r3.cpu_temp_c, Some(57.5));
+        assert_eq!(parse_calls, 2);
+
+        // Unchanged timestamp becomes stale (> 15 s) -> bypasses cache and rejects cleanly.
+        let r_stale = read_once(&mut cache, &mut parse_calls, &buf_t1, T0 + 25);
+        assert!(!r_stale.reachable);
+        assert_eq!(parse_calls, 3);
     }
 }

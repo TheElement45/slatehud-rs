@@ -456,8 +456,8 @@ fn is_games_folder_platform(plat: &PlatformEntry) -> bool {
         || plat.title.to_ascii_lowercase().contains("games folder")
 }
 
-fn game_icon(
-    path: Option<PathBuf>,
+fn game_icon_verified(
+    verified_path: Option<PathBuf>,
     label: &str,
     size_px: f32,
     colors: ThemeColors,
@@ -493,7 +493,7 @@ fn game_icon(
         .flex()
         .items_center()
         .justify_center()
-        .child(match path.filter(|p| p.is_file()) {
+        .child(match verified_path {
             Some(p) => img(p)
                 .size_full()
                 .object_fit(ObjectFit::Contain)
@@ -501,6 +501,16 @@ fn game_icon(
                 .into_any_element(),
             None => fallback(),
         })
+}
+
+fn game_icon(
+    path: Option<PathBuf>,
+    label: &str,
+    size_px: f32,
+    colors: ThemeColors,
+    scale: f32,
+) -> impl IntoElement {
+    game_icon_verified(path.filter(|p| p.is_file()), label, size_px, colors, scale)
 }
 
 fn platform_button(
@@ -512,8 +522,8 @@ fn platform_button(
     let launch_path = plat.path.clone();
     let title = plat.title.clone();
     let available = plat.available;
-
     let is_folder = is_games_folder_platform(plat);
+    let verified_icon = plat.icon_path.as_ref().filter(|p| p.is_file()).cloned();
 
     div()
         .id(("game-plat", idx))
@@ -548,8 +558,8 @@ fn platform_button(
                 let _ = launch_app_or_uri(&launch_path, None, None);
             }
         })
-        .child(if plat.icon_path.as_ref().is_some_and(|p| p.is_file()) {
-            game_icon(plat.icon_path.clone(), &title, 22.0, colors, scale).into_any_element()
+        .child(if verified_icon.is_some() {
+            game_icon_verified(verified_icon, &title, 22.0, colors, scale).into_any_element()
         } else if is_folder {
             div()
                 .font_family(FONT_ICON)
@@ -562,7 +572,7 @@ fn platform_button(
                 .child("\u{E8B7}")
                 .into_any_element()
         } else {
-            game_icon(None, &title, 22.0, colors, scale).into_any_element()
+            game_icon_verified(None, &title, 22.0, colors, scale).into_any_element()
         })
 }
 

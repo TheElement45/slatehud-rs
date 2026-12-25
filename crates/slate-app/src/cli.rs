@@ -12,9 +12,9 @@ use slate_core::{
 };
 use slate_win32::{
     AppScanOptions, AudioController, BatteryMonitor, GameScanOptions, MediaEngine, NetworkMonitor,
-    TelemetryEngine, VisualizerEngine, apply_dns_command, install_start_menu_shortcut,
-    read_legacy_scan_settings, remove_start_menu_shortcut, scan_apps, scan_games,
-    system_boot_unix_secs, telemetry::disk_raw_map,
+    TelemetryEngine, TelemetryPollOptions, VisualizerEngine, apply_dns_command,
+    install_start_menu_shortcut, read_legacy_scan_settings, remove_start_menu_shortcut, scan_apps,
+    scan_games, system_boot_unix_secs, telemetry::disk_raw_map,
 };
 
 pub enum CliAction {
@@ -268,7 +268,11 @@ pub fn run_dump_telemetry(
 
     // Prime CPU/disk/network baselines so tick 1 already prints realistic rates.
     let init_batt = battery_mon.poll();
-    let _ = engine.poll(&cfg, init_batt.has_battery && !init_batt.on_ac);
+    let _ = engine.poll_with_options(
+        &cfg,
+        init_batt.has_battery && !init_batt.on_ac,
+        TelemetryPollOptions::all(false),
+    );
     let _ = net_mon.poll(&cfg, false);
     thread::sleep(Duration::from_secs(1));
 
@@ -282,7 +286,11 @@ pub fn run_dump_telemetry(
 
         let batt = battery_mon.poll();
         let on_battery = batt.has_battery && !batt.on_ac;
-        let reading = engine.poll(&cfg, on_battery);
+        let reading = engine.poll_with_options(
+            &cfg,
+            on_battery,
+            TelemetryPollOptions::all(debug_sensors),
+        );
         let (net, net_raw) = net_mon.poll(&cfg, tick == 1);
         let disk_raw = disk_raw_map(&reading.disks.drives);
         let u = usage.step(now_unix, boot_unix, &local_now, &disk_raw, &net_raw, 1.0);

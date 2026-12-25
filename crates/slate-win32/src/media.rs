@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,15 +15,15 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use image::imageops::FilterType;
 use sha2::{Digest as _, Sha256};
 use slate_core::{
-    ARTWORK_HTTP_TIMEOUT_MS, ARTWORK_MAX_REDIRECTS, CoverSchedule, MAX_HTTP_ARTWORK_BYTES,
-    MAX_SESSION_LIST_ENTRIES, MAX_SMTC_THUMBNAIL_BYTES, MediaCommand, MediaControlsCaps,
-    MediaSessionInfo, MediaSnapshot, PLAYER_POSITION_LEAD_MS, PLAYER_TIMELINE_THROTTLE_MS,
-    PlaybackState, PlayerPreference, RepeatMode, build_itunes_queries, calculate_seek_ticks,
-    candidate_process_names, choose_session_index, clean_media_text, cover_filename,
-    extract_dominant_accent_rgba, friendly_player_name, gc_cover_cache, interpolate_position_ms,
-    is_browser_player, is_high_res_square, is_music_app, is_safe_uwp_aumid,
-    match_itunes_artwork_url, percent_encode_query, score_focus_window, sniff_image_format,
-    write_bytes_atomic,
+    ARTWORK_HTTP_TIMEOUT_MS, ARTWORK_MAX_REDIRECTS, CardVisibilityMask, CoverSchedule,
+    MAX_HTTP_ARTWORK_BYTES, MAX_SESSION_LIST_ENTRIES, MAX_SMTC_THUMBNAIL_BYTES, MediaCommand,
+    MediaControlsCaps, MediaSessionInfo, MediaSnapshot, PLAYER_POSITION_LEAD_MS,
+    PLAYER_TIMELINE_THROTTLE_MS, PlaybackState, PlayerPreference, RepeatMode, build_itunes_queries,
+    calculate_seek_ticks, candidate_process_names, choose_session_index, clean_media_text,
+    cover_filename, extract_dominant_accent_rgba, friendly_player_name, gc_cover_cache,
+    interpolate_position_ms, is_browser_player, is_high_res_square, is_music_app,
+    is_safe_uwp_aumid, match_itunes_artwork_url, percent_encode_query, score_focus_window,
+    sniff_image_format, write_bytes_atomic,
 };
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
@@ -102,6 +102,17 @@ impl WakeSignal {
         let (mut guard, _) = self
             .cond
             .wait_timeout_while(guard, timeout, |flag| !*flag)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = false;
+        self.follow_up.swap(false, Ordering::AcqRel)
+    }
+
+    /// Parks indefinitely until explicitly signaled (0 wakeups/sec when media card + accent are off).
+    fn wait_parked(&self) -> bool {
+        let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .cond
+            .wait_while(guard, |flag| !*flag)
             .unwrap_or_else(|e| e.into_inner());
         *guard = false;
         self.follow_up.swap(false, Ordering::AcqRel)
@@ -354,19 +365,42 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Sniffs magic bytes (PNG/JPEG/WebP), atomically writes cover with its true extension,
 /// and extracts 12-bin HSL dominant color + high-res square flag.
+/// Returns `(path, accent, high_res, wrote_new_file)`.
 fn publish_and_analyze_cover(
     cover_dir: &Path,
     bytes: &[u8],
     hash_hex: &str,
     check_high_res: bool,
-) -> Option<(PathBuf, Option<[u8; 3]>, bool)> {
+) -> Option<(PathBuf, Option<[u8; 3]>, bool, bool)> {
     let fmt = sniff_image_format(bytes)?;
     let path = cover_dir.join(cover_filename(hash_hex, fmt));
-    if !path.exists() && write_bytes_atomic(&path, bytes).is_err() {
-        return None;
+    let mut wrote_new = false;
+    if !path.exists() {
+        if write_bytes_atomic(&path, bytes).is_err() {
+            return None;
+        }
+        wrote_new = true;
     }
     let (accent, high_res) = analyze_cover_bytes(bytes, check_high_res);
-    Some((path, accent, high_res))
+    Some((path, accent, high_res, wrote_new))
+}
+
+fn cover_dir_has_any_cover(dir: &Path) -> bool {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return false;
+    };
+    read_dir.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| {
+                let lower = name.to_ascii_lowercase();
+                lower.starts_with("cover_")
+                    && (lower.ends_with(".png")
+                        || lower.ends_with(".jpg")
+                        || lower.ends_with(".webp"))
+            })
+    })
 }
 
 fn analyze_cover_bytes(bytes: &[u8], check_high_res: bool) -> (Option<[u8; 3]>, bool) {
@@ -462,6 +496,7 @@ fn spawn_online_artwork_lookup(
     cover_dir: PathBuf,
     artwork: Arc<Mutex<ArtworkState>>,
     wake: Arc<WakeSignal>,
+    cover_written_since_gc: Arc<AtomicBool>,
 ) {
     let cancel = Arc::new(AtomicBool::new(false));
     {
@@ -486,10 +521,14 @@ fn spawn_online_artwork_lookup(
                 }
             }
             let hash = sha256_hex(&bytes);
-            let Some((path, accent, _)) = publish_and_analyze_cover(&cover_dir, &bytes, &hash, false)
+            let Some((path, accent, _, wrote_new)) =
+                publish_and_analyze_cover(&cover_dir, &bytes, &hash, false)
             else {
                 return;
             };
+            if wrote_new {
+                cover_written_since_gc.store(true, Ordering::Release);
+            }
             let committed = {
                 let mut guard = artwork.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.generation != request_gen || guard.last_track_key != track_key {
@@ -815,6 +854,13 @@ pub struct MediaEngine {
 
 impl MediaEngine {
     pub fn start(cache_dir: PathBuf) -> Self {
+        Self::start_with_visibility(
+            cache_dir,
+            Arc::new(AtomicU32::new(CardVisibilityMask::ALL_ACTIVE)),
+        )
+    }
+
+    pub fn start_with_visibility(cache_dir: PathBuf, visibility: Arc<AtomicU32>) -> Self {
         let (cmd_tx, cmd_rx) = bounded::<WorkerCmd>(32);
         let (events_tx, events_rx) = bounded::<MediaSnapshot>(32);
         let wake = Arc::new(WakeSignal::new());
@@ -825,7 +871,7 @@ impl MediaEngine {
         let thread = thread::Builder::new()
             .name("slate-winrt-smtc".to_string())
             .spawn(move || {
-                media_worker(cache_dir, cmd_rx, w_wake, events_tx, w_snap);
+                media_worker(cache_dir, cmd_rx, w_wake, events_tx, w_snap, visibility);
             })
             .expect("failed to spawn slate-winrt-smtc thread");
 
@@ -851,6 +897,11 @@ impl MediaEngine {
 
     pub fn send_command(&self, cmd: MediaCommand) {
         let _ = self.cmd_tx.try_send(WorkerCmd::Command(cmd));
+        self.wake.signal(true);
+    }
+
+    /// Wakes `media_worker` immediately (e.g. when `show_now_playing` or `media_cover_accent` turns on).
+    pub fn wake(&self) {
         self.wake.signal(true);
     }
 }
@@ -1054,6 +1105,7 @@ fn build_snapshot(
     artwork_version: &Arc<AtomicU64>,
     cover_dir: &Path,
     wake: &Arc<WakeSignal>,
+    cover_written_since_gc: &Arc<AtomicBool>,
     clock_start: Instant,
 ) -> Result<MediaSnapshot> {
     let (selected, all_infos, _) = select_best_session(mgr, pref);
@@ -1270,9 +1322,12 @@ fn build_snapshot(
             };
             if !is_stale
                 && !unchanged_valid
-                && let Some((path, accent, high_res)) =
+                && let Some((path, accent, high_res, wrote_new)) =
                     publish_and_analyze_cover(cover_dir, bytes, &hash, is_browser)
             {
+                if wrote_new {
+                    cover_written_since_gc.store(true, Ordering::Release);
+                }
                 published = Some((path, accent, high_res, hash));
             }
         }
@@ -1334,6 +1389,7 @@ fn build_snapshot(
             cover_dir.to_path_buf(),
             Arc::clone(artwork),
             Arc::clone(wake),
+            Arc::clone(cover_written_since_gc),
         );
     }
 
@@ -1370,6 +1426,7 @@ fn media_worker(
     wake: Arc<WakeSignal>,
     events_tx: Sender<MediaSnapshot>,
     shared: Arc<Mutex<MediaSnapshot>>,
+    visibility: Arc<AtomicU32>,
 ) {
     // `_ro` declared first so it drops LAST after every WinRT object and event guard.
     let _ro = RoInitGuard::init_mta();
@@ -1380,8 +1437,9 @@ fn media_worker(
     let mut pref = read_player_pref(&cache_dir);
     let artwork = Arc::new(Mutex::new(ArtworkState::default()));
     let artwork_version = Arc::new(AtomicU64::new(0));
+    let cover_written_since_gc = Arc::new(AtomicBool::new(cover_dir_has_any_cover(&cover_dir)));
     let clock_start = Instant::now();
-    let mut next_gc = Instant::now();
+    let mut next_gc = Instant::now() + COVER_GC_INTERVAL;
 
     let mut mgr_guard: Option<ManagerEventGuard> = None;
     let mut session_guard: Option<SessionEventGuard> = None;
@@ -1416,6 +1474,20 @@ fn media_worker(
         if shutdown {
             break;
         }
+
+        // Park with 0 wakeups/sec when both `NowPlaying` card and `media_cover_accent` are off.
+        let media_active =
+            CardVisibilityMask::from_bits(visibility.load(Ordering::Acquire)).media_worker_active();
+        if !media_active {
+            artwork.lock().unwrap_or_else(|e| e.into_inner()).cancel_online();
+            session_guard = None;
+            mgr_guard = None;
+            follow_up = false;
+            state_poll_retries = 0;
+            let _ = wake.wait_parked();
+            continue;
+        }
+
         if cmd_requested_state_poll {
             state_poll_retries = 4;
         }
@@ -1436,6 +1508,7 @@ fn media_worker(
                 &artwork_version,
                 &cover_dir,
                 &wake,
+                &cover_written_since_gc,
                 clock_start,
             ) {
                 Ok(s) => s,
@@ -1455,6 +1528,7 @@ fn media_worker(
 
         let is_playing = snap.state == PlaybackState::Playing;
         let missing_duration = is_playing && snap.duration_ms == 0;
+        let session_count = snap.session_count;
         let cur_shuf_rep = (snap.shuffle, snap.repeat);
         if state_poll_retries > 0 {
             if prev_shuf_rep.is_some_and(|prev| prev != cur_shuf_rep) {
@@ -1472,12 +1546,14 @@ fn media_worker(
 
         if Instant::now() >= next_gc {
             next_gc = Instant::now() + COVER_GC_INTERVAL;
-            let active = artwork
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .active_cover_path
-                .clone();
-            let _ = gc_cover_cache(&cover_dir, active.as_deref(), SystemTime::now());
+            if cover_written_since_gc.swap(false, Ordering::AcqRel) {
+                let active = artwork
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active_cover_path
+                    .clone();
+                let _ = gc_cover_cache(&cover_dir, active.as_deref(), SystemTime::now());
+            }
         }
 
         let delay = if state_poll_retries > 0 {
@@ -1488,6 +1564,9 @@ fn media_worker(
             Duration::from_millis(500)
         } else if is_playing {
             Duration::from_millis(1000)
+        } else if session_count == 0 {
+            // Rely on `SessionsChanged` / `CurrentSessionChanged` callbacks for instant wake.
+            Duration::from_secs(10)
         } else {
             Duration::from_millis(2000)
         };

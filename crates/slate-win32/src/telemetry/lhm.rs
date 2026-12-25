@@ -23,49 +23,70 @@ impl LhmHttpClient {
         }
     }
 
-    pub(crate) fn poll(&mut self, endpoint: &str, now: Instant) -> (ExternalTelemetry, String) {
+    pub(crate) fn poll(
+        &mut self,
+        endpoint: &str,
+        now: Instant,
+        collect_diag: bool,
+    ) -> (ExternalTelemetry, String) {
         if !is_loopback_endpoint(endpoint) {
-            return (
-                ExternalTelemetry::default(),
-                format!("LHM: skipped (non-loopback endpoint '{endpoint}')"),
-            );
+            let status = if collect_diag {
+                format!("LHM: skipped (non-loopback endpoint '{endpoint}')")
+            } else {
+                String::new()
+            };
+            return (ExternalTelemetry::default(), status);
         }
         if let Some(t) = self.next_retry
             && now < t
         {
-            let rem = t.saturating_duration_since(now).as_secs();
-            return (
-                ExternalTelemetry::default(),
-                format!("LHM: backoff {rem}s (last: {})", self.last_error),
-            );
+            let status = if collect_diag {
+                let rem = t.saturating_duration_since(now).as_secs();
+                format!("LHM: backoff {rem}s (last: {})", self.last_error)
+            } else {
+                String::new()
+            };
+            return (ExternalTelemetry::default(), status);
         }
         match http_get_bytes(endpoint, LHM_TIMEOUT_MS, LHM_MAX_BYTES) {
             Ok(bytes) => {
                 let samples = parse_lhm_json(&bytes);
                 let tel = select_lhm_telemetry(&samples);
                 if !tel.reachable {
-                    self.last_error = format!("parsed {} samples, no usable sensors", samples.len());
                     self.next_retry = Some(now + RETRY_INTERVAL);
-                    (tel, format!("LHM: {}", self.last_error))
+                    let status = if collect_diag {
+                        self.last_error =
+                            format!("parsed {} samples, no usable sensors", samples.len());
+                        format!("LHM: {}", self.last_error)
+                    } else {
+                        String::new()
+                    };
+                    (tel, status)
                 } else {
                     self.next_retry = None;
                     self.last_error.clear();
-                    let status = format!(
-                        "LHM: ok ({} samples) -> CPU temp={:?} power={:?}",
-                        samples.len(),
-                        tel.cpu_temp_c,
-                        tel.cpu_power_w
-                    );
+                    let status = if collect_diag {
+                        format!(
+                            "LHM: ok ({} samples) -> CPU temp={:?} power={:?}",
+                            samples.len(),
+                            tel.cpu_temp_c,
+                            tel.cpu_power_w
+                        )
+                    } else {
+                        String::new()
+                    };
                     (tel, status)
                 }
             }
             Err(err) => {
-                self.last_error = err.to_string();
                 self.next_retry = Some(now + RETRY_INTERVAL);
-                (
-                    ExternalTelemetry::default(),
-                    format!("LHM: unreachable ({})", self.last_error),
-                )
+                let status = if collect_diag {
+                    self.last_error = err.to_string();
+                    format!("LHM: unreachable ({})", self.last_error)
+                } else {
+                    String::new()
+                };
+                (ExternalTelemetry::default(), status)
             }
         }
     }
