@@ -28,7 +28,9 @@ use windows::Win32::System::Registry::{
     HKEY, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
     RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
-use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+use windows::Win32::UI::Shell::PropertiesSystem::{
+    GPS_DEFAULT, IPropertyStore, SHGetPropertyStoreFromParsingName,
+};
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_PublicDesktop, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
     SLGP_RAWPATH, ShellLink,
@@ -41,6 +43,12 @@ use crate::{ComInitGuard, OwnedCoTaskMem, pwstr_to_string, utf16_nul_to_string};
 const PKEY_LINK_TARGET_PARSING_PATH: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25),
     pid: 2,
+};
+
+/// `PKEY_AppUserModel_ID` (`{9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3}`, pid 5).
+const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 5,
 };
 
 /// Parsed `.lnk` metadata read purely via COM (`IShellLinkW` + `IPersistFile` + `IPropertyStore`).
@@ -134,15 +142,35 @@ pub fn read_lnk_shortcut(path: &Path) -> Result<LnkShortcutInfo> {
     };
 
     let mut target_parsing_path = String::new();
-    if target_path.trim().is_empty()
-        && let Ok(store) = link.cast::<IPropertyStore>()
-        && let Ok(raw_pv) = unsafe { store.GetValue(&PKEY_LINK_TARGET_PARSING_PATH) }
-    {
-        let pv = OwnedPropVariant(raw_pv);
-        if let Ok(pwstr) = unsafe { PropVariantToStringAlloc(&pv.0) } {
-            let _mem = OwnedCoTaskMem(pwstr.0.cast());
-            // SAFETY: valid NUL-terminated wide string allocated by `PropVariantToStringAlloc`.
-            target_parsing_path = unsafe { pwstr_to_string(pwstr.0) };
+    if target_path.trim().is_empty() {
+        let read_store_key = |store: &IPropertyStore| -> String {
+            for key in [&PKEY_LINK_TARGET_PARSING_PATH, &PKEY_APP_USER_MODEL_ID] {
+                if let Ok(raw_pv) = unsafe { store.GetValue(key) } {
+                    let pv = OwnedPropVariant(raw_pv);
+                    if let Ok(pwstr) = unsafe { PropVariantToStringAlloc(&pv.0) } {
+                        let _mem = OwnedCoTaskMem(pwstr.0.cast());
+                        // SAFETY: valid NUL-terminated wide string allocated by `PropVariantToStringAlloc`.
+                        let candidate = unsafe { pwstr_to_string(pwstr.0) };
+                        if !candidate.trim().is_empty() {
+                            return candidate;
+                        }
+                    }
+                }
+            }
+            String::new()
+        };
+
+        // Try the Shell Item property store first (`PKEY_Link_TargetParsingPath` is exposed by the
+        // Shell item handler rather than raw `IShellLinkW`), then fall back to `ShellLink`'s store.
+        if let Ok(shell_store) = unsafe {
+            SHGetPropertyStoreFromParsingName::<_, _, IPropertyStore>(&path_w, None, GPS_DEFAULT)
+        } {
+            target_parsing_path = read_store_key(&shell_store);
+        }
+        if target_parsing_path.is_empty()
+            && let Ok(store) = link.cast::<IPropertyStore>()
+        {
+            target_parsing_path = read_store_key(&store);
         }
     }
 
@@ -280,6 +308,47 @@ pub(crate) fn write_reg_dword(root: HKEY, subkey: &str, value_name: &str, value:
     let val_w = HSTRING::from(value_name);
     let bytes = value.to_le_bytes();
     let set_err = unsafe { RegSetValueExW(key.0, &val_w, Some(0), REG_DWORD, Some(&bytes)) };
+    if set_err != ERROR_SUCCESS {
+        anyhow::bail!(
+            "RegSetValueExW({subkey}\\{value_name}) failed with code {}",
+            set_err.0
+        );
+    }
+    Ok(())
+}
+
+/// Creates/opens `subkey` and sets a `REG_SZ` string value (UTF-16 NUL-terminated).
+pub(crate) fn write_reg_string(
+    root: HKEY,
+    subkey: &str,
+    value_name: &str,
+    value: &str,
+) -> Result<()> {
+    let sub_w = HSTRING::from(subkey);
+    let mut hkey = HKEY::default();
+    let err = unsafe {
+        RegCreateKeyExW(
+            root,
+            &sub_w,
+            Some(0),
+            PCWSTR::null(),
+            Default::default(),
+            KEY_SET_VALUE | KEY_READ,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if err != ERROR_SUCCESS {
+        anyhow::bail!("RegCreateKeyExW({subkey}) failed with code {}", err.0);
+    }
+    let key = OwnedHKey(hkey);
+    let val_w = HSTRING::from(value_name);
+    let mut bytes = Vec::with_capacity((value.len() + 1) * 2);
+    for unit in value.encode_utf16().chain(std::iter::once(0u16)) {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let set_err = unsafe { RegSetValueExW(key.0, &val_w, Some(0), REG_SZ, Some(&bytes)) };
     if set_err != ERROR_SUCCESS {
         anyhow::bail!(
             "RegSetValueExW({subkey}\\{value_name}) failed with code {}",

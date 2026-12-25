@@ -1,0 +1,669 @@
+//! Active theme palette conversion, formatting utilities, and shared `gpui` card primitives.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AnyView, App, Background, Bounds, Context, FontWeight, Hsla, PathBuilder, Render, Styled,
+    Window, canvas, div, fill, linear_color_stop, linear_gradient, prelude::*, px,
+};
+use slate_core::{GradientStop, Rgba as CoreRgba, ThemePalette};
+
+/// Duration for smooth ease-out cubic progress bar tweening when `ui_animations` is enabled.
+pub const BAR_TWEEN_DURATION: Duration = Duration::from_millis(240);
+const BAR_SETTLE_EPS: f32 = 0.002;
+
+static POPUP_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_popup_menu_open(open: bool) {
+    POPUP_MENU_OPEN.store(open, Ordering::Release);
+}
+
+pub fn is_popup_menu_open() -> bool {
+    POPUP_MENU_OPEN.load(Ordering::Acquire)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BarTween {
+    from: f32,
+    current: f32,
+    target: f32,
+    started_at: Instant,
+    active: bool,
+}
+
+/// Self-terminating ease-out cubic progress bar animator (0 FPS when settled or disabled).
+/// Tracks normalized `0.0..=1.0` values keyed by bar name.
+#[derive(Debug, Clone, Default)]
+pub struct SmoothBarState {
+    bars: BTreeMap<String, BarTween>,
+}
+
+impl SmoothBarState {
+    /// Updates the target percentage (`0.0..=100.0`).
+    /// Returns `true` if a new tween became active (target shifted by `> 0.002` normalized).
+    pub fn set_target(&mut self, key: &str, pct_0_100: f32, animate: bool, now: Instant) -> bool {
+        let target = (pct_0_100 / 100.0).clamp(0.0, 1.0);
+        if let Some(entry) = self.bars.get_mut(key) {
+            if !animate {
+                entry.from = target;
+                entry.current = target;
+                entry.target = target;
+                entry.active = false;
+                return false;
+            }
+            if (target - entry.target).abs() <= BAR_SETTLE_EPS {
+                return false;
+            }
+            if (target - entry.current).abs() <= BAR_SETTLE_EPS {
+                entry.from = target;
+                entry.current = target;
+                entry.target = target;
+                entry.active = false;
+                return false;
+            }
+            entry.from = entry.current;
+            entry.target = target;
+            entry.started_at = now;
+            entry.active = true;
+            true
+        } else {
+            // First sight snaps immediately so cards open at their real values.
+            self.bars.insert(
+                key.to_string(),
+                BarTween {
+                    from: target,
+                    current: target,
+                    target,
+                    started_at: now,
+                    active: false,
+                },
+            );
+            false
+        }
+    }
+
+    /// Advances all active tweens with ease-out cubic interpolation.
+    /// Returns `true` while at least one bar is still actively tweening.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        let dur = BAR_TWEEN_DURATION.as_secs_f32();
+        let mut any_active = false;
+        for entry in self.bars.values_mut() {
+            if !entry.active {
+                continue;
+            }
+            let elapsed = now.saturating_duration_since(entry.started_at).as_secs_f32();
+            let t = (elapsed / dur).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - t).powi(3);
+            entry.current = entry.from + (entry.target - entry.from) * eased;
+            if t >= 1.0 || (entry.target - entry.current).abs() <= BAR_SETTLE_EPS {
+                entry.current = entry.target;
+                entry.from = entry.target;
+                entry.active = false;
+            } else {
+                any_active = true;
+            }
+        }
+        any_active
+    }
+
+    pub fn value_pct(&self, key: &str, fallback_pct: f32) -> f32 {
+        self.bars
+            .get(key)
+            .map(|e| (e.current * 100.0).clamp(0.0, 100.0))
+            .unwrap_or_else(|| fallback_pct.clamp(0.0, 100.0))
+    }
+
+    #[cfg(test)]
+    pub fn is_animating(&self) -> bool {
+        self.bars.values().any(|e| e.active)
+    }
+
+    pub fn snap_all(&mut self) {
+        for entry in self.bars.values_mut() {
+            entry.current = entry.target;
+            entry.from = entry.target;
+            entry.active = false;
+        }
+    }
+}
+
+pub const FONT_TEXT: &str = "Segoe UI";
+pub const FONT_ICON: &str = "Segoe Fluent Icons";
+
+pub const WARN_USAGE_PCT: f64 = 80.0;
+pub const CRIT_USAGE_PCT: f64 = 95.0;
+pub const WARN_TEMP_C: f64 = 75.0;
+pub const CRIT_TEMP_C: f64 = 85.0;
+pub const WARN_MEM_PCT: f64 = 80.0;
+pub const CRIT_MEM_PCT: f64 = 92.0;
+pub const WARN_DISK_PCT: f64 = 85.0;
+pub const CRIT_DISK_PCT: f64 = 95.0;
+pub const WARN_DISK_FREE_GB: f64 = 20.0;
+pub const CRIT_DISK_FREE_GB: f64 = 5.0;
+pub const WARN_PING_MS: u32 = 80;
+pub const CRIT_PING_MS: u32 = 150;
+pub const WARN_BATT_PCT: u8 = 30;
+pub const CRIT_BATT_PCT: u8 = 15;
+pub const WARN_BATT_WEAR_PCT: u8 = 25;
+pub const CRIT_BATT_WEAR_PCT: u8 = 40;
+
+pub fn to_hsla(c: CoreRgba) -> Hsla {
+    gpui::Rgba {
+        r: f32::from(c.r) / 255.0,
+        g: f32::from(c.g) / 255.0,
+        b: f32::from(c.b) / 255.0,
+        a: f32::from(c.a) / 255.0,
+    }
+    .into()
+}
+
+pub fn with_alpha(c: Hsla, alpha: f32) -> Hsla {
+    Hsla {
+        a: alpha.clamp(0.0, 1.0),
+        ..c
+    }
+}
+
+/// Pre-converted `gpui::Hsla` theme colors matching `slate_core::ThemePalette`.
+#[derive(Debug, Clone, Copy)]
+pub struct ThemeColors {
+    pub accent: Hsla,
+    pub warn: Hsla,
+    pub crit: Hsla,
+    pub primary: Hsla,
+    pub secondary: Hsla,
+    pub muted: Hsla,
+    pub text: Hsla,
+    pub card_fill: Hsla,
+    pub card_stroke: Hsla,
+    pub bar_back: Hsla,
+    pub history2: Hsla,
+    pub divider: Hsla,
+    pub pill: Hsla,
+    pub input_fill: Hsla,
+    pub visualizer_gradient: [GradientStop; 3],
+}
+
+impl ThemeColors {
+    pub fn from_palette(p: ThemePalette) -> Self {
+        let is_dark = (0.2126 * f32::from(p.card_fill.r)
+            + 0.7152 * f32::from(p.card_fill.g)
+            + 0.0722 * f32::from(p.card_fill.b))
+            < 128.0;
+        let raw_secondary = to_hsla(p.secondary);
+        let raw_muted = to_hsla(p.muted);
+        let (secondary, muted) = if is_dark {
+            // Gently lift secondary/muted readability on dark surfaces while preserving
+            // hierarchy below `primary` (1.0) and `text` (~0.92-0.96).
+            let sec_a = raw_secondary.a.max(0.86).min(0.92);
+            let mut_a = (raw_muted.a + 0.10).clamp(0.76, 0.82);
+            (
+                Hsla {
+                    a: sec_a,
+                    ..raw_secondary
+                },
+                Hsla {
+                    a: mut_a,
+                    ..raw_muted
+                },
+            )
+        } else {
+            (raw_secondary, raw_muted)
+        };
+        Self {
+            accent: to_hsla(p.accent),
+            warn: to_hsla(p.warn),
+            crit: to_hsla(p.crit),
+            primary: to_hsla(p.primary),
+            secondary,
+            muted,
+            text: to_hsla(p.text),
+            card_fill: to_hsla(p.card_fill),
+            card_stroke: to_hsla(p.card_stroke),
+            bar_back: to_hsla(p.bar_back),
+            history2: to_hsla(p.history2),
+            divider: to_hsla(p.divider),
+            pill: to_hsla(p.pill),
+            input_fill: to_hsla(p.input_fill),
+            visualizer_gradient: p.visualizer_gradient,
+        }
+    }
+
+    pub fn severity_usage(&self, pct: f64) -> Hsla {
+        if pct >= CRIT_USAGE_PCT {
+            self.crit
+        } else if pct >= WARN_USAGE_PCT {
+            self.warn
+        } else {
+            self.text
+        }
+    }
+
+    pub fn severity_mem(&self, pct: f64) -> Hsla {
+        if pct >= CRIT_MEM_PCT {
+            self.crit
+        } else if pct >= WARN_MEM_PCT {
+            self.warn
+        } else {
+            self.text
+        }
+    }
+
+    pub fn severity_temp(&self, temp_c: f64) -> Hsla {
+        if temp_c >= CRIT_TEMP_C {
+            self.crit
+        } else if temp_c >= WARN_TEMP_C {
+            self.warn
+        } else {
+            self.muted
+        }
+    }
+
+    pub fn severity_disk(&self, used_pct: f64, free_bytes: u64, binary: bool) -> Hsla {
+        let div = if binary { 1_073_741_824.0 } else { 1_000_000_000.0 };
+        let free_gb = free_bytes as f64 / div;
+        if used_pct >= CRIT_DISK_PCT || free_gb <= CRIT_DISK_FREE_GB {
+            self.crit
+        } else if used_pct >= WARN_DISK_PCT || free_gb <= WARN_DISK_FREE_GB {
+            self.warn
+        } else {
+            self.text
+        }
+    }
+
+    pub fn severity_ping(&self, ms: u32) -> Hsla {
+        if ms >= CRIT_PING_MS {
+            self.crit
+        } else if ms >= WARN_PING_MS {
+            self.warn
+        } else {
+            self.text
+        }
+    }
+
+    pub fn bar_color_for(&self, text_color: Hsla) -> Hsla {
+        if text_color == self.crit {
+            self.crit
+        } else if text_color == self.warn {
+            self.warn
+        } else {
+            self.accent
+        }
+    }
+
+    /// Subtle translucent well for launcher/game tiles that adapts cleanly across all 9 themes.
+    pub fn tile_surface(&self, dim: bool) -> Hsla {
+        if dim {
+            with_alpha(self.pill, (self.pill.a * 0.5).clamp(0.0, 1.0))
+        } else {
+            self.pill
+        }
+    }
+
+    /// Crisp accent-tinted hover fill for interactive tiles and icon buttons.
+    pub fn tile_hover_surface(&self) -> Hsla {
+        with_alpha(self.accent, 0.14)
+    }
+
+    /// Subtle accent-tinted hover fill for full-width list rows (e.g. Notes).
+    pub fn row_hover_surface(&self) -> Hsla {
+        with_alpha(self.accent, 0.10)
+    }
+
+    pub fn visualizer_bar_background_with_accent(&self, override_rgb: Option<[u8; 3]>) -> Background {
+        if let Some([r, g, b]) = override_rgb {
+            let tint = |base: u8, mix: f32, target: u8| -> f32 {
+                ((f32::from(base) * (1.0 - mix) + f32::from(target) * mix) / 255.0).clamp(0.0, 1.0)
+            };
+            let light: Hsla = gpui::Rgba {
+                r: tint(r, 0.35, 255),
+                g: tint(g, 0.35, 255),
+                b: tint(b, 0.35, 255),
+                a: 1.0,
+            }
+            .into();
+            let deep: Hsla = gpui::Rgba {
+                r: tint(r, 0.25, 0),
+                g: tint(g, 0.25, 0),
+                b: tint(b, 0.25, 0),
+                a: 0.90,
+            }
+            .into();
+            return linear_gradient(
+                0.0,
+                linear_color_stop(deep, 0.0),
+                linear_color_stop(light, 1.0),
+            );
+        }
+        let g = self.visualizer_gradient;
+        // Stop 0 at bottom, stop 2 at top matching Rainmeter 270 deg.
+        linear_gradient(
+            0.0,
+            linear_color_stop(to_hsla(g[2].color), 0.0),
+            linear_color_stop(to_hsla(g[0].color), 1.0),
+        )
+    }
+}
+
+pub fn format_disk_size(bytes: u64, binary: bool) -> String {
+    let base = if binary { 1_073_741_824.0 } else { 1_000_000_000.0 };
+    let step = if binary { 1024.0 } else { 1000.0 };
+    let gb = bytes as f64 / base;
+    if gb >= step {
+        let tb = gb / step;
+        if tb >= 10.0 {
+            format!("{tb:.1} {}", if binary { "TiB" } else { "TB" })
+        } else {
+            format!("{tb:.2} {}", if binary { "TiB" } else { "TB" })
+        }
+    } else {
+        format!("{gb:.1} {}", if binary { "GiB" } else { "GB" })
+    }
+}
+
+pub fn format_usage_bytes(bytes: u64, binary: bool) -> String {
+    let k = if binary { 1024.0 } else { 1000.0 };
+    let m = k * k;
+    let g = m * k;
+    let t = g * k;
+    let b = bytes as f64;
+    if b >= t {
+        format!("{:.2} {}", b / t, if binary { "TiB" } else { "TB" })
+    } else if b >= g {
+        format!("{:.2} {}", b / g, if binary { "GiB" } else { "GB" })
+    } else if b >= m {
+        format!("{:.1} {}", b / m, if binary { "MiB" } else { "MB" })
+    } else if b >= k {
+        format!("{:.0} {}", b / k, if binary { "KiB" } else { "KB" })
+    } else if bytes > 0 {
+        "< 1 KB".to_string()
+    } else {
+        "0.0 MB".to_string()
+    }
+}
+
+pub fn format_rate_bps(bps: f64, binary: bool) -> String {
+    let k = if binary { 1024.0 } else { 1000.0 };
+    let m = k * k;
+    let g = m * k;
+    let v = bps.max(0.0);
+    if v >= g {
+        format!("{:.1} GB/s", v / g)
+    } else if v >= m {
+        format!("{:.1} MB/s", v / m)
+    } else {
+        format!("{:.1} {}", v / k, if binary { "KB/s" } else { "kB/s" })
+    }
+}
+
+pub fn format_duration_hm(secs: u32) -> String {
+    let hours = secs / 3600;
+    let mins = (secs % 3600) / 60;
+    format!("{hours}:{mins:02}")
+}
+
+pub fn format_watts_signed(rate_mw: i32) -> Option<String> {
+    if rate_mw.abs() < 100 {
+        return None;
+    }
+    Some(format!("{:+.1} W", f64::from(rate_mw) / 1000.0))
+}
+
+/// Computes normalized progress percentage (`0.0..=100.0`) for disk throughput bar.
+pub fn disk_io_bar_pct(rate_bps: f64, log_scale: bool, max_bps: u64) -> f32 {
+    let max_f = (max_bps.max(16_384)) as f64;
+    let r = rate_bps.max(0.0);
+    if r <= 0.0 {
+        return 0.0;
+    }
+    if log_scale {
+        const FLOOR: f64 = 16_384.0;
+        if r <= FLOOR {
+            2.0
+        } else {
+            let ratio = (max_f / FLOOR).max(2.0);
+            (((r / FLOOR).ln() / ratio.ln()) * 100.0).clamp(0.0, 100.0) as f32
+        }
+    } else {
+        ((r / max_f) * 100.0).clamp(0.0, 100.0) as f32
+    }
+}
+
+/// Pure alpha-blended rounded card shell (ZERO DWM acrylic/blur).
+pub fn card_container(colors: ThemeColors, scale: f32) -> gpui::Div {
+    div()
+        .size_full()
+        .rounded(px(10.0 * scale))
+        .bg(colors.card_fill)
+        .border_1()
+        .border_color(colors.card_stroke)
+        .font_family(FONT_TEXT)
+        .text_color(colors.text)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+}
+
+/// Horizontal rounded progress bar matching legacy Rainmeter Shape bars.
+pub fn progress_bar(
+    pct: f32,
+    height_px: f32,
+    colors: ThemeColors,
+    fill_color: Hsla,
+    scale: f32,
+) -> impl IntoElement {
+    let clamped = pct.clamp(0.0, 100.0);
+    let h = height_px * scale;
+    let radius = h * 0.5;
+    canvas(
+        move |bounds, _, _| (bounds, clamped),
+        move |bounds, (_, pct_val), window, _| {
+            window.paint_quad(gpui::PaintQuad {
+                bounds,
+                corner_radii: gpui::Corners::all(px(radius)),
+                background: colors.bar_back.into(),
+                border_widths: gpui::Edges::default(),
+                border_color: Hsla::transparent_black(),
+                border_style: gpui::BorderStyle::Solid,
+            });
+            if pct_val > 0.0 {
+                let raw_w = bounds.size.width.as_f32() * (pct_val / 100.0);
+                let w = raw_w.max(h).min(bounds.size.width.as_f32());
+                let fill_bounds = Bounds::new(
+                    bounds.origin,
+                    gpui::size(px(w), bounds.size.height),
+                );
+                window.paint_quad(fill(fill_bounds, fill_color).corner_radii(px(radius)));
+            }
+        },
+    )
+    .w_full()
+    .h(px(h))
+}
+
+/// Lightweight dual-series sparkline canvas (zero allocations when empty).
+pub fn dual_sparkline(
+    series_a: Vec<f32>,
+    series_b: Option<Vec<f32>>,
+    fixed_max: Option<f32>,
+    color_a: Hsla,
+    color_b: Hsla,
+    divider_color: Hsla,
+    height_px: f32,
+    scale: f32,
+) -> impl IntoElement {
+    canvas(
+        move |bounds, _, _| bounds,
+        move |bounds, _, window, _| {
+            let w = bounds.size.width.as_f32();
+            let h = bounds.size.height.as_f32();
+            if w <= 2.0 || h <= 2.0 {
+                return;
+            }
+            // Subtle baseline rule.
+            let line_bounds = Bounds::new(
+                gpui::point(bounds.origin.x, bounds.origin.y + px(h - 1.0)),
+                gpui::size(bounds.size.width, px(1.0)),
+            );
+            window.paint_quad(fill(line_bounds, divider_color));
+
+            let max_val = match fixed_max {
+                Some(m) => m.max(1.0),
+                None => {
+                    let ma = series_a.iter().copied().fold(0.0f32, f32::max);
+                    let mb = series_b
+                        .as_ref()
+                        .map(|b| b.iter().copied().fold(0.0f32, f32::max))
+                        .unwrap_or(0.0);
+                    ma.max(mb).max(10_240.0)
+                }
+            };
+
+            let paint_series = |data: &[f32], color: Hsla, win: &mut Window| {
+                if data.len() < 2 {
+                    return;
+                }
+                let mut builder = PathBuilder::stroke(px(1.25 * scale.max(0.9)));
+                let step = w / (data.len().saturating_sub(1).max(1)) as f32;
+                let usable_h = (h - 2.0).max(1.0);
+                for (idx, &val) in data.iter().enumerate() {
+                    let norm = (val / max_val).clamp(0.0, 1.0);
+                    let x = bounds.origin.x + px(idx as f32 * step);
+                    let y = bounds.origin.y + px(1.0 + usable_h * (1.0 - norm));
+                    let pt = gpui::point(x, y);
+                    if idx == 0 {
+                        builder.move_to(pt);
+                    } else {
+                        builder.line_to(pt);
+                    }
+                }
+                if let Ok(p) = builder.build() {
+                    win.paint_path(p, color);
+                }
+            };
+
+            if let Some(ref b) = series_b {
+                paint_series(b, color_b, window);
+            }
+            paint_series(&series_a, color_a, window);
+        },
+    )
+    .w_full()
+    .h(px(height_px * scale))
+}
+
+/// Compact pill button matching `Log`/`Lin`, `Auto`/`Fixed`, and `Eff`/`Bal`/`Perf`.
+pub fn pill_badge(
+    label: impl Into<String>,
+    colors: ThemeColors,
+    scale: f32,
+    width_px: f32,
+    height_px: f32,
+    font_px: f32,
+) -> gpui::Div {
+    div()
+        .w(px(width_px * scale))
+        .h(px(height_px * scale))
+        .rounded(px(4.5 * scale))
+        .bg(colors.pill)
+        .border_1()
+        .border_color(colors.divider)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(font_px * scale))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(colors.muted)
+        .cursor_pointer()
+        .hover(move |s| {
+            s.bg(colors.tile_hover_surface())
+                .border_color(colors.accent)
+                .text_color(colors.text)
+        })
+        .child(label.into())
+}
+
+/// Shared tooltip view styled to match the active SlateHUD theme.
+pub struct TextTooltip {
+    text: String,
+    colors: ThemeColors,
+}
+
+impl TextTooltip {
+    pub fn factory(text: impl Into<String>, colors: ThemeColors) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+        let text = text.into();
+        move |_window, cx| {
+            let text = text.clone();
+            cx.new(|_| Self { text, colors }).into()
+        }
+    }
+}
+
+impl Render for TextTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if is_popup_menu_open() {
+            return div();
+        }
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(6.0))
+            .bg(with_alpha(self.colors.input_fill, 0.96))
+            .border_1()
+            .border_color(self.colors.card_stroke)
+            .font_family(FONT_TEXT)
+            .text_size(px(11.0))
+            .line_height(px(15.0))
+            .text_color(self.colors.text)
+            .max_w(px(260.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .children(self.text.lines().map(|line| {
+                div()
+                    .whitespace_normal()
+                    .line_height(px(15.0))
+                    .child(line.to_string())
+            }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smooth_bar_tweens_ease_out_and_settles_to_idle() {
+        let mut bars = SmoothBarState::default();
+        let t0 = Instant::now();
+        // First insert snaps immediately without starting a tween.
+        assert!(!bars.set_target("cpu", 20.0, true, t0));
+        assert!((bars.value_pct("cpu", 0.0) - 20.0).abs() < 1e-3);
+        assert!(!bars.is_animating());
+
+        // Tiny delta <= 0.002 normalized (0.2%) does not animate.
+        assert!(!bars.set_target("cpu", 20.1, true, t0));
+        assert!(!bars.is_animating());
+
+        // Larger delta starts tween.
+        assert!(bars.set_target("cpu", 80.0, true, t0));
+        assert!(bars.is_animating());
+
+        // Halfway (120 ms): ease-out cubic should be > 80% of the way there (1 - 0.5^3 = 0.875).
+        assert!(bars.tick(t0 + Duration::from_millis(120)));
+        let mid = bars.value_pct("cpu", 0.0);
+        assert!(mid > 68.0 && mid < 79.0, "unexpected mid value {mid}");
+
+        // At duration (240 ms): settles cleanly to target and stops ticking.
+        assert!(!bars.tick(t0 + BAR_TWEEN_DURATION));
+        assert!((bars.value_pct("cpu", 0.0) - 80.0).abs() < 1e-3);
+        assert!(!bars.is_animating());
+
+        // Disabled animations snap immediately.
+        assert!(!bars.set_target("cpu", 10.0, false, t0));
+        assert!((bars.value_pct("cpu", 0.0) - 10.0).abs() < 1e-3);
+    }
+}

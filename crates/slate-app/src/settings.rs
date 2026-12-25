@@ -1,0 +1,2523 @@
+//! On-demand native `gpui` Settings window (`WindowKind::Normal`, ~780×560 logical px).
+//!
+//! - Zero `unsafe` code (`#![forbid(unsafe_code)]` crate).
+//! - Single-instance: calling `open_settings_window` while open brings it to the foreground.
+//! - Destroyed completely on `X` or `Esc` (when no text input is editing), maintaining 0% idle cost.
+//! - Clean 2-pane layout styled with the active SlateHUD theme and instant live-apply to
+//!   `config.toml` and all 9 desktop widget cards.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::{
+    AnyWindowHandle, App, AsyncApp, Context, Entity, FocusHandle, FontWeight, Hsla, Image,
+    ImageFormat, KeyDownEvent, MouseButton, ObjectFit, Render, ScrollHandle, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, img, point,
+    prelude::*, px, size,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use slate_core::{
+    CardId, DiskDisplayMode, DiskIoScale, LayoutPlacement, OpacityPreset, Rgba as CoreRgba,
+    SensorProvider, StatCardStyle, ThemeId, TrafficScale, UiScale, parse_custom_dns_input,
+};
+use slate_win32::{
+    WindowIconGuard, apply_window_icon, bring_window_to_foreground, install_start_menu_shortcut,
+    is_autostart_enabled, is_start_menu_shortcut_installed, open_folder,
+    remove_start_menu_shortcut, repin_all_widgets, set_autostart_enabled,
+    set_window_immersive_dark_mode, start_menu_shortcut_path,
+};
+
+use crate::state::{
+    AppState, DNS_PRESETS, mutate_config, notify_all_cards, notify_card, sync_all_viewports,
+    toggle_apps_auto_import, toggle_desktop_tidy,
+};
+use crate::text_input::{InlineTextInput, TextInputOptions};
+use crate::theme::{FONT_ICON, FONT_TEXT, ThemeColors, to_hsla, with_alpha};
+
+const APP_ICON_64_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app_icon_64.png"));
+
+const SETTINGS_WIDTH_PX: f32 = 780.0;
+const SETTINGS_HEIGHT_PX: f32 = 560.0;
+const SIDEBAR_WIDTH_PX: f32 = 214.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSection {
+    Appearance,
+    LayoutDisplay,
+    SystemDisks,
+    NetworkDns,
+    MediaVisualizer,
+    AppsGamesNotes,
+    AppStartup,
+}
+
+impl SettingsSection {
+    const ALL: &[Self] = &[
+        Self::Appearance,
+        Self::LayoutDisplay,
+        Self::SystemDisks,
+        Self::NetworkDns,
+        Self::MediaVisualizer,
+        Self::AppsGamesNotes,
+        Self::AppStartup,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::LayoutDisplay => "Layout & Display",
+            Self::SystemDisks => "System & Disks",
+            Self::NetworkDns => "Network & DNS",
+            Self::MediaVisualizer => "Media & Visualizer",
+            Self::AppsGamesNotes => "Apps, Games & Notes",
+            Self::AppStartup => "App & Startup",
+        }
+    }
+
+    const fn subtitle(self) -> &'static str {
+        match self {
+            Self::Appearance => "Theme palette, surface opacity, scale, and card style.",
+            Self::LayoutDisplay => "Monitor placement, wrapping, and fullscreen behavior.",
+            Self::SystemDisks => "Sensor priority, sparklines, drive list, and disk units.",
+            Self::NetworkDns => "Traffic scale, ICMP ping, DNS presets, and custom servers.",
+            Self::MediaVisualizer => "Idle card sizing, album-art sync, and battery saver.",
+            Self::AppsGamesNotes => "Desktop tidy, import rules, game folders, and reset hour.",
+            Self::AppStartup => "Windows startup, Start Menu shortcut, and config files.",
+        }
+    }
+
+    const fn icon_glyph(self) -> &'static str {
+        match self {
+            Self::Appearance => "\u{E790}",
+            Self::LayoutDisplay => "\u{E7F4}",
+            Self::SystemDisks => "\u{E9D9}",
+            Self::NetworkDns => "\u{E774}",
+            Self::MediaVisualizer => "\u{E8D6}",
+            Self::AppsGamesNotes => "\u{E7FC}",
+            Self::AppStartup => "\u{E713}",
+        }
+    }
+}
+
+struct OpenSettingsState {
+    window: AnyWindowHandle,
+    view: Entity<SettingsView>,
+    hwnd: Option<isize>,
+    last_is_dark: bool,
+    _icon_guard: Option<WindowIconGuard>,
+}
+
+/// Manages the single-instance on-demand Settings window across the shell.
+#[derive(Clone, Default)]
+pub struct SettingsController {
+    active: Rc<RefCell<Option<OpenSettingsState>>>,
+}
+
+impl SettingsController {
+    fn is_open(&self) -> bool {
+        self.active.borrow().is_some()
+    }
+}
+
+fn extract_hwnd(window: &Window) -> Option<isize> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+        _ => None,
+    }
+}
+
+fn composite_rgb(base: CoreRgba, over: CoreRgba) -> CoreRgba {
+    let a = f32::from(over.a) / 255.0;
+    let inv = 1.0 - a;
+    let ch = |b: u8, f: u8| -> u8 {
+        (f32::from(f) * a + f32::from(b) * inv)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    CoreRgba::new(ch(base.r, over.r), ch(base.g, over.g), ch(base.b, over.b), 255)
+}
+
+#[derive(Clone, Copy)]
+struct SettingsPalette {
+    colors: ThemeColors,
+    window_bg: Hsla,
+    sidebar_bg: Hsla,
+    section_bg: Hsla,
+    control_bg: Hsla,
+    control_hover: Hsla,
+    border: Hsla,
+    accent: Hsla,
+    accent_soft: Hsla,
+    accent_fg: Hsla,
+    text_primary: Hsla,
+    text_body: Hsla,
+    text_muted: Hsla,
+    crit: Hsla,
+}
+
+impl SettingsPalette {
+    fn from_state(st: &AppState) -> Self {
+        let is_dark = st.cfg.theme != ThemeId::Daylight;
+        let pal = st
+            .cfg
+            .theme
+            .palette(OpacityPreset::Dark, Some(st.windows_accent));
+        let colors = ThemeColors::from_palette(pal);
+
+        let base = pal.input_fill.with_alpha(255);
+        let section_rgba = if is_dark {
+            composite_rgb(base, pal.card_fill.with_alpha(150))
+        } else {
+            CoreRgba::new(255, 255, 255, 255)
+        };
+        let window_rgba = if is_dark {
+            base
+        } else {
+            CoreRgba::new(241, 244, 249, 255)
+        };
+        let sidebar_rgba = if is_dark {
+            composite_rgb(base, CoreRgba::new(0, 0, 0, 56))
+        } else {
+            CoreRgba::new(232, 237, 244, 255)
+        };
+        let control_rgba = composite_rgb(section_rgba, pal.pill.with_alpha(if is_dark { 34 } else { 22 }));
+        let hover_rgba = composite_rgb(section_rgba, pal.accent.with_alpha(38));
+
+        let accent_luma = 0.2126 * f32::from(pal.accent.r)
+            + 0.7152 * f32::from(pal.accent.g)
+            + 0.0722 * f32::from(pal.accent.b);
+        let accent_fg = if accent_luma > 165.0 {
+            to_hsla(CoreRgba::new(18, 20, 24, 255))
+        } else {
+            to_hsla(CoreRgba::new(255, 255, 255, 255))
+        };
+
+        Self {
+            colors,
+            window_bg: to_hsla(window_rgba),
+            sidebar_bg: to_hsla(sidebar_rgba),
+            section_bg: to_hsla(section_rgba),
+            control_bg: to_hsla(control_rgba),
+            control_hover: to_hsla(hover_rgba),
+            border: colors.divider,
+            accent: colors.accent,
+            accent_soft: with_alpha(colors.accent, if is_dark { 0.16 } else { 0.12 }),
+            accent_fg,
+            text_primary: colors.primary,
+            text_body: colors.text,
+            text_muted: colors.muted,
+            crit: colors.crit,
+        }
+    }
+}
+
+/// Opens the Settings window if closed, or restores & focuses it if already open.
+pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let controller = state.borrow().settings.clone();
+
+    // Single-instance check: focus existing window instead of opening duplicates.
+    let existing = {
+        let slot = controller.active.borrow();
+        slot.as_ref().map(|s| (s.window, s.hwnd))
+    };
+    if let Some((handle, hwnd_opt)) = existing {
+        if let Some(hwnd) = hwnd_opt {
+            bring_window_to_foreground(hwnd);
+        }
+        let _ = handle.update(cx, |_, window, _| {
+            window.activate_window();
+        });
+        return;
+    }
+
+    let is_dark = state.borrow().cfg.theme != ThemeId::Daylight;
+    let opts = WindowOptions {
+        window_bounds: Some(WindowBounds::centered(
+            None,
+            size(px(SETTINGS_WIDTH_PX), px(SETTINGS_HEIGHT_PX)),
+            cx,
+        )),
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some("SlateHUD Settings".into()),
+            appears_transparent: false,
+            traffic_light_position: None,
+        }),
+        focus: true,
+        show: true,
+        kind: WindowKind::Normal,
+        is_movable: true,
+        is_resizable: true,
+        is_minimizable: true,
+        window_min_size: Some(size(px(640.0), px(440.0))),
+        window_background: WindowBackgroundAppearance::Opaque,
+        ..Default::default()
+    };
+
+    let st_open = Rc::clone(state);
+    let active_slot_init = Rc::clone(&controller.active);
+    let meta_cell: Rc<RefCell<Option<(Option<isize>, Option<WindowIconGuard>, Entity<SettingsView>)>>> =
+        Rc::new(RefCell::new(None));
+    let meta_cell_inner = Rc::clone(&meta_cell);
+
+    let open_task = cx.open_window(opts, move |window, cx| {
+        let hwnd = extract_hwnd(window);
+        let icon_guard = hwnd.map(|h| {
+            let g = apply_window_icon(h);
+            set_window_immersive_dark_mode(h, is_dark);
+            g
+        });
+
+        let active_close = Rc::clone(&active_slot_init);
+        window.on_window_should_close(cx, move |_window, _cx| {
+            // Release icon guard & window reference so idle overhead returns to 0%.
+            let _ = active_close.borrow_mut().take();
+            true
+        });
+
+        let view = cx.new(|cx| SettingsView::new(Rc::clone(&st_open), cx));
+        *meta_cell_inner.borrow_mut() = Some((hwnd, icon_guard, view.clone()));
+        view
+    });
+
+    let active_slot_async = Rc::clone(&controller.active);
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let Ok(handle) = open_task.await else {
+            return;
+        };
+        let any_handle: AnyWindowHandle = handle.into();
+        let meta = meta_cell.borrow_mut().take();
+        let Some((hwnd, icon_guard, view)) = meta else {
+            let _ = any_handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+            return;
+        };
+        *active_slot_async.borrow_mut() = Some(OpenSettingsState {
+            window: any_handle,
+            view,
+            hwnd,
+            last_is_dark: is_dark,
+            _icon_guard: icon_guard,
+        });
+        let _ = any_handle.update(cx, |_, window, _| {
+            window.activate_window();
+        });
+        if let Some(h) = hwnd {
+            bring_window_to_foreground(h);
+        }
+    })
+    .detach();
+}
+
+/// Cleanly closes and destroys the Settings window if open.
+pub fn close_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let controller = state.borrow().settings.clone();
+    let open_opt = controller.active.borrow_mut().take();
+    if let Some(open) = open_opt {
+        let handle = open.window;
+        let icon_guard = open._icon_guard;
+        cx.defer(move |cx| {
+            drop(icon_guard);
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        });
+    }
+}
+
+/// Refreshes the open Settings window (no-op with zero cost when closed).
+/// Also syncs the native titlebar dark/light mode when switching to/from `Daylight`.
+pub fn notify_settings(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let (controller, is_dark) = {
+        let st = state.borrow();
+        (st.settings.clone(), st.cfg.theme != ThemeId::Daylight)
+    };
+    if !controller.is_open() {
+        return;
+    }
+    let (entity_id, hwnd_to_update) = {
+        let mut slot = controller.active.borrow_mut();
+        let Some(open) = slot.as_mut() else {
+            return;
+        };
+        let hwnd_upd = if open.last_is_dark != is_dark {
+            open.last_is_dark = is_dark;
+            open.hwnd
+        } else {
+            None
+        };
+        (open.view.entity_id(), hwnd_upd)
+    };
+    if let Some(hwnd) = hwnd_to_update {
+        set_window_immersive_dark_mode(hwnd, is_dark);
+    }
+    cx.notify(entity_id);
+}
+
+pub struct SettingsView {
+    state: Rc<RefCell<AppState>>,
+    section: SettingsSection,
+    scroll_handle: ScrollHandle,
+    root_focus_handle: FocusHandle,
+    initial_focus_pending: bool,
+    app_icon: Arc<Image>,
+
+    // Live-synced inline text inputs (created once for the lifetime of the open window).
+    drives_input: Entity<InlineTextInput>,
+    dns_input: Entity<InlineTextInput>,
+    media_target_input: Entity<InlineTextInput>,
+    games_folder_input: Entity<InlineTextInput>,
+    extra_game_folder_input: Entity<InlineTextInput>,
+
+    // Inline feedback messages strictly scoped to Settings controls.
+    drives_note: Option<(String, bool)>,
+    dns_input_error: Option<String>,
+    media_target_note: Option<String>,
+    games_folder_note: Option<String>,
+    shortcut_status_note: Option<(String, bool)>,
+    autostart_cached: bool,
+    shortcut_installed_cached: bool,
+    exe_path_display: String,
+    shortcut_path_display: String,
+}
+
+impl SettingsView {
+    fn new(state: Rc<RefCell<AppState>>, cx: &mut Context<Self>) -> Self {
+        let (colors, drives_str, media_target, games_folder, resolved_games) = {
+            let st = state.borrow();
+            (
+                SettingsPalette::from_state(&st).colors,
+                st.cfg.disk_drives.join(", "),
+                st.cfg.media_launch_target.clone(),
+                st.cfg.games_folder.clone(),
+                st.resolved_games_folder().to_string_lossy().into_owned(),
+            )
+        };
+
+        let make_input = |id: &'static str, placeholder: &str, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                InlineTextInput::new(
+                    id,
+                    placeholder,
+                    TextInputOptions {
+                        show_clear_button: true,
+                        clear_on_right_click: true,
+                        height_px: 28.0,
+                        font_px: 12.0,
+                        leading_search_icon: false,
+                    },
+                    colors,
+                    1.0,
+                    cx,
+                )
+            })
+        };
+
+        let drives_input = make_input("settings-drives-input", "C, D, E", cx);
+        drives_input.update(cx, |inp, cx| inp.set_text(drives_str, cx));
+
+        let dns_input = make_input("settings-custom-dns-input", "label=1.1.1.1,1.0.0.1", cx);
+
+        let media_target_input = make_input(
+            "settings-media-target-input",
+            "Executable path or URI (blank = auto)",
+            cx,
+        );
+        media_target_input.update(cx, |inp, cx| inp.set_text(media_target, cx));
+
+        let games_folder_input = make_input(
+            "settings-games-folder-input",
+            &format!("Default: {resolved_games}"),
+            cx,
+        );
+        games_folder_input.update(cx, |inp, cx| inp.set_text(games_folder, cx));
+
+        let extra_game_folder_input =
+            make_input("settings-extra-folder-input", r"D:\MoreGames", cx);
+
+        // Wire Enter-to-submit callbacks.
+        {
+            let weak = cx.entity().downgrade();
+            drives_input.update(cx, |inp, _| {
+                inp.set_callbacks(
+                    None,
+                    Some(Rc::new(move |raw, _window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.apply_drives_text(&raw, cx));
+                    })),
+                    None,
+                    None,
+                );
+            });
+        }
+        {
+            let weak = cx.entity().downgrade();
+            dns_input.update(cx, |inp, _| {
+                inp.set_callbacks(
+                    None,
+                    Some(Rc::new(move |raw, _window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.add_custom_dns(&raw, cx));
+                    })),
+                    None,
+                    None,
+                );
+            });
+        }
+        {
+            let weak = cx.entity().downgrade();
+            media_target_input.update(cx, |inp, _| {
+                inp.set_callbacks(
+                    None,
+                    Some(Rc::new(move |raw, _window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.save_media_target(&raw, cx));
+                    })),
+                    None,
+                    None,
+                );
+            });
+        }
+        {
+            let weak = cx.entity().downgrade();
+            games_folder_input.update(cx, |inp, _| {
+                inp.set_callbacks(
+                    None,
+                    Some(Rc::new(move |raw, _window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.save_games_folder(&raw, cx));
+                    })),
+                    None,
+                    None,
+                );
+            });
+        }
+        {
+            let weak = cx.entity().downgrade();
+            extra_game_folder_input.update(cx, |inp, _| {
+                inp.set_callbacks(
+                    None,
+                    Some(Rc::new(move |raw, _window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.add_extra_games_folder(&raw, cx));
+                    })),
+                    None,
+                    None,
+                );
+            });
+        }
+
+        let exe_path_display = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "Unknown".to_string());
+        let shortcut_path_display = start_menu_shortcut_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| r"%APPDATA%\Microsoft\Windows\Start Menu\Programs\SlateHUD.lnk".to_string());
+
+        Self {
+            state,
+            section: SettingsSection::Appearance,
+            scroll_handle: ScrollHandle::new(),
+            root_focus_handle: cx.focus_handle(),
+            initial_focus_pending: true,
+            app_icon: Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_64_PNG.to_vec())),
+            drives_input,
+            dns_input,
+            media_target_input,
+            games_folder_input,
+            extra_game_folder_input,
+            drives_note: None,
+            dns_input_error: None,
+            media_target_note: None,
+            games_folder_note: None,
+            shortcut_status_note: None,
+            autostart_cached: is_autostart_enabled(),
+            shortcut_installed_cached: is_start_menu_shortcut_installed(),
+            exe_path_display,
+            shortcut_path_display,
+        }
+    }
+
+    fn sync_input_themes(&self, colors: ThemeColors, cx: &mut Context<Self>) {
+        for inp in [
+            &self.drives_input,
+            &self.dns_input,
+            &self.media_target_input,
+            &self.games_folder_input,
+            &self.extra_game_folder_input,
+        ] {
+            inp.update(cx, |i, _| i.set_theme(colors, 1.0));
+        }
+    }
+
+    fn apply_drives_text(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let mut parsed = Vec::new();
+        for tok in raw.split([',', ';', ' ', '\t']) {
+            let letter = tok
+                .trim()
+                .trim_end_matches(['\\', '/'])
+                .trim_end_matches(':')
+                .to_ascii_uppercase();
+            if letter.is_empty() {
+                continue;
+            }
+            if letter.len() == 1 && letter.as_bytes()[0].is_ascii_alphabetic() {
+                if !parsed.iter().any(|d| d == &letter) {
+                    parsed.push(letter);
+                }
+            } else {
+                self.drives_note = Some((format!("Invalid drive token: '{tok}'"), true));
+                cx.notify();
+                return;
+            }
+        }
+        if parsed.is_empty() {
+            self.drives_note = Some(("Enter at least one drive letter (e.g. C, D, E).".to_string(), true));
+            cx.notify();
+            return;
+        }
+        let formatted = parsed.join(", ");
+        let st = Rc::clone(&self.state);
+        mutate_config(&st, cx, |c| {
+            c.disk_drives = parsed;
+        });
+        self.drives_input.update(cx, |inp, cx| inp.set_text(formatted.clone(), cx));
+        self.drives_note = Some((format!("Applied drives: {formatted}"), false));
+        cx.notify();
+    }
+
+    fn add_custom_dns(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let entry = match parse_custom_dns_input(raw) {
+            Ok(e) => e,
+            Err(err) => {
+                self.dns_input_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let st = Rc::clone(&self.state);
+        mutate_config(&st, cx, |c| {
+            c.net_custom_dns
+                .retain(|x| !x.name.eq_ignore_ascii_case(&entry.name));
+            c.net_custom_dns.push(entry);
+        });
+        self.dns_input_error = None;
+        self.dns_input.update(cx, |inp, cx| inp.set_text("", cx));
+        cx.notify();
+    }
+
+    fn save_media_target(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let trimmed = raw.trim().to_string();
+        let st = Rc::clone(&self.state);
+        mutate_config(&st, cx, |c| {
+            c.media_launch_target = trimmed.clone();
+        });
+        self.media_target_note = Some(if trimmed.is_empty() {
+            "Cleared (auto-detect music player).".to_string()
+        } else {
+            "Saved music player target.".to_string()
+        });
+        cx.notify();
+    }
+
+    fn save_games_folder(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let trimmed = raw.trim().to_string();
+        let st = Rc::clone(&self.state);
+        mutate_config(&st, cx, |c| {
+            c.games_folder = trimmed.clone();
+        });
+        self.games_folder_note = Some(if trimmed.is_empty() {
+            "Using default/auto Games folder.".to_string()
+        } else {
+            format!("Saved: {trimmed}")
+        });
+        cx.notify();
+    }
+
+    fn add_extra_games_folder(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let st = Rc::clone(&self.state);
+        mutate_config(&st, cx, |c| {
+            if !c
+                .extra_games_folders
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(&trimmed))
+            {
+                c.extra_games_folders.push(trimmed);
+            }
+        });
+        self.extra_game_folder_input
+            .update(cx, |inp, cx| inp.set_text("", cx));
+        cx.notify();
+    }
+
+    fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
+        let next = !is_autostart_enabled();
+        match set_autostart_enabled(next) {
+            Ok(()) => {
+                self.autostart_cached = next;
+                self.state.borrow().tray.set_autostart_enabled(next);
+            }
+            Err(err) => {
+                self.shortcut_status_note = Some((format!("Startup update failed: {err:#}"), true));
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_start_menu_shortcut(&mut self, cx: &mut Context<Self>) {
+        let installed = is_start_menu_shortcut_installed();
+        let res = if installed {
+            remove_start_menu_shortcut().map(|_| (false, "Start Menu shortcut removed.".to_string()))
+        } else {
+            install_start_menu_shortcut()
+                .map(|p| (true, format!("Installed at {}", p.display())))
+        };
+        match res {
+            Ok((now_installed, msg)) => {
+                self.shortcut_installed_cached = now_installed;
+                self.shortcut_status_note = Some((msg, false));
+            }
+            Err(err) => {
+                self.shortcut_status_note = Some((format!("Shortcut error: {err:#}"), true));
+            }
+        }
+        cx.notify();
+    }
+
+    fn reload_layout(&self, cx: &mut Context<Self>) {
+        let _ = repin_all_widgets("settings_reload");
+        {
+            let st = self.state.borrow();
+            st.probe.request_refresh();
+        }
+        self.state.borrow_mut().apply_layout();
+        sync_all_viewports(&self.state, cx);
+        notify_all_cards(&self.state, cx);
+    }
+
+    fn cycle_ping_host(&self, cx: &mut Context<Self>) {
+        mutate_config(&self.state, cx, |c| {
+            let custom = c.net_ping_custom_host.trim().to_string();
+            let active = c.effective_ping_host().to_string();
+            if active == "1.1.1.1" {
+                c.net_ping_host = "8.8.8.8".to_string();
+                c.net_ping_custom_host.clear();
+            } else if active == "8.8.8.8" && !custom.is_empty() {
+                c.net_ping_host = custom;
+            } else {
+                c.net_ping_host = "1.1.1.1".to_string();
+            }
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Section builders
+    // -----------------------------------------------------------------------
+
+    fn render_appearance(&self, pal: SettingsPalette) -> gpui::Div {
+        let (theme, opacity, ui_scale, card_style, animations, win_accent) = {
+            let st = self.state.borrow();
+            (
+                st.cfg.theme,
+                st.cfg.opacity_preset,
+                st.cfg.ui_scale,
+                st.cfg.stat_card_style,
+                st.cfg.ui_animations,
+                st.windows_accent,
+            )
+        };
+
+        // 3×3 Theme Swatch Grid
+        let mut grid = div().w_full().flex().flex_col().gap(px(8.0));
+        for row_chunk in ThemeId::ALL.chunks(3) {
+            let mut row = div().w_full().flex().flex_row().gap(px(8.0));
+            for &id in row_chunk {
+                let selected = id == theme;
+                let preview = id.palette(OpacityPreset::Dark, Some(win_accent));
+                let card_bg = to_hsla(preview.card_fill.with_alpha(255));
+                let accent_c = to_hsla(preview.accent);
+                let h2_c = to_hsla(preview.history2);
+                let warn_c = to_hsla(preview.warn);
+                let stroke_c = to_hsla(preview.card_stroke);
+                let st_t = Rc::clone(&self.state);
+                let border_c = if selected { pal.accent } else { pal.border };
+                let swatch_bg = if selected { pal.accent_soft } else { pal.control_bg };
+
+                row = row.child(
+                    div()
+                        .id(("settings-theme", id as usize))
+                        .flex_1()
+                        .min_w_0()
+                        .p(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(swatch_bg)
+                        .border_1()
+                        .border_color(border_c)
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            s.bg(if selected {
+                                pal.accent_soft
+                            } else {
+                                pal.control_hover
+                            })
+                        })
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            mutate_config(&st_t, cx, |c| c.theme = id);
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(28.0))
+                                .px(px(7.0))
+                                .rounded(px(5.0))
+                                .bg(card_bg)
+                                .border_1()
+                                .border_color(stroke_c)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .w(px(34.0))
+                                        .h(px(5.0))
+                                        .rounded(px(3.0))
+                                        .bg(accent_c),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap(px(4.0))
+                                        .child(dot(accent_c, 7.0))
+                                        .child(dot(h2_c, 7.0))
+                                        .child(dot(warn_c, 7.0)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(11.5))
+                                        .font_weight(if selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if selected {
+                                            pal.text_primary
+                                        } else {
+                                            pal.text_body
+                                        })
+                                        .child(id.display_name()),
+                                )
+                                .when(selected, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(FONT_ICON)
+                                            .text_size(px(10.0))
+                                            .text_color(pal.accent)
+                                            .child("\u{E73E}"),
+                                    )
+                                }),
+                        ),
+                );
+            }
+            grid = grid.child(row);
+        }
+
+        let st_op = Rc::clone(&self.state);
+        let st_sc = Rc::clone(&self.state);
+        let st_cs = Rc::clone(&self.state);
+        let st_an = Rc::clone(&self.state);
+
+        let opacity_seg = segmented_control(
+            "settings-opacity",
+            &[
+                ("Dark", opacity == OpacityPreset::Dark, OpacityPreset::Dark),
+                (
+                    "Translucent",
+                    opacity == OpacityPreset::Translucent,
+                    OpacityPreset::Translucent,
+                ),
+                ("Glass", opacity == OpacityPreset::Glass, OpacityPreset::Glass),
+            ],
+            pal,
+            move |val, cx| mutate_config(&st_op, cx, |c| c.opacity_preset = val),
+        );
+        let scale_seg = segmented_control(
+            "settings-scale",
+            &[
+                ("Compact", ui_scale == UiScale::Compact, UiScale::Compact),
+                ("Readable", ui_scale == UiScale::Readable, UiScale::Readable),
+            ],
+            pal,
+            move |val, cx| mutate_config(&st_sc, cx, |c| c.ui_scale = val),
+        );
+        let style_seg = segmented_control(
+            "settings-card-style",
+            &[
+                ("Modern", card_style == StatCardStyle::Modern, StatCardStyle::Modern),
+                ("Classic", card_style == StatCardStyle::Classic, StatCardStyle::Classic),
+            ],
+            pal,
+            move |val, cx| mutate_config(&st_cs, cx, |c| c.stat_card_style = val),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                section_card(pal, "Theme")
+                    .child(grid),
+            )
+            .child(
+                section_card(pal, "Surface & Typography")
+                    .child(setting_row(
+                        pal,
+                        "Opacity preset",
+                        "Pure alpha-blended card backgrounds (no DWM blur/acrylic).",
+                        opacity_seg,
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "UI scale",
+                        "Scales typography, spacing, and card dimensions across the suite.",
+                        scale_seg,
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Card style",
+                        "Modern rounded layout or classic compact telemetry layout.",
+                        style_seg,
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "UI animations",
+                        "Smooth ease-out bar tweening on updates (0 FPS when settled).",
+                        toggle_switch("settings-ui-animations", animations, pal, move |cx| {
+                            mutate_config(&st_an, cx, |c| c.ui_animations = !c.ui_animations);
+                        }),
+                    )),
+            )
+    }
+
+    fn render_layout(&self, pal: SettingsPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let (placement, wrap, move_on_max, mon_count) = {
+            let st = self.state.borrow();
+            (
+                st.cfg.layout_placement,
+                st.cfg.layout_wrap,
+                st.cfg.layout_move_on_maximized,
+                st.monitors.len(),
+            )
+        };
+        let st_pl = Rc::clone(&self.state);
+        let st_wr = Rc::clone(&self.state);
+        let st_mv = Rc::clone(&self.state);
+
+        let placement_seg = segmented_control(
+            "settings-placement",
+            &[
+                ("Auto", placement == LayoutPlacement::Auto, LayoutPlacement::Auto),
+                (
+                    "External",
+                    placement == LayoutPlacement::External,
+                    LayoutPlacement::External,
+                ),
+                (
+                    "Laptop",
+                    placement == LayoutPlacement::Laptop,
+                    LayoutPlacement::Laptop,
+                ),
+            ],
+            pal,
+            move |val, cx| mutate_config(&st_pl, cx, |c| c.layout_placement = val),
+        );
+        let wrap_seg = segmented_control(
+            "settings-wrap",
+            &[("Single row", !wrap, false), ("Wrap", wrap, true)],
+            pal,
+            move |val, cx| mutate_config(&st_wr, cx, |c| c.layout_wrap = val),
+        );
+
+        let reload_btn = action_button(
+            "settings-reload-layout",
+            "Reload Layout",
+            false,
+            pal,
+            cx.listener(|this, _, _, cx| this.reload_layout(cx)),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                section_card(pal, "Monitor & Placement")
+                    .child(setting_row(
+                        pal,
+                        "Monitor target",
+                        &format!("{mon_count} display(s) detected."),
+                        placement_seg,
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Row layout",
+                        "Keep all cards on one row or wrap across two rows.",
+                        wrap_seg,
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Move on maximized",
+                        "Shift cards to the secondary monitor when an app is maximized.",
+                        toggle_switch("settings-move-max", move_on_max, pal, move |cx| {
+                            mutate_config(&st_mv, cx, |c| {
+                                c.layout_move_on_maximized = !c.layout_move_on_maximized;
+                            });
+                        }),
+                    )),
+            )
+            .child(
+                section_card(pal, "Maintenance").child(setting_row(
+                    pal,
+                    "Re-pin desktop cards",
+                    "Re-probes displays, re-pins all 9 HWNDs above the wallpaper, and recalculates layout.",
+                    reload_btn,
+                )),
+            )
+    }
+
+    fn render_system_disks(&self, pal: SettingsPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let (provider, ext_shm, lhm, sys_hist, binary, disp_mode, io_scale) = {
+            let st = self.state.borrow();
+            (
+                st.cfg.sys_sensor_provider,
+                st.cfg.sys_external_sensors_enabled,
+                st.cfg.sys_lhm_enabled,
+                st.cfg.sys_history,
+                st.cfg.disk_binary_units,
+                st.cfg.disk_display_mode,
+                st.cfg.disk_io_scale,
+            )
+        };
+
+        let st_pr = Rc::clone(&self.state);
+        let st_ext = Rc::clone(&self.state);
+        let st_lhm = Rc::clone(&self.state);
+        let st_sh = Rc::clone(&self.state);
+        let st_bin = Rc::clone(&self.state);
+        let st_dm = Rc::clone(&self.state);
+        let st_io = Rc::clone(&self.state);
+
+        let provider_seg = segmented_control(
+            "settings-sensor-provider",
+            &[
+                ("Auto", provider == SensorProvider::Auto, SensorProvider::Auto),
+                ("HWiNFO", provider == SensorProvider::HwInfo, SensorProvider::HwInfo),
+                (
+                    "Afterburner",
+                    provider == SensorProvider::Afterburner,
+                    SensorProvider::Afterburner,
+                ),
+                ("LHM", provider == SensorProvider::Lhm, SensorProvider::Lhm),
+                ("NVML", provider == SensorProvider::Nvml, SensorProvider::Nvml),
+            ],
+            pal,
+            move |val, cx| mutate_config(&st_pr, cx, |c| c.sys_sensor_provider = val),
+        );
+        let units_seg = segmented_control(
+            "settings-disk-units",
+            &[("Binary GiB", binary, true), ("Decimal GB", !binary, false)],
+            pal,
+            move |val, cx| mutate_config(&st_bin, cx, |c| c.disk_binary_units = val),
+        );
+        let display_seg = segmented_control(
+            "settings-disk-display",
+            &[
+                (
+                    "% + free",
+                    disp_mode == DiskDisplayMode::PercentAndFree,
+                    DiskDisplayMode::PercentAndFree,
+                ),
+                (
+                    "Free only",
+                    disp_mode == DiskDisplayMode::FreeOnly,
+                    DiskDisplayMode::FreeOnly,
+                ),
+            ],
+            pal,
+            move |val, cx| mutate_config(&st_dm, cx, |c| c.disk_display_mode = val),
+        );
+        let io_seg = segmented_control(
+            "settings-disk-io-scale",
+            &[
+                ("Log", io_scale == DiskIoScale::Log, DiskIoScale::Log),
+                ("Linear", io_scale == DiskIoScale::Linear, DiskIoScale::Linear),
+            ],
+            pal,
+            move |val, cx| mutate_config(&st_io, cx, |c| c.disk_io_scale = val),
+        );
+
+        let apply_drives_btn = action_button(
+            "settings-drives-apply",
+            "Apply",
+            true,
+            pal,
+            cx.listener(|this, _, _, cx| {
+                let raw = this.drives_input.read(cx).text().to_string();
+                this.apply_drives_text(&raw, cx);
+            }),
+        );
+
+        let mut disks_card = section_card(pal, "Disks")
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.5))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text_body)
+                                    .child("Configured drives"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(pal.text_muted)
+                                    .child("Comma-separated drive letters to monitor (e.g. C, D, E)."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().flex_1().min_w_0().child(self.drives_input.clone()))
+                            .child(apply_drives_btn),
+                    ),
+            );
+        if let Some((ref msg, is_err)) = self.drives_note {
+            disks_card = disks_card.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(if is_err { pal.crit } else { pal.accent })
+                    .child(msg.clone()),
+            );
+        }
+
+        disks_card = disks_card
+            .child(hairline(pal))
+            .child(setting_row(pal, "Capacity units", "IEC binary (1024) or SI decimal (1000).", units_seg))
+            .child(hairline(pal))
+            .child(setting_row(pal, "Disk display", "Show used percent + free space, or free space only.", display_seg))
+            .child(hairline(pal))
+            .child(setting_row(pal, "I/O bar scale", "Logarithmic reveals small activity; linear tracks peak bandwidth.", io_seg));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                section_card(pal, "System Sensors")
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text_body)
+                                    .child("Sensor priority"),
+                            )
+                            .child(provider_seg),
+                    )
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "External shared-memory sensors",
+                        "Probe HWiNFO and MSI Afterburner shared memory locally.",
+                        toggle_switch("settings-ext-shm", ext_shm, pal, move |cx| {
+                            mutate_config(&st_ext, cx, |c| {
+                                c.sys_external_sensors_enabled = !c.sys_external_sensors_enabled;
+                            });
+                        }),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "LibreHardwareMonitor HTTP",
+                        "Poll local loopback endpoint (127.0.0.1 / localhost / [::1]).",
+                        toggle_switch("settings-lhm-http", lhm, pal, move |cx| {
+                            mutate_config(&st_lhm, cx, |c| c.sys_lhm_enabled = !c.sys_lhm_enabled);
+                        }),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "CPU / GPU history sparklines",
+                        "Render 60-second dual trend sparklines inside the System card.",
+                        toggle_switch("settings-sys-hist", sys_hist, pal, move |cx| {
+                            mutate_config(&st_sh, cx, |c| c.sys_history = !c.sys_history);
+                        }),
+                    )),
+            )
+            .child(disks_card)
+    }
+
+    fn render_network_dns(&self, pal: SettingsPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let (scale_mode, net_hist, ping_on, ping_host, dns_mode, dns_servers, custom_dns, adapter, dns_note) = {
+            let st = self.state.borrow();
+            (
+                st.cfg.net_traffic_scale,
+                st.cfg.net_history,
+                st.cfg.net_ping_enabled,
+                st.cfg.effective_ping_host().to_string(),
+                st.network.dns.mode,
+                st.network.dns.servers.clone(),
+                st.cfg.net_custom_dns.clone(),
+                st.network.adapter_alias.clone(),
+                st.dns_status_note.clone(),
+            )
+        };
+
+        let st_sc = Rc::clone(&self.state);
+        let st_nh = Rc::clone(&self.state);
+        let st_po = Rc::clone(&self.state);
+
+        let scale_seg = segmented_control(
+            "settings-net-scale",
+            &[
+                ("Auto", scale_mode == TrafficScale::Auto, TrafficScale::Auto),
+                ("Fixed", scale_mode == TrafficScale::Fixed, TrafficScale::Fixed),
+            ],
+            pal,
+            move |val, cx| mutate_config(&st_sc, cx, |c| c.net_traffic_scale = val),
+        );
+
+        let cycle_btn = action_button(
+            "settings-ping-cycle",
+            &format!("Target: {ping_host} (Cycle)"),
+            false,
+            pal,
+            cx.listener(|this, _, _, cx| this.cycle_ping_host(cx)),
+        );
+
+        // DNS preset chips wrapped across rows.
+        let mut preset_wrap = div().w_full().flex().flex_row().flex_wrap().gap(px(6.0));
+        for (idx, preset) in DNS_PRESETS.iter().enumerate() {
+            let active = if preset.mode == "dhcp" {
+                dns_mode == slate_core::DnsMode::Dhcp
+            } else {
+                dns_servers.iter().any(|s| {
+                    preset.primary.is_some_and(|p| s.eq_ignore_ascii_case(p))
+                        || preset.secondary.is_some_and(|p| s.eq_ignore_ascii_case(p))
+                })
+            };
+            let st_dns = Rc::clone(&self.state);
+            let label = match preset.primary {
+                Some(ip) => format!("{} ({ip})", preset.name),
+                None => preset.name.to_string(),
+            };
+            preset_wrap = preset_wrap.child(
+                div()
+                    .id(("settings-dns-preset", idx))
+                    .px(px(10.0))
+                    .h(px(28.0))
+                    .rounded(px(6.0))
+                    .bg(if active { pal.accent_soft } else { pal.control_bg })
+                    .border_1()
+                    .border_color(if active { pal.accent } else { pal.border })
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.5))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active { pal.accent } else { pal.text_body })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(if active { pal.accent_soft } else { pal.control_hover }))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_dns.borrow_mut().spawn_dns_apply(preset);
+                        notify_card(&st_dns, CardId::Network, cx);
+                        notify_settings(&st_dns, cx);
+                    })
+                    .child(label),
+            );
+        }
+
+        let mut custom_list = div().w_full().flex().flex_col().gap(px(6.0));
+        if custom_dns.is_empty() {
+            custom_list = custom_list.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(pal.text_muted)
+                    .child("No custom DNS entries saved yet."),
+            );
+        } else {
+            for (idx, entry) in custom_dns.iter().enumerate() {
+                let ip_desc = match entry.secondary.as_deref() {
+                    Some(sec) => format!("{}, {sec}", entry.primary),
+                    None => entry.primary.clone(),
+                };
+                let active = dns_servers.iter().any(|s| {
+                    s.eq_ignore_ascii_case(&entry.primary)
+                        || entry
+                            .secondary
+                            .as_deref()
+                            .is_some_and(|sec| s.eq_ignore_ascii_case(sec))
+                });
+                let st_ap = Rc::clone(&self.state);
+                let e_ap = entry.clone();
+                let st_rm = Rc::clone(&self.state);
+                let rm_name = entry.name.clone();
+                custom_list = custom_list.child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(pal.control_bg)
+                        .border_1()
+                        .border_color(if active { pal.accent } else { pal.border })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.text_primary)
+                                        .child(entry.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(11.0))
+                                        .text_color(pal.text_muted)
+                                        .child(ip_desc),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(action_button(
+                                    gpui::SharedString::from(format!("settings-cdns-apply-{idx}")),
+                                    if active { "Active" } else { "Apply" },
+                                    active,
+                                    pal,
+                                    move |_, _, cx| {
+                                        st_ap.borrow_mut().spawn_custom_dns_apply(
+                                            &e_ap.name,
+                                            "static",
+                                            Some(e_ap.primary.as_str()),
+                                            e_ap.secondary.as_deref(),
+                                        );
+                                        notify_card(&st_ap, CardId::Network, cx);
+                                        notify_settings(&st_ap, cx);
+                                    },
+                                ))
+                                .child(action_button(
+                                    gpui::SharedString::from(format!("settings-cdns-rm-{idx}")),
+                                    "Remove",
+                                    false,
+                                    pal,
+                                    move |_, _, cx| {
+                                        mutate_config(&st_rm, cx, |c| {
+                                            c.net_custom_dns
+                                                .retain(|x| !x.name.eq_ignore_ascii_case(&rm_name));
+                                        });
+                                    },
+                                )),
+                        ),
+                );
+            }
+        }
+
+        let add_dns_btn = action_button(
+            "settings-cdns-add",
+            "Add",
+            true,
+            pal,
+            cx.listener(|this, _, _, cx| {
+                let raw = this.dns_input.read(cx).text().to_string();
+                this.add_custom_dns(&raw, cx);
+            }),
+        );
+
+        let mut dns_card = section_card(pal, "DNS Servers")
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(pal.text_muted)
+                    .child(if adapter.is_empty() {
+                        "No active network adapter detected. Applying DNS prompts UAC once via --apply-dns.".to_string()
+                    } else {
+                        format!("Active adapter: {adapter} (prompts UAC once via --apply-dns).")
+                    }),
+            )
+            .child(preset_wrap);
+
+        if let Some(note) = dns_note {
+            dns_card = dns_card.child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.accent)
+                    .child(note),
+            );
+        }
+
+        dns_card = dns_card
+            .child(hairline(pal))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.text_body)
+                    .child("Custom DNS entries"),
+            )
+            .child(custom_list)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().flex_1().min_w_0().child(self.dns_input.clone()))
+                    .child(add_dns_btn),
+            );
+
+        if let Some(ref err) = self.dns_input_error {
+            dns_card = dns_card.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(pal.crit)
+                    .child(err.clone()),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                section_card(pal, "Traffic & Ping")
+                    .child(setting_row(
+                        pal,
+                        "Traffic scale",
+                        "Auto-scales bars to recent peak or locks to configured max.",
+                        scale_seg,
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Traffic history sparklines",
+                        "Render 60-second upload/download trend lines in the Network card.",
+                        toggle_switch("settings-net-hist", net_hist, pal, move |cx| {
+                            mutate_config(&st_nh, cx, |c| c.net_history = !c.net_history);
+                        }),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Ping monitoring",
+                        "Opt-in ICMP latency probe (off by default).",
+                        toggle_switch("settings-net-ping", ping_on, pal, move |cx| {
+                            mutate_config(&st_po, cx, |c| c.net_ping_enabled = !c.net_ping_enabled);
+                        }),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Ping target",
+                        "Cycles 1.1.1.1, 8.8.8.8, and any custom ping host.",
+                        cycle_btn,
+                    )),
+            )
+            .child(dns_card)
+    }
+
+    fn render_media_visualizer(
+        &self,
+        pal: SettingsPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (compact_idle, cover_accent, vis_saver) = {
+            let st = self.state.borrow();
+            (
+                st.cfg.media_compact_idle,
+                st.cfg.media_cover_accent,
+                st.cfg.visualizer_battery_saver,
+            )
+        };
+        let st_ci = Rc::clone(&self.state);
+        let st_ca = Rc::clone(&self.state);
+        let st_vs = Rc::clone(&self.state);
+
+        let save_btn = action_button(
+            "settings-media-save",
+            "Save",
+            true,
+            pal,
+            cx.listener(|this, _, _, cx| {
+                let raw = this.media_target_input.read(cx).text().to_string();
+                this.save_media_target(&raw, cx);
+            }),
+        );
+
+        let mut player_card = section_card(pal, "Default Music Player").child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(pal.text_muted)
+                        .child("Executable path or URI launched when clicking the Now Playing icon (leave blank to auto-detect)."),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.media_target_input.clone()),
+                        )
+                        .child(save_btn),
+                ),
+        );
+        if let Some(ref note) = self.media_target_note {
+            player_card = player_card.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(pal.accent)
+                    .child(note.clone()),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                section_card(pal, "Now Playing & Visualizer")
+                    .child(setting_row(
+                        pal,
+                        "Compact idle mode",
+                        "Shrink the Now Playing card height when no track is active.",
+                        toggle_switch("settings-media-compact", compact_idle, pal, move |cx| {
+                            mutate_config(&st_ci, cx, |c| {
+                                c.media_compact_idle = !c.media_compact_idle;
+                            });
+                        }),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Album art accent sync",
+                        "Tint Now Playing and Visualizer highlights from the current cover art.",
+                        toggle_switch("settings-media-accent", cover_accent, pal, move |cx| {
+                            mutate_config(&st_ca, cx, |c| {
+                                c.media_cover_accent = !c.media_cover_accent;
+                            });
+                        }),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Visualizer battery saver",
+                        "Cap Visualizer at 15 FPS on battery (25 FPS on AC); still drops loopback after 2 s silence.",
+                        toggle_switch("settings-vis-saver", vis_saver, pal, move |cx| {
+                            mutate_config(&st_vs, cx, |c| {
+                                c.visualizer_battery_saver = !c.visualizer_battery_saver;
+                            });
+                        }),
+                    )),
+            )
+            .child(player_card)
+    }
+
+    fn render_apps_games_notes(
+        &self,
+        pal: SettingsPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (tidy, auto_import, fav_limit, extra_folders, reset_hour, apps_scanning, games_scanning) = {
+            let st = self.state.borrow();
+            (
+                st.cfg.desktop_tidy,
+                st.cfg.apps_auto_import,
+                st.cfg.game_favorite_limit,
+                st.cfg.extra_games_folders.clone(),
+                st.cfg.daily_reset_hour,
+                st.apps_scanning,
+                st.games_scanning,
+            )
+        };
+
+        let st_td = Rc::clone(&self.state);
+        let st_ai = Rc::clone(&self.state);
+        let st_fm = Rc::clone(&self.state);
+        let st_fp = Rc::clone(&self.state);
+        let st_hm = Rc::clone(&self.state);
+        let st_hp = Rc::clone(&self.state);
+        let st_ra = Rc::clone(&self.state);
+        let st_rg = Rc::clone(&self.state);
+
+        let save_games_btn = action_button(
+            "settings-games-folder-save",
+            "Save",
+            true,
+            pal,
+            cx.listener(|this, _, _, cx| {
+                let raw = this.games_folder_input.read(cx).text().to_string();
+                this.save_games_folder(&raw, cx);
+            }),
+        );
+        let add_extra_btn = action_button(
+            "settings-extra-folder-add",
+            "Add",
+            false,
+            pal,
+            cx.listener(|this, _, _, cx| {
+                let raw = this.extra_game_folder_input.read(cx).text().to_string();
+                this.add_extra_games_folder(&raw, cx);
+            }),
+        );
+
+        let mut extra_list = div().w_full().flex().flex_col().gap(px(5.0));
+        if extra_folders.is_empty() {
+            extra_list = extra_list.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(pal.text_muted)
+                    .child("No extra game folders added."),
+            );
+        } else {
+            for (idx, folder) in extra_folders.iter().enumerate() {
+                let st_rm = Rc::clone(&self.state);
+                let rm_val = folder.clone();
+                extra_list = extra_list.child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(pal.control_bg)
+                        .border_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(11.5))
+                                .text_color(pal.text_body)
+                                .child(folder.clone()),
+                        )
+                        .child(action_button(
+                            gpui::SharedString::from(format!("settings-extra-rm-{idx}")),
+                            "Remove",
+                            false,
+                            pal,
+                            move |_, _, cx| {
+                                mutate_config(&st_rm, cx, |c| {
+                                    c.extra_games_folders
+                                        .retain(|f| !f.eq_ignore_ascii_case(&rm_val));
+                                });
+                            },
+                        )),
+                );
+            }
+        }
+
+        let mut games_card = section_card(pal, "Game Hub")
+            .child(setting_row(
+                pal,
+                "Favorite limit",
+                "Maximum pinned favorite tiles in Game Hub (1 to 12).",
+                stepper_control(
+                    "settings-fav-limit",
+                    &fav_limit.to_string(),
+                    pal,
+                    move |cx| {
+                        mutate_config(&st_fm, cx, |c| {
+                            c.game_favorite_limit = c.game_favorite_limit.saturating_sub(1).max(1);
+                        });
+                    },
+                    move |cx| {
+                        mutate_config(&st_fp, cx, |c| {
+                            c.game_favorite_limit = (c.game_favorite_limit + 1).min(12);
+                        });
+                    },
+                ),
+            ))
+            .child(hairline(pal))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text_body)
+                            .child("Primary games folder"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.games_folder_input.clone()),
+                            )
+                            .child(save_games_btn),
+                    ),
+            );
+        if let Some(ref note) = self.games_folder_note {
+            games_card = games_card.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(pal.accent)
+                    .child(note.clone()),
+            );
+        }
+
+        games_card = games_card
+            .child(hairline(pal))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.text_body)
+                    .child("Extra game folders"),
+            )
+            .child(extra_list)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.extra_game_folder_input.clone()),
+                    )
+                    .child(add_extra_btn),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                section_card(pal, "Apps & Desktop")
+                    .child(setting_row(
+                        pal,
+                        "Tidy desktop",
+                        "Hides desktop icons and the Apps folder immediately; re-applied on startup.",
+                        toggle_switch("settings-desktop-tidy", tidy, pal, move |cx| {
+                            toggle_desktop_tidy(&st_td, cx);
+                        }),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Auto-import shortcuts",
+                        "Automatically copy eligible Desktop shortcuts into Desktop\\Apps on scan.",
+                        toggle_switch("settings-auto-import", auto_import, pal, move |cx| {
+                            toggle_apps_auto_import(&st_ai, cx);
+                        }),
+                    )),
+            )
+            .child(games_card)
+            .child(
+                section_card(pal, "Notes & Rescans")
+                    .child(setting_row(
+                        pal,
+                        "Daily reset hour",
+                        "Rollover boundary for Daily tasks and S/D usage counters (0 to 23, default 04:00).",
+                        stepper_control(
+                            "settings-reset-hour",
+                            &format!("{reset_hour:02}:00"),
+                            pal,
+                            move |cx| {
+                                mutate_config(&st_hm, cx, |c| {
+                                    c.daily_reset_hour = c.daily_reset_hour.saturating_sub(1);
+                                });
+                            },
+                            move |cx| {
+                                mutate_config(&st_hp, cx, |c| {
+                                    c.daily_reset_hour = (c.daily_reset_hour + 1).min(23);
+                                });
+                            },
+                        ),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Library scans",
+                        "Re-scan installed shortcuts, launchers, games, and 128 px icons.",
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .child(action_button(
+                                "settings-rescan-apps",
+                                if apps_scanning {
+                                    "Scanning Apps..."
+                                } else {
+                                    "Rescan Apps"
+                                },
+                                false,
+                                pal,
+                                move |_, _, cx| {
+                                    st_ra.borrow_mut().spawn_apps_scan();
+                                    notify_card(&st_ra, CardId::Apps, cx);
+                                    notify_settings(&st_ra, cx);
+                                },
+                            ))
+                            .child(action_button(
+                                "settings-rescan-games",
+                                if games_scanning {
+                                    "Scanning Games..."
+                                } else {
+                                    "Rescan Games"
+                                },
+                                false,
+                                pal,
+                                move |_, _, cx| {
+                                    st_rg.borrow_mut().spawn_games_scan();
+                                    notify_card(&st_rg, CardId::Games, cx);
+                                    notify_settings(&st_rg, cx);
+                                },
+                            )),
+                    )),
+            )
+    }
+
+    fn render_app_startup(&self, pal: SettingsPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let cfg_path = self.state.borrow().cfg_path.clone();
+        let cfg_folder = cfg_path
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let cfg_folder_display = cfg_folder.display().to_string();
+        let cfg_path_display = cfg_path.display().to_string();
+        let st_open_cfg = Rc::clone(&self.state);
+        let folder_for_btn = cfg_folder.clone();
+
+        let shortcut_badge = if self.shortcut_installed_cached {
+            "Installed"
+        } else {
+            "Not installed"
+        };
+        let shortcut_btn_label = if self.shortcut_installed_cached {
+            "Remove Shortcut"
+        } else {
+            "Install Shortcut"
+        };
+
+        let weak_auto = cx.entity().downgrade();
+        let mut integration_card = section_card(pal, "Windows Integration")
+            .child(setting_row(
+                pal,
+                "Start with Windows",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\SlateHUD (no admin).",
+                toggle_switch("settings-autostart", self.autostart_cached, pal, move |cx| {
+                    let _ = weak_auto.update(cx, |this, cx| this.toggle_autostart(cx));
+                }),
+            ))
+            .child(hairline(pal))
+            .child(setting_row(
+                pal,
+                &format!("Start Menu Shortcut ({shortcut_badge})"),
+                &self.shortcut_path_display,
+                action_button(
+                    "settings-start-menu-shortcut",
+                    shortcut_btn_label,
+                    !self.shortcut_installed_cached,
+                    pal,
+                    cx.listener(|this, _, _, cx| this.toggle_start_menu_shortcut(cx)),
+                ),
+            ));
+        if let Some((ref msg, is_err)) = self.shortcut_status_note {
+            integration_card = integration_card.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(if is_err { pal.crit } else { pal.accent })
+                    .child(msg.clone()),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(integration_card)
+            .child(
+                section_card(pal, "Configuration & Files")
+                    .child(setting_row(
+                        pal,
+                        "Config folder",
+                        &cfg_folder_display,
+                        action_button(
+                            "settings-open-cfg-dir",
+                            "Open Config Folder",
+                            false,
+                            pal,
+                            move |_, _, _| {
+                                let _ = open_folder(&folder_for_btn);
+                            },
+                        ),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Configuration file",
+                        &cfg_path_display,
+                        action_button(
+                            "settings-open-cfg-file",
+                            "Open config.toml",
+                            false,
+                            pal,
+                            move |_, _, _| {
+                                st_open_cfg.borrow().open_config_file();
+                            },
+                        ),
+                    )),
+            )
+            .child(
+                section_card(pal, "About")
+                    .child(info_row(pal, "Application", "SlateHUD Native Desktop Suite"))
+                    .child(hairline(pal))
+                    .child(info_row(pal, "Version", concat!("v", env!("CARGO_PKG_VERSION"))))
+                    .child(hairline(pal))
+                    .child(info_row(pal, "Executable", &self.exe_path_display)),
+            )
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.initial_focus_pending {
+            self.initial_focus_pending = false;
+            self.root_focus_handle.focus(window, cx);
+        }
+
+        let pal = {
+            let st = self.state.borrow();
+            SettingsPalette::from_state(&st)
+        };
+        self.sync_input_themes(pal.colors, cx);
+
+        let mut nav = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(3.0));
+        for &sec in SettingsSection::ALL {
+            let active = self.section == sec;
+            nav = nav.child(
+                div()
+                    .id(("settings-nav", sec as usize))
+                    .w_full()
+                    .h(px(34.0))
+                    .px(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(if active {
+                        pal.accent_soft
+                    } else {
+                        Hsla::transparent_black()
+                    })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        s.bg(if active {
+                            pal.accent_soft
+                        } else {
+                            pal.control_hover
+                        })
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if this.section != sec {
+                                this.section = sec;
+                                this.scroll_handle.set_offset(point(px(0.0), px(0.0)));
+                                if sec == SettingsSection::AppStartup {
+                                    this.autostart_cached = is_autostart_enabled();
+                                    this.shortcut_installed_cached =
+                                        is_start_menu_shortcut_installed();
+                                }
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(3.0))
+                            .h(px(16.0))
+                            .rounded(px(99.0))
+                            .bg(if active {
+                                pal.accent
+                            } else {
+                                Hsla::transparent_black()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(16.0))
+                            .font_family(FONT_ICON)
+                            .text_size(px(13.0))
+                            .text_color(if active { pal.accent } else { pal.text_muted })
+                            .child(sec.icon_glyph()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.5))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                pal.text_primary
+                            } else {
+                                pal.text_body
+                            })
+                            .child(sec.label()),
+                    ),
+            );
+        }
+
+        let sidebar = div()
+            .flex_shrink_0()
+            .w(px(SIDEBAR_WIDTH_PX))
+            .h_full()
+            .p(px(12.0))
+            .bg(pal.sidebar_bg)
+            .border_r_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .w_full()
+                    .px(px(4.0))
+                    .pt(px(2.0))
+                    .pb(px(4.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        img(Arc::clone(&self.app_icon))
+                            .w(px(32.0))
+                            .h(px(32.0))
+                            .flex_shrink_0()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .child("SlateHUD"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(pal.text_muted)
+                                    .child(concat!("Settings · v", env!("CARGO_PKG_VERSION"))),
+                            ),
+                    ),
+            )
+            .child(hairline(pal))
+            .child(nav);
+
+        let body: gpui::AnyElement = match self.section {
+            SettingsSection::Appearance => self.render_appearance(pal).into_any_element(),
+            SettingsSection::LayoutDisplay => self.render_layout(pal, cx).into_any_element(),
+            SettingsSection::SystemDisks => self.render_system_disks(pal, cx).into_any_element(),
+            SettingsSection::NetworkDns => self.render_network_dns(pal, cx).into_any_element(),
+            SettingsSection::MediaVisualizer => {
+                self.render_media_visualizer(pal, cx).into_any_element()
+            }
+            SettingsSection::AppsGamesNotes => {
+                self.render_apps_games_notes(pal, cx).into_any_element()
+            }
+            SettingsSection::AppStartup => self.render_app_startup(pal, cx).into_any_element(),
+        };
+
+        let content_pane = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(pal.window_bg)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(22.0))
+                    .pt(px(18.0))
+                    .pb(px(12.0))
+                    .border_b_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(18.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text_primary)
+                            .child(self.section.label()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(pal.text_muted)
+                            .child(self.section.subtitle()),
+                    ),
+            )
+            .child(
+                div()
+                    .id("settings-scroll-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .px(px(22.0))
+                    .py(px(16.0))
+                    .child(div().w_full().pb(px(12.0)).child(body)),
+            );
+
+        let st_esc = Rc::clone(&self.state);
+        div()
+            .id("slate-settings-root")
+            .track_focus(&self.root_focus_handle)
+            .size_full()
+            .bg(pal.window_bg)
+            .font_family(FONT_TEXT)
+            .text_color(pal.text_body)
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .on_key_down(move |ev: &KeyDownEvent, _window, cx| {
+                if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                    let st = Rc::clone(&st_esc);
+                    cx.defer(move |cx| close_settings_window(&st, cx));
+                }
+            })
+            .child(sidebar)
+            .child(content_pane)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reusable Settings UI primitives
+// ---------------------------------------------------------------------------
+
+fn dot(color: Hsla, size_px: f32) -> gpui::Div {
+    div()
+        .w(px(size_px))
+        .h(px(size_px))
+        .rounded(px(99.0))
+        .bg(color)
+}
+
+fn hairline(pal: SettingsPalette) -> gpui::Div {
+    div().w_full().h(px(1.0)).bg(pal.border)
+}
+
+fn section_card(pal: SettingsPalette, title: &'static str) -> gpui::Div {
+    div()
+        .w_full()
+        .p(px(14.0))
+        .rounded(px(10.0))
+        .bg(pal.section_bg)
+        .border_1()
+        .border_color(pal.border)
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.text_muted)
+                .child(title.to_uppercase()),
+        )
+}
+
+fn setting_row(
+    pal: SettingsPalette,
+    title: &str,
+    description: &str,
+    control: impl IntoElement,
+) -> gpui::Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(14.0))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(1.5))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text_body)
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(pal.text_muted)
+                        .child(description.to_string()),
+                ),
+        )
+        .child(div().flex_shrink_0().child(control))
+}
+
+fn info_row(pal: SettingsPalette, label: &str, value: &str) -> gpui::Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.text_muted)
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(11.5))
+                .text_color(pal.text_body)
+                .child(value.to_string()),
+        )
+}
+
+fn toggle_switch(
+    id: &'static str,
+    on: bool,
+    pal: SettingsPalette,
+    on_toggle: impl Fn(&mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let track_bg = if on { pal.accent } else { pal.control_bg };
+    let border_c = if on { pal.accent } else { pal.border };
+    let knob_bg = if on { pal.accent_fg } else { pal.text_muted };
+
+    div()
+        .id(id)
+        .w(px(38.0))
+        .h(px(21.0))
+        .px(px(2.5))
+        .rounded(px(99.0))
+        .bg(track_bg)
+        .border_1()
+        .border_color(border_c)
+        .flex()
+        .flex_row()
+        .items_center()
+        .when(on, |d| d.justify_end())
+        .when(!on, |d| d.justify_start())
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            cx.stop_propagation();
+            on_toggle(cx);
+        })
+        .child(
+            div()
+                .w(px(14.0))
+                .h(px(14.0))
+                .rounded(px(99.0))
+                .bg(knob_bg),
+        )
+}
+
+fn segmented_control<T: Copy + 'static>(
+    id_prefix: &'static str,
+    options: &[(&'static str, bool, T)],
+    pal: SettingsPalette,
+    on_pick: impl Fn(T, &mut App) + 'static,
+) -> gpui::Div {
+    let on_pick = Rc::new(on_pick);
+    let mut row = div()
+        .p(px(2.5))
+        .rounded(px(7.0))
+        .bg(pal.control_bg)
+        .border_1()
+        .border_color(pal.border)
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(2.0));
+
+    for (idx, &(label, active, val)) in options.iter().enumerate() {
+        let cb = Rc::clone(&on_pick);
+        row = row.child(
+            div()
+                .id(gpui::SharedString::from(format!("{id_prefix}-{idx}")))
+                .px(px(9.5))
+                .h(px(24.0))
+                .rounded(px(5.0))
+                .bg(if active {
+                    pal.accent
+                } else {
+                    Hsla::transparent_black()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.5))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active { pal.accent_fg } else { pal.text_body })
+                .cursor_pointer()
+                .hover(move |s| {
+                    if !active {
+                        s.bg(pal.control_hover)
+                    } else {
+                        s
+                    }
+                })
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    cb(val, cx);
+                })
+                .child(label),
+        );
+    }
+    row
+}
+
+fn action_button(
+    id: impl Into<gpui::ElementId>,
+    label: &str,
+    primary: bool,
+    pal: SettingsPalette,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let bg = if primary { pal.accent } else { pal.control_bg };
+    let border_c = if primary { pal.accent } else { pal.border };
+    let fg = if primary { pal.accent_fg } else { pal.text_body };
+    let hover_bg = if primary {
+        with_alpha(pal.accent, 0.88)
+    } else {
+        pal.control_hover
+    };
+
+    div()
+        .id(id)
+        .px(px(12.0))
+        .h(px(28.0))
+        .rounded(px(6.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border_c)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .hover(move |s| s.bg(hover_bg))
+        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            cx.stop_propagation();
+            on_click(ev, window, cx);
+        })
+        .child(label.to_string())
+}
+
+fn stepper_control(
+    id_prefix: &'static str,
+    value_label: &str,
+    pal: SettingsPalette,
+    on_dec: impl Fn(&mut App) + 'static,
+    on_inc: impl Fn(&mut App) + 'static,
+) -> gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(2.0))
+        .rounded(px(7.0))
+        .bg(pal.control_bg)
+        .border_1()
+        .border_color(pal.border)
+        .child(
+            div()
+                .id(gpui::SharedString::from(format!("{id_prefix}-dec")))
+                .w(px(24.0))
+                .h(px(22.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.0))
+                .text_color(pal.text_body)
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.control_hover))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    on_dec(cx);
+                })
+                .child("\u{2212}"),
+        )
+        .child(
+            div()
+                .min_w(px(46.0))
+                .px(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.text_primary)
+                .child(value_label.to_string()),
+        )
+        .child(
+            div()
+                .id(gpui::SharedString::from(format!("{id_prefix}-inc")))
+                .w(px(24.0))
+                .h(px(22.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.0))
+                .text_color(pal.text_body)
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.control_hover))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    on_inc(cx);
+                })
+                .child("+"),
+        )
+}

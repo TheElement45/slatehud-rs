@@ -19,3 +19,6 @@ jiff.workspace = true
 raw-window-handle.workspace = true
 slate-core.workspace = true
 slate-win32.workspace = true
+
+[build-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }

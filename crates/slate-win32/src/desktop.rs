@@ -11,31 +11,39 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, bail};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use crossbeam_channel::Sender;
+use slate_core::PixelRect;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_EXCLUDED_FROM_PEEK,
     DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     DwmSetWindowAttribute,
 };
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EnumWindows,
-    FindWindowExW, FindWindowW, GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetWindow,
-    GetWindowLongPtrW, HWND_BOTTOM, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, KillTimer,
-    MA_NOACTIVATE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_SIZE, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_SYSCOMMAND,
-    WM_TIMER, WM_WINDOWPOSCHANGING, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME,
+    CallNextHookEx, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EnumWindows, FindWindowExW, FindWindowW, GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE,
+    GetCursorPos, GetWindow, GetWindowLongPtrW, GetWindowRect, HC_ACTION, HHOOK, HWND_BOTTOM,
+    HWND_TOP, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, KillTimer, MA_ACTIVATE,
+    MA_NOACTIVATE, MSLLHOOKSTRUCT, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_SIZE, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WA_INACTIVE, WH_MOUSE_LL, WINDOWPOS,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_RBUTTONDOWN, WM_SYSCOMMAND, WM_TIMER,
+    WM_WINDOWPOSCHANGING, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 use windows::core::{BOOL, w};
 
 use crate::window_class_name;
 
 const SUBCLASS_ID: usize = 0x51A7_E000;
+const POPUP_SUBCLASS_ID: usize = 0x51A7_E010;
 const WIN_D_RETRY_TIMER_ID_1: usize = 0x51A7_E001;
 const WIN_D_RETRY_TIMER_ID_2: usize = 0x51A7_E002;
 const HTCAPTION_CODE: isize = 2;
@@ -44,6 +52,7 @@ const HTCLIENT_CODE: isize = 1;
 static DEBUG_LOGGING: AtomicBool = AtomicBool::new(false);
 static REPIN_COUNT: AtomicU64 = AtomicU64::new(0);
 static WIN_D_RECOVERY_COUNT: AtomicU64 = AtomicU64::new(0);
+static MOUSE_LL_GUARD_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Snapshot of desktop-layer activity for diagnostics UI.
 #[derive(Debug, Clone, Copy, Default)]
@@ -100,6 +109,8 @@ struct RegisteredCard {
     hwnd: HWND,
     label: String,
     subclass_active: bool,
+    desired_visible: bool,
+    keyboard_focus_enabled: bool,
 }
 
 #[derive(Default)]
@@ -146,9 +157,17 @@ impl DesktopRegistry {
     }
 }
 
+struct MouseLlState {
+    id: u64,
+    hook: HHOOK,
+    popup_hwnd: HWND,
+    on_dismiss: Sender<()>,
+}
+
 thread_local! {
     static REGISTRY: RefCell<DesktopRegistry> = RefCell::new(DesktopRegistry::default());
     static REPINNING: Cell<bool> = const { Cell::new(false) };
+    static MOUSE_LL_STATE: RefCell<Option<MouseLlState>> = const { RefCell::new(None) };
 }
 
 /// RAII handle that keeps a single `gpui` window pinned to the desktop layer
@@ -192,12 +211,18 @@ impl DesktopWidgetPin {
             bail!("SetWindowSubclass failed for HWND {hwnd_raw:#x} ({label})");
         }
 
+        // Preserve caller's initial visibility so hidden-created windows (`show: false`)
+        // never flash at `(0, 0)` before `apply_layout()` sets exact bounds and visibility.
+        // SAFETY: validating visibility on an already-validated HWND.
+        let initially_visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
         REGISTRY.with(|reg| {
             let mut reg = reg.borrow_mut();
             reg.cards.push(RegisteredCard {
                 hwnd,
                 label: label.clone(),
                 subclass_active: true,
+                desired_visible: initially_visible,
+                keyboard_focus_enabled: false,
             });
             reg.ensure_hooks();
         });
@@ -235,6 +260,156 @@ impl DesktopWidgetPin {
 
     pub fn hwnd_raw(&self) -> isize {
         self.hwnd.0 as isize
+    }
+
+    /// Moves and resizes the widget card in exact physical pixels without flickering
+    /// or stealing focus. Re-applies once if a cross-monitor `WM_DPICHANGED` alters the rect.
+    pub fn set_bounds(&self, rect: PixelRect) {
+        // SAFETY: validate owned HWND before querying/mutating bounds.
+        if !unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
+            return;
+        }
+        let target_w = rect.width().max(1);
+        let target_h = rect.height().max(1);
+
+        let mut cur = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut cur) }.is_ok()
+            && cur.left == rect.left
+            && cur.top == rect.top
+            && cur.right - cur.left == target_w
+            && cur.bottom - cur.top == target_h
+        {
+            return;
+        }
+
+        // SAFETY: valid top-level card HWND on owning UI thread.
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                rect.left,
+                rect.top,
+                target_w,
+                target_h,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+
+        // Cross-monitor DPI transitions cause gpui's WM_DPICHANGED handler to apply
+        // Windows's suggested rect; re-apply once at the destination DPI if needed.
+        if unsafe { GetWindowRect(self.hwnd, &mut cur) }.is_ok()
+            && (cur.left != rect.left
+                || cur.top != rect.top
+                || cur.right - cur.left != target_w
+                || cur.bottom - cur.top != target_h)
+        {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    rect.left,
+                    rect.top,
+                    target_w,
+                    target_h,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+        }
+    }
+
+    /// Shows or hides the widget card without stealing focus. Hidden cards stay hidden
+    /// across `Win + D` and foreground repins until shown again.
+    pub fn set_visible(&self, visible: bool) {
+        REGISTRY.with(|reg| {
+            let mut reg = reg.borrow_mut();
+            if let Some(entry) = reg.cards.iter_mut().find(|c| c.hwnd == self.hwnd) {
+                entry.desired_visible = visible;
+            }
+        });
+
+        // SAFETY: validate owned HWND before toggling visibility.
+        if !unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
+            return;
+        }
+        let currently_visible = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+        if currently_visible == visible {
+            return;
+        }
+        unsafe {
+            if visible {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+        if visible {
+            let _ = repin_all_widgets("set_visible_show");
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        REGISTRY.with(|reg| {
+            reg.borrow()
+                .cards
+                .iter()
+                .find(|c| c.hwnd == self.hwnd)
+                .map(|c| c.desired_visible)
+                .unwrap_or(false)
+        })
+    }
+
+    /// Re-pins the widget stack immediately above the desktop shell host.
+    pub fn repin(&self) {
+        let _ = repin_all_widgets("card_repin");
+    }
+
+    /// Temporarily allows keyboard focus/activation while an inline text input is active,
+    /// keeping `WS_EX_TOOLWINDOW` and clamping z-order to the desktop layer in `WM_WINDOWPOSCHANGING`.
+    /// Passing `false` cleanly restores `WS_EX_NOACTIVATE` + `MA_NOACTIVATE`.
+    pub fn set_keyboard_focus_enabled(&self, enabled: bool) {
+        // SAFETY: validate owned HWND before mutating styles or focus.
+        if !unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
+            return;
+        }
+        REGISTRY.with(|reg| {
+            let mut reg = reg.borrow_mut();
+            if let Some(entry) = reg.cards.iter_mut().find(|c| c.hwnd == self.hwnd) {
+                entry.keyboard_focus_enabled = enabled;
+            }
+        });
+        apply_keyboard_focus_style(self.hwnd, enabled);
+        if enabled {
+            // SAFETY: invoked synchronously from a user click inside this card on the UI thread.
+            unsafe {
+                let _ = SetForegroundWindow(self.hwnd);
+                let _ = SetFocus(Some(self.hwnd));
+            }
+            let _ = repin_all_widgets("keyboard_focus_on");
+        }
+    }
+}
+
+fn apply_keyboard_focus_style(hwnd: HWND, enabled: bool) {
+    // SAFETY: valid top-level card HWND on owning UI thread.
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let next_ex = if enabled {
+            (ex_style & !WS_EX_NOACTIVATE.0) | WS_EX_TOOLWINDOW.0
+        } else {
+            ex_style | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0
+        };
+        if next_ex != ex_style {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
     }
 }
 
@@ -289,11 +464,11 @@ pub fn repin_all_widgets(reason: &str) -> Result<()> {
     }
     let _guard = Guard;
 
-    let cards: Vec<(HWND, String)> = REGISTRY.with(|reg| {
+    let cards: Vec<(HWND, String, bool)> = REGISTRY.with(|reg| {
         reg.borrow()
             .cards
             .iter()
-            .map(|c| (c.hwnd, c.label.clone()))
+            .map(|c| (c.hwnd, c.label.clone(), c.desired_visible))
             .collect()
     });
     if cards.is_empty() {
@@ -303,9 +478,25 @@ pub fn repin_all_widgets(reason: &str) -> Result<()> {
     let shell = desktop_shell_hwnd();
     let debug = DEBUG_LOGGING.load(Ordering::Relaxed);
 
-    for (hwnd, label) in &cards {
+    for (hwnd, label, desired_visible) in &cards {
         // SAFETY: guard against stale destroyed HWNDs.
         if !unsafe { IsWindow(Some(*hwnd)) }.as_bool() {
+            continue;
+        }
+        if !*desired_visible {
+            if unsafe { IsWindowVisible(*hwnd) }.as_bool() {
+                unsafe {
+                    let _ = SetWindowPos(
+                        *hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_HIDEWINDOW,
+                    );
+                }
+            }
             continue;
         }
 
@@ -620,8 +811,36 @@ unsafe extern "system" fn subclass_proc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => {
+            let focus_enabled = REGISTRY.with(|reg| {
+                reg.borrow()
+                    .cards
+                    .iter()
+                    .find(|c| c.hwnd == hwnd)
+                    .is_some_and(|c| c.keyboard_focus_enabled)
+            });
+            if focus_enabled {
+                return LRESULT(MA_ACTIVATE as isize);
+            }
             // Never steal focus or raise z-order on click, while still forwarding the mouse event.
             return LRESULT(MA_NOACTIVATE as isize);
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                let was_enabled = REGISTRY.with(|reg| {
+                    let mut reg = reg.borrow_mut();
+                    if let Some(entry) = reg.cards.iter_mut().find(|c| c.hwnd == hwnd)
+                        && entry.keyboard_focus_enabled
+                    {
+                        entry.keyboard_focus_enabled = false;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if was_enabled {
+                    apply_keyboard_focus_style(hwnd, false);
+                }
+            }
         }
         WM_NCHITTEST => {
             // Keep the window strictly non-draggable by disallowing HTCAPTION.
@@ -689,4 +908,253 @@ unsafe extern "system" fn subclass_proc(
 
     // SAFETY: pass unhandled messages down to gpui's window procedure intact.
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// Returns the current cursor position in physical virtual-screen coordinates.
+pub fn get_cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    // SAFETY: reading cursor position into stack `POINT`.
+    unsafe { GetCursorPos(&mut pt) }.ok()?;
+    Some((pt.x, pt.y))
+}
+
+/// Returns the DPI scale factor of the monitor containing physical point `(x, y)`.
+pub fn monitor_scale_at_point(x: i32, y: i32) -> f32 {
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let pt = POINT { x, y };
+    // SAFETY: querying nearest monitor handle for physical point.
+    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    let mut dx = 96u32;
+    let mut dy = 96u32;
+    if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.is_ok() && dx > 0 {
+        dx as f32 / 96.0
+    } else {
+        1.0
+    }
+}
+
+/// Positions a topmost borderless popup menu window in physical pixels, clamping it
+/// cleanly inside the nearest monitor's work area so short cards never clip menus.
+pub fn position_popup_window(hwnd_raw: isize, phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return;
+    }
+    let w = phys_w.max(1);
+    let h = phys_h.max(1);
+    let pt = POINT { x: phys_x, y: phys_y };
+    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let (mut x, mut y) = (phys_x, phys_y);
+    if unsafe { GetMonitorInfoW(hmon, &mut info) }.as_bool() {
+        let wa = info.rcWork;
+        let pad = 6;
+        if x + w > wa.right - pad {
+            x = (wa.right - pad - w).max(wa.left + pad);
+        }
+        if x < wa.left + pad {
+            x = wa.left + pad;
+        }
+        if y + h > wa.bottom - pad {
+            y = (wa.bottom - pad - h).max(wa.top + pad);
+        }
+        if y < wa.top + pad {
+            y = wa.top + pad;
+        }
+    }
+
+    // Apply clean borderless DWM settings (no blur/acrylic) and show topmost without clipping.
+    apply_dwm_frameless_attributes(hwnd);
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW);
+    }
+    // Re-apply once if crossing DPI monitors changed size via WM_DPICHANGED.
+    let mut cur = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut cur) }.is_ok()
+        && (cur.left != x || cur.top != y || cur.right - cur.left != w || cur.bottom - cur.top != h)
+    {
+        unsafe {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW);
+        }
+    }
+}
+
+/// RAII subclass guard for a shared context-menu popup window that signals `on_dismiss`
+/// whenever the popup loses activation (`WM_ACTIVATE(WA_INACTIVE)`).
+pub struct PopupDismissGuard {
+    hwnd: HWND,
+    state_ptr: *mut Sender<()>,
+    _not_send_sync: std::marker::PhantomData<*mut ()>,
+}
+
+impl PopupDismissGuard {
+    pub fn attach(hwnd_raw: isize, on_dismiss: Sender<()>) -> Result<Self> {
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            bail!("cannot attach PopupDismissGuard to invalid HWND {hwnd_raw:#x}");
+        }
+        let state_ptr = Box::into_raw(Box::new(on_dismiss));
+        let ok = unsafe {
+            SetWindowSubclass(
+                hwnd,
+                Some(popup_dismiss_proc),
+                POPUP_SUBCLASS_ID,
+                state_ptr as usize,
+            )
+        };
+        if !ok.as_bool() {
+            // SAFETY: subclass was not installed, reclaim box immediately.
+            unsafe { drop(Box::from_raw(state_ptr)) };
+            bail!("SetWindowSubclass failed for popup HWND {hwnd_raw:#x}");
+        }
+        Ok(Self {
+            hwnd,
+            state_ptr,
+            _not_send_sync: std::marker::PhantomData,
+        })
+    }
+}
+
+impl Drop for PopupDismissGuard {
+    fn drop(&mut self) {
+        if !self.hwnd.0.is_null() && unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
+            unsafe {
+                let _ = RemoveWindowSubclass(self.hwnd, Some(popup_dismiss_proc), POPUP_SUBCLASS_ID);
+            }
+        }
+        if !self.state_ptr.is_null() {
+            // SAFETY: subclass has been removed (or window destroyed), safe to reclaim.
+            unsafe { drop(Box::from_raw(self.state_ptr)) };
+            self.state_ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+unsafe extern "system" fn popup_dismiss_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid_subclass: usize,
+    ref_data: usize,
+) -> LRESULT {
+    match msg {
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && ref_data != 0 {
+                // SAFETY: `ref_data` stays valid until `PopupDismissGuard::drop` removes the subclass.
+                let tx = unsafe { &*(ref_data as *const Sender<()>) };
+                let _ = tx.try_send(());
+            }
+        }
+        WM_NCDESTROY => {
+            unsafe {
+                let _ = RemoveWindowSubclass(hwnd, Some(popup_dismiss_proc), uid_subclass);
+            }
+        }
+        _ => {}
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// Short-lived RAII `WH_MOUSE_LL` watcher installed ONLY while a context menu popup is open.
+/// Dismisses the popup when `WM_LBUTTONDOWN` / `WM_RBUTTONDOWN` / `WM_MBUTTONDOWN` falls outside
+/// `GetWindowRect(popup_hwnd)` (handles wallpaper, taskbar, other apps, and `WS_EX_NOACTIVATE` cards).
+/// Unhooks immediately on `Drop`. Must be created and dropped on the UI thread.
+pub struct PopupOutsideClickGuard {
+    id: u64,
+    released: bool,
+    _not_send_sync: std::marker::PhantomData<*mut ()>,
+}
+
+impl PopupOutsideClickGuard {
+    pub fn attach(popup_hwnd_raw: isize, on_dismiss: Sender<()>) -> Result<Self> {
+        let popup_hwnd = HWND(popup_hwnd_raw as *mut c_void);
+        if popup_hwnd.0.is_null() || !unsafe { IsWindow(Some(popup_hwnd)) }.as_bool() {
+            bail!("cannot attach PopupOutsideClickGuard to invalid HWND {popup_hwnd_raw:#x}");
+        }
+
+        // Unhook any lingering previous watcher first so at most one WH_MOUSE_LL hook is active.
+        if let Some(prev) = MOUSE_LL_STATE.with(|slot| slot.borrow_mut().take()) {
+            // SAFETY: unhooks previous handle installed on this thread.
+            let _ = unsafe { UnhookWindowsHookEx(prev.hook) };
+        }
+
+        let id = MOUSE_LL_GUARD_SEQ.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: `mouse_ll_proc` matches `HOOKPROC`; `hMod = None`, `dwThreadId = 0` installs
+        // a process-local low-level mouse hook pumped on the calling UI thread.
+        let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), None, 0) }
+            .context("SetWindowsHookExW(WH_MOUSE_LL) failed")?;
+
+        MOUSE_LL_STATE.with(|slot| {
+            *slot.borrow_mut() = Some(MouseLlState {
+                id,
+                hook,
+                popup_hwnd,
+                on_dismiss,
+            });
+        });
+
+        Ok(Self {
+            id,
+            released: false,
+            _not_send_sync: std::marker::PhantomData,
+        })
+    }
+}
+
+impl Drop for PopupOutsideClickGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let removed = MOUSE_LL_STATE.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if guard.as_ref().is_some_and(|st| st.id == self.id) {
+                guard.take()
+            } else {
+                None
+            }
+        });
+        if let Some(state) = removed {
+            // SAFETY: handle returned by `SetWindowsHookExW` on this thread and not yet unhooked.
+            let _ = unsafe { UnhookWindowsHookEx(state.hook) };
+        }
+    }
+}
+
+unsafe extern "system" fn mouse_ll_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if ncode == HC_ACTION as i32 && lparam.0 != 0 {
+        let msg = wparam.0 as u32;
+        if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
+            // SAFETY: Win32 guarantees `lparam` points to `MSLLHOOKSTRUCT` for `WH_MOUSE_LL`.
+            let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+            let pt = info.pt;
+            MOUSE_LL_STATE.with(|slot| {
+                if let Ok(guard) = slot.try_borrow()
+                    && let Some(st) = guard.as_ref()
+                {
+                    if unsafe { IsWindow(Some(st.popup_hwnd)) }.as_bool() {
+                        let mut rect = RECT::default();
+                        if unsafe { GetWindowRect(st.popup_hwnd, &mut rect) }.is_ok() {
+                            let outside = pt.x < rect.left
+                                || pt.x >= rect.right
+                                || pt.y < rect.top
+                                || pt.y >= rect.bottom;
+                            if outside {
+                                let _ = st.on_dismiss.try_send(());
+                            }
+                        }
+                    } else {
+                        let _ = st.on_dismiss.try_send(());
+                    }
+                }
+            });
+        }
+    }
+    // SAFETY: always pass mouse input untouched to the hook chain.
+    unsafe { CallNextHookEx(None, ncode, wparam, lparam) }
 }

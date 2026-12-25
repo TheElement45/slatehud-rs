@@ -27,3 +27,9 @@ slate-core = { path = "crates/slate-core" }
 slate-win32 = { path = "crates/slate-win32" }
 toml = "1.2"
 windows = "0.62"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

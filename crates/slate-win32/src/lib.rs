@@ -1,14 +1,17 @@
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod accent;
 pub mod audio;
 pub mod audio_fft;
 pub mod battery;
+pub mod clipboard;
 pub mod desktop;
 pub mod display;
 pub mod elevated;
 pub(crate) mod http;
 pub mod icons;
+pub mod instance;
 pub mod launcher;
 pub mod media;
 pub mod network;
@@ -16,15 +19,28 @@ pub mod scanners;
 pub mod telemetry;
 pub mod tray;
 
+pub use accent::{AccentWatcher, read_windows_accent_color};
 pub use audio::AudioController;
 pub use audio_fft::{VisualizerEngine, VisualizerSnapshot};
 pub use battery::{BatteryMonitor, cycle_power_mode, read_power_mode, set_power_mode};
-pub use desktop::{DesktopDebugStats, DesktopWidgetPin, repin_all_widgets};
+pub use clipboard::set_clipboard_text;
+pub use desktop::{
+    DesktopDebugStats, DesktopWidgetPin, PopupDismissGuard, PopupOutsideClickGuard,
+    get_cursor_pos, monitor_scale_at_point, position_popup_window, repin_all_widgets,
+};
 pub use display::{DisplayProbe, ensure_per_monitor_dpi_v2};
 pub use elevated::{DnsApplyError, apply_dns_command, apply_dns_direct, is_process_elevated};
 pub use icons::{
-    ICON_CACHE_GC_MAX_AGE_SECS, ICON_SIZE_PX, ensure_fallback_icon, extract_icon_png_atomic,
-    gc_icon_cache,
+    APP_ICON_RESOURCE_ID, ICON_CACHE_GC_MAX_AGE_SECS, ICON_SIZE_PX, OwnedHIcon, WindowIconGuard,
+    apply_window_icon, bring_window_to_foreground, ensure_fallback_icon, extract_icon_png_atomic,
+    gc_icon_cache, load_embedded_icon, set_window_immersive_dark_mode,
+};
+pub use instance::{
+    OPEN_SETTINGS_MESSAGE_NAME, SINGLE_INSTANCE_MUTEX_NAME, SingleInstanceGuard, TRAY_WINDOW_CLASS,
+    attach_parent_console, install_start_menu_shortcut, is_autostart_enabled,
+    is_start_menu_shortcut_installed, notify_running_instance_open_settings,
+    register_open_settings_message, remove_start_menu_shortcut, set_autostart_enabled,
+    start_menu_shortcut_path,
 };
 pub use launcher::{launch_app_or_uri, open_folder, pick_game_target_exe, reveal_in_explorer};
 pub use media::MediaEngine;

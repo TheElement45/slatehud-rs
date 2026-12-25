@@ -1,0 +1,651 @@
+//! System widget card (`CPU`, `GPU`, `VRAM`, `RAM`, `Pagefile`, optional dual sparkline).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui::{AsyncApp, Context, FontWeight, MouseButton, Render, Window, div, prelude::*, px};
+use slate_core::{Config, StatCardStyle};
+use slate_win32::launch_app_or_uri;
+
+use crate::menu::MenuItem;
+use crate::state::{
+    AppState, dismiss_menu, mutate_config, notify_all_cards, open_suite_menu, open_theme_picker,
+    sync_all_viewports,
+};
+use crate::theme::{
+    FONT_ICON, SmoothBarState, TextTooltip, ThemeColors, card_container, dual_sparkline,
+    progress_bar,
+};
+
+pub struct SystemCardView {
+    state: Rc<RefCell<AppState>>,
+    bars: SmoothBarState,
+    anim_running: bool,
+}
+
+impl SystemCardView {
+    pub fn new(state: Rc<RefCell<AppState>>) -> Self {
+        Self {
+            state,
+            bars: SmoothBarState::default(),
+            anim_running: false,
+        }
+    }
+
+    pub fn on_telemetry_tick(&mut self, cx: &mut Context<Self>) {
+        let (animate, cpu_pct, gpu_pct, vram_pct, ram_pct, pf_pct) = {
+            let st = self.state.borrow();
+            let animate = st.cfg.ui_animations && !st.visualizer_hidden;
+            let gpu_pct = st
+                .gpu
+                .as_ref()
+                .filter(|g| !g.paused_on_battery)
+                .map(|g| g.usage_pct as f32)
+                .unwrap_or(0.0);
+            let vram_pct = st
+                .gpu
+                .as_ref()
+                .filter(|g| !g.paused_on_battery)
+                .and_then(|g| match (g.vram_used_mib, g.vram_total_mib) {
+                    (Some(u), Some(t)) if t > 0 => Some((u as f64 / t as f64 * 100.0) as f32),
+                    _ => None,
+                })
+                .unwrap_or(0.0);
+            let pf_pct = st.pagefile.as_ref().map(|p| p.pct as f32).unwrap_or(0.0);
+            (
+                animate,
+                st.cpu.usage_pct as f32,
+                gpu_pct,
+                vram_pct,
+                st.ram.pct as f32,
+                pf_pct,
+            )
+        };
+        let now = Instant::now();
+        let mut started = false;
+        started |= self.bars.set_target("cpu", cpu_pct, animate, now);
+        started |= self.bars.set_target("gpu", gpu_pct, animate, now);
+        started |= self.bars.set_target("vram", vram_pct, animate, now);
+        started |= self.bars.set_target("ram", ram_pct, animate, now);
+        started |= self.bars.set_target("pf", pf_pct, animate, now);
+        if !animate {
+            self.bars.snap_all();
+        }
+        if started && !self.anim_running {
+            self.anim_running = true;
+            cx.spawn(async move |this, cx: &mut AsyncApp| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
+                    let keep_going = this.update(cx, |view, cx| {
+                        let still = view.bars.tick(Instant::now());
+                        if !still {
+                            view.anim_running = false;
+                        }
+                        cx.notify();
+                        still
+                    });
+                    match keep_going {
+                        Ok(true) => {}
+                        _ => break,
+                    }
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn open_menu(&self, cx: &mut gpui::App) {
+        let (sys_hist, anim, shm, lhm, provider) = {
+            let st = self.state.borrow();
+            (
+                st.cfg.sys_history,
+                st.cfg.ui_animations,
+                st.cfg.sys_external_sensors_enabled,
+                st.cfg.sys_lhm_enabled,
+                st.cfg.sys_sensor_provider,
+            )
+        };
+        let on_off = |b: bool| if b { "On" } else { "Off" };
+
+        let st_h = Rc::clone(&self.state);
+        let st_a = Rc::clone(&self.state);
+        let st_s = Rc::clone(&self.state);
+        let st_l = Rc::clone(&self.state);
+        let st_p = Rc::clone(&self.state);
+
+        let extras = vec![
+            MenuItem::action(
+                format!("Toggle CPU/GPU history ({})", on_off(sys_hist)),
+                sys_hist,
+                move |cx| mutate_config(&st_h, cx, |c| c.sys_history = !c.sys_history),
+            ),
+            MenuItem::action(
+                format!("Toggle UI animations ({})", on_off(anim)),
+                anim,
+                move |cx| mutate_config(&st_a, cx, |c| c.ui_animations = !c.ui_animations),
+            ),
+            MenuItem::action(
+                format!("Toggle external sensors ({})", on_off(shm)),
+                shm,
+                move |cx| {
+                    mutate_config(&st_s, cx, |c| {
+                        c.sys_external_sensors_enabled = !c.sys_external_sensors_enabled;
+                    });
+                },
+            ),
+            MenuItem::action(
+                format!("Toggle LHM HTTP ({})", on_off(lhm)),
+                lhm,
+                move |cx| mutate_config(&st_l, cx, |c| c.sys_lhm_enabled = !c.sys_lhm_enabled),
+            ),
+            MenuItem::action(
+                format!("Sensor priority: {}", provider.as_str()),
+                false,
+                move |cx| {
+                    mutate_config(&st_p, cx, |c| {
+                        c.sys_sensor_provider = Config::next_sensor_provider(c.sys_sensor_provider);
+                    });
+                },
+            ),
+        ];
+
+        open_suite_menu(&self.state, extras, cx);
+    }
+}
+
+fn format_temp_power(temp_c: Option<f64>, power_w: Option<f64>) -> String {
+    let mut parts = Vec::with_capacity(2);
+    if let Some(t) = temp_c {
+        parts.push(format!("{t:.0}\u{00B0}C"));
+    }
+    if let Some(w) = power_w
+        && w >= 0.0
+    {
+        parts.push(format!("{w:.0}W"));
+    }
+    parts.join(" \u{00B7} ")
+}
+
+fn metric_row(
+    label: &str,
+    primary: String,
+    sub: String,
+    primary_color: gpui::Hsla,
+    sub_color: gpui::Hsla,
+    bar_pct: f32,
+    bar_color: gpui::Hsla,
+    modern: bool,
+    colors: ThemeColors,
+    scale: f32,
+    tooltip: Option<String>,
+) -> gpui::Stateful<gpui::Div> {
+    let id = gpui::SharedString::from(format!("sys-row-{label}"));
+    let combined = if !modern && !sub.is_empty() {
+        format!("{primary} ({sub})")
+    } else {
+        primary
+    };
+    let show_sub = modern && !sub.is_empty();
+
+    let mut row = div()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(1.5 * scale))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(4.0 * scale))
+                .text_size(px(10.6 * scale))
+                .line_height(px(13.5 * scale))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(colors.secondary)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(label.to_string()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0 * scale))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(if modern { 11.5 } else { 10.8 } * scale))
+                                .text_color(primary_color)
+                                .font_weight(FontWeight::BOLD)
+                                .whitespace_nowrap()
+                                .child(combined),
+                        )
+                        .when(show_sub, |d| {
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(10.7 * scale))
+                                    .text_color(sub_color)
+                                    .font_weight(FontWeight::NORMAL)
+                                    .child(sub),
+                            )
+                        }),
+                ),
+        )
+        .child(progress_bar(bar_pct, 3.5, colors, bar_color, scale));
+
+    if let Some(tip) = tooltip
+        && !tip.is_empty()
+    {
+        row = row.tooltip(TextTooltip::factory(tip, colors));
+    }
+    row
+}
+
+impl Render for SystemCardView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (colors, scale, modern, sys_history, cpu, gpu, ram, pagefile, cpu_hist, gpu_hist) = {
+            let st = self.state.borrow();
+            (
+                st.colors(),
+                st.ui_scale(),
+                st.cfg.stat_card_style == StatCardStyle::Modern,
+                st.cfg.sys_history,
+                st.cpu.clone(),
+                st.gpu.clone(),
+                st.ram.clone(),
+                st.pagefile.clone(),
+                st.cpu_history.iter().collect::<Vec<_>>(),
+                st.gpu_history.iter().collect::<Vec<_>>(),
+            )
+        };
+
+        let cpu_color = colors.severity_usage(cpu.usage_pct);
+        let cpu_bar_color = colors.bar_color_for(cpu_color);
+        let cpu_sub = format_temp_power(cpu.temp_c, cpu.power_w);
+        let cpu_sub_color = cpu
+            .temp_c
+            .map(|t| colors.severity_temp(t))
+            .unwrap_or(colors.muted);
+        let mut cpu_tip_lines = Vec::new();
+        if let Some(t) = cpu.temp_c {
+            cpu_tip_lines.push(format!(
+                "{}: {} ({t:.0}\u{00B0}C)",
+                cpu.temp_source.map(|s| s.as_str()).unwrap_or("Sensor"),
+                cpu.temp_name.as_deref().unwrap_or("CPU Temp")
+            ));
+        }
+        if let Some(w) = cpu.power_w {
+            cpu_tip_lines.push(format!(
+                "{}: {} ({w:.0} W)",
+                cpu.power_source.map(|s| s.as_str()).unwrap_or("Sensor"),
+                cpu.power_name.as_deref().unwrap_or("CPU Power")
+            ));
+        }
+        let cpu_tip = (!cpu_tip_lines.is_empty()).then(|| cpu_tip_lines.join("\n"));
+
+        // GPU + VRAM rows
+        let (gpu_primary, gpu_sub, gpu_pct, gpu_color, gpu_sub_color, gpu_bar_color, gpu_tip) =
+            match &gpu {
+                Some(g) if g.paused_on_battery => (
+                    "Paused".to_string(),
+                    "battery".to_string(),
+                    0.0f32,
+                    colors.muted,
+                    colors.muted,
+                    colors.muted,
+                    Some("NVML GPU polling paused on battery".to_string()),
+                ),
+                Some(g) => {
+                    let sub = format_temp_power(g.temp_c, g.power_w);
+                    let sc = g
+                        .temp_c
+                        .map(|t| colors.severity_temp(t))
+                        .unwrap_or(colors.muted);
+                    let src = g.source.map(|s| s.as_str()).unwrap_or("GPU");
+                    let pwr = g
+                        .power_w
+                        .map(|w| format!("{w:.0} W"))
+                        .unwrap_or_else(|| "Unavailable".to_string());
+                    let fan = g
+                        .fan_value
+                        .map(|f| format!("{f}{}", g.fan_unit))
+                        .unwrap_or_else(|| "Unavailable".to_string());
+                    (
+                        format!("{:.0}%", g.usage_pct),
+                        sub,
+                        g.usage_pct as f32,
+                        colors.text,
+                        sc,
+                        colors.accent,
+                        Some(format!("Source: {src}\nPower: {pwr}\nFan: {fan}")),
+                    )
+                }
+                None => (
+                    "Unavailable".to_string(),
+                    String::new(),
+                    0.0f32,
+                    colors.muted,
+                    colors.muted,
+                    colors.muted,
+                    Some("GPU telemetry unavailable".to_string()),
+                ),
+            };
+
+        let (vram_primary, vram_sub, vram_pct, vram_color, vram_bar_color, vram_tip) = match &gpu {
+            Some(g) if g.paused_on_battery => (
+                "Paused".to_string(),
+                String::new(),
+                0.0f32,
+                colors.muted,
+                colors.muted,
+                Some("GPU VRAM paused on battery".to_string()),
+            ),
+            Some(g) => match (g.vram_used_mib, g.vram_total_mib) {
+                (Some(used), Some(total)) if total > 0 => {
+                    let pct = (used as f64 / total as f64) * 100.0;
+                    let c = colors.severity_mem(pct);
+                    (
+                        format!("{pct:.0}%"),
+                        format!("{:.1} / {:.1} GB", used as f64 / 1024.0, total as f64 / 1024.0),
+                        pct as f32,
+                        c,
+                        colors.bar_color_for(c),
+                        Some(format!("{pct:.0}% dedicated GPU memory used")),
+                    )
+                }
+                _ => (
+                    "Unavailable".to_string(),
+                    String::new(),
+                    0.0f32,
+                    colors.muted,
+                    colors.muted,
+                    Some("VRAM usage unavailable".to_string()),
+                ),
+            },
+            None => (
+                "Unavailable".to_string(),
+                String::new(),
+                0.0f32,
+                colors.muted,
+                colors.muted,
+                Some("VRAM usage unavailable".to_string()),
+            ),
+        };
+
+        let ram_color = colors.severity_mem(ram.pct);
+        let ram_bar_color = colors.bar_color_for(ram_color);
+        let ram_sub = format!(
+            "{:.1} / {:.1} GB",
+            ram.used_bytes as f64 / 1_073_741_824.0,
+            ram.total_bytes as f64 / 1_073_741_824.0
+        );
+
+        let st_dismiss = Rc::clone(&self.state);
+        let st_title_m = Rc::clone(&self.state);
+        let st_title_r = Rc::clone(&self.state);
+        let st_theme = Rc::clone(&self.state);
+        let st_style = Rc::clone(&self.state);
+
+        let icon_btn = |id: &'static str, glyph: &'static str, tip: &'static str| {
+            div()
+                .id(id)
+                .w(px(16.0 * scale))
+                .h(px(16.0 * scale))
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(FONT_ICON)
+                .text_size(px(11.0 * scale))
+                .text_color(colors.muted)
+                .cursor_pointer()
+                .hover(move |s| s.text_color(colors.accent))
+                .tooltip(TextTooltip::factory(tip, colors))
+                .child(glyph)
+        };
+
+        let row_gap = if modern { 3.0 } else { 4.5 } * scale;
+
+        card_container(colors, scale)
+            .px(px(16.0 * scale))
+            .pt(px(9.0 * scale))
+            .pb(px(8.0 * scale))
+            .justify_between()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_, _, _, cx| {
+                    dismiss_menu(&st_dismiss, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.open_menu(cx);
+                }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(if modern { 3.5 } else { 5.0 } * scale))
+                    .child(
+                        // Header row: SYSTEM + theme + style + taskmgr icons
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .h(px(16.0 * scale))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .id("sys-title")
+                                    .text_size(px(11.4 * scale))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(colors.primary)
+                                    .cursor_pointer()
+                                    .tooltip(TextTooltip::factory(
+                                        "Click: Task Manager\nMiddle-click: single-row / wrap\nRight-click: realign layout",
+                                        colors,
+                                    ))
+                                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                        let _ = launch_app_or_uri("taskmgr.exe", None, None);
+                                    })
+                                    .on_mouse_down(MouseButton::Middle, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        mutate_config(&st_title_m, cx, |c| {
+                                            c.layout_wrap = !c.layout_wrap;
+                                        });
+                                    })
+                                    .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        st_title_r.borrow_mut().apply_layout();
+                                        sync_all_viewports(&st_title_r, cx);
+                                        notify_all_cards(&st_title_r, cx);
+                                    })
+                                    .child("SYSTEM"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0 * scale))
+                                    .child(
+                                        icon_btn("sys-btn-theme", "\u{E790}", "Switch SlateHUD theme")
+                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                open_theme_picker(&st_theme, cx);
+                                            }),
+                                    )
+                                    .child(
+                                        icon_btn(
+                                            "sys-btn-style",
+                                            if modern { "\u{E8FD}" } else { "\u{E80A}" },
+                                            if modern {
+                                                "Switch telemetry cards to Classic layout"
+                                            } else {
+                                                "Switch telemetry cards to Modern layout"
+                                            },
+                                        )
+                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            mutate_config(&st_style, cx, |c| {
+                                                c.stat_card_style = match c.stat_card_style {
+                                                    StatCardStyle::Modern => StatCardStyle::Classic,
+                                                    StatCardStyle::Classic => StatCardStyle::Modern,
+                                                };
+                                            });
+                                        }),
+                                    )
+                                    .child(
+                                        icon_btn("sys-btn-taskmgr", "\u{E9D9}", "Open Task Manager")
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                                let _ = launch_app_or_uri("taskmgr.exe", None, None);
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(row_gap))
+                            .child(metric_row(
+                                "CPU",
+                                format!("{:.0}%", cpu.usage_pct),
+                                cpu_sub,
+                                cpu_color,
+                                cpu_sub_color,
+                                self.bars.value_pct("cpu", cpu.usage_pct as f32),
+                                cpu_bar_color,
+                                modern,
+                                colors,
+                                scale,
+                                cpu_tip,
+                            ))
+                            .child(metric_row(
+                                "GPU",
+                                gpu_primary,
+                                gpu_sub,
+                                gpu_color,
+                                gpu_sub_color,
+                                self.bars.value_pct("gpu", gpu_pct),
+                                gpu_bar_color,
+                                modern,
+                                colors,
+                                scale,
+                                gpu_tip,
+                            ))
+                            .child(div().w_full().my(px(0.5 * scale)).h(px(1.0)).bg(colors.divider))
+                            .when(modern, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(10.4 * scale))
+                                        .line_height(px(12.0 * scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(colors.muted)
+                                        .mt(px(-1.0 * scale))
+                                        .child("Memory"),
+                                )
+                            })
+                            .child(metric_row(
+                                "VRAM",
+                                vram_primary,
+                                vram_sub,
+                                vram_color,
+                                colors.muted,
+                                self.bars.value_pct("vram", vram_pct),
+                                vram_bar_color,
+                                modern,
+                                colors,
+                                scale,
+                                vram_tip,
+                            ))
+                            .child(metric_row(
+                                "RAM",
+                                format!("{:.0}%", ram.pct),
+                                ram_sub,
+                                ram_color,
+                                colors.muted,
+                                self.bars.value_pct("ram", ram.pct as f32),
+                                ram_bar_color,
+                                modern,
+                                colors,
+                                scale,
+                                Some(format!("{:.1}% physical memory in use", ram.pct)),
+                            ))
+                            .when_some(pagefile, |d, pf| {
+                                let pf_color = colors.severity_mem(pf.pct);
+                                let pf_bar = colors.bar_color_for(pf_color);
+                                let pf_sub = format!(
+                                    "{:.1} / {:.1} GB",
+                                    pf.used_bytes as f64 / 1_073_741_824.0,
+                                    pf.total_bytes as f64 / 1_073_741_824.0
+                                );
+                                d.child(metric_row(
+                                    "Pagefile",
+                                    format!("{:.0}%", pf.pct),
+                                    pf_sub,
+                                    pf_color,
+                                    colors.muted,
+                                    self.bars.value_pct("pf", pf.pct as f32),
+                                    pf_bar,
+                                    modern,
+                                    colors,
+                                    scale,
+                                    Some("Pagefile usage only (excludes physical RAM)".to_string()),
+                                ))
+                            }),
+                    ),
+            )
+            .when(sys_history, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .mt(px(4.0 * scale))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0 * scale))
+                        .child(
+                            div()
+                                .text_size(px(10.0 * scale))
+                                .line_height(px(12.5 * scale))
+                                .text_color(colors.secondary)
+                                .child("Recent load (CPU / GPU)"),
+                        )
+                        .child(dual_sparkline(
+                            cpu_hist,
+                            Some(gpu_hist),
+                            Some(100.0),
+                            colors.accent,
+                            colors.history2,
+                            colors.divider,
+                            18.0,
+                            scale,
+                        )),
+                )
+            })
+    }
+}

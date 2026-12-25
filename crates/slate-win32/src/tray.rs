@@ -1,6 +1,9 @@
-//! Minimal RAII native Win32 system tray icon with `Reload Layout` and `Quit`.
+//! RAII native Win32 system tray icon with embedded `IDI_APP_ICON`, left-click/double-click
+//! opening Settings, `SlateHUD.OpenSettings` second-launch IPC listener, and streamlined
+//! right-click menu (`Open Settings`, `Reload Layout`, `Start with Windows`, `Quit`).
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -11,25 +14,34 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HMENU,
-    IDI_APPLICATION, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, HMENU, IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetMenuDefaultItem, SetWindowLongPtrW, SM_CXSMICON, SM_CYSMICON,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
     TranslateMessage, UnregisterClassW, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::icons::{OwnedHIcon, load_embedded_icon};
+use crate::instance::{TRAY_WINDOW_CLASS, register_open_settings_message};
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 42;
-const CMD_RELOAD_LAYOUT: usize = 1001;
-const CMD_QUIT: usize = 1002;
+const CMD_OPEN_SETTINGS: usize = 1001;
+const CMD_RELOAD_LAYOUT: usize = 1002;
+const CMD_TOGGLE_AUTOSTART: usize = 1003;
+const CMD_QUIT: usize = 1004;
 const TRAY_ICON_ID: u32 = 1;
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static OPEN_SETTINGS_MSG: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
+    OpenSettings,
     ReloadLayout,
+    ToggleAutostart,
     Quit,
 }
 
@@ -47,6 +59,7 @@ impl Drop for OwnedMenu {
 struct OwnedTrayWindow {
     hwnd: HWND,
     hinstance: HINSTANCE,
+    class_name: HSTRING,
     registered_class: bool,
 }
 
@@ -58,7 +71,7 @@ impl Drop for OwnedTrayWindow {
         }
         if self.registered_class {
             // SAFETY: unregistering our class after its window has been destroyed.
-            let _ = unsafe { UnregisterClassW(w!("SlateHudTrayMessageWindow"), Some(self.hinstance)) };
+            let _ = unsafe { UnregisterClassW(PCWSTR(self.class_name.as_ptr()), Some(self.hinstance)) };
         }
     }
 }
@@ -66,13 +79,21 @@ impl Drop for OwnedTrayWindow {
 struct NotifyIconGuard {
     hwnd: HWND,
     added: bool,
+    _owned_icon: Option<OwnedHIcon>,
 }
 
 impl NotifyIconGuard {
     fn add(&mut self, tooltip: &str) {
-        // Shared system icon does not need DestroyIcon.
-        // SAFETY: loading built-in shared application icon.
-        let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+        // Prefer embedded `IDI_APP_ICON` at small-icon metrics; fall back to shared system icon.
+        // SAFETY: querying standard small-icon dimensions.
+        let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) };
+        let embedded = load_embedded_icon(cx, cy);
+        let icon = match embedded.as_ref() {
+            Some(owned) => owned.raw(),
+            // Shared system icon does not need DestroyIcon.
+            None => unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default(),
+        };
+
         let mut data = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
@@ -89,7 +110,9 @@ impl NotifyIconGuard {
 
         // SAFETY: `data` has initialized `cbSize`, valid `hWnd`, and NUL-terminated tip.
         self.added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool();
+        self._owned_icon = embedded;
     }
+
     fn delete(&mut self) {
         if self.added {
             let data = NOTIFYICONDATAW {
@@ -102,6 +125,7 @@ impl NotifyIconGuard {
             let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
             self.added = false;
         }
+        self._owned_icon = None;
     }
 }
 
@@ -114,12 +138,14 @@ impl Drop for NotifyIconGuard {
 struct TrayContext {
     tx: Sender<TrayEvent>,
     tooltip: String,
+    autostart_enabled: Arc<AtomicBool>,
     icon_guard: NotifyIconGuard,
 }
 
 /// System tray handle running a dedicated message-only Win32 thread.
 pub struct SystemTray {
-    hwnd_raw: std::sync::Arc<std::sync::atomic::AtomicIsize>,
+    hwnd_raw: Arc<AtomicIsize>,
+    autostart_enabled: Arc<AtomicBool>,
     events_rx: Receiver<TrayEvent>,
     thread: Option<JoinHandle<()>>,
 }
@@ -129,13 +155,15 @@ impl SystemTray {
         let tooltip = tooltip.into();
         let (tx, events_rx) = bounded::<TrayEvent>(16);
         let (ready_tx, ready_rx) = bounded::<isize>(1);
-        let hwnd_raw = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(0));
-        let thread_hwnd = std::sync::Arc::clone(&hwnd_raw);
+        let hwnd_raw = Arc::new(AtomicIsize::new(0));
+        let autostart_enabled = Arc::new(AtomicBool::new(false));
+        let thread_hwnd = Arc::clone(&hwnd_raw);
+        let thread_autostart = Arc::clone(&autostart_enabled);
 
         let thread = thread::Builder::new()
             .name("slate-tray".to_string())
             .spawn(move || {
-                tray_thread_main(tx, tooltip, ready_tx);
+                tray_thread_main(tx, tooltip, thread_autostart, ready_tx);
             })
             .expect("failed to spawn slate-tray thread");
 
@@ -145,9 +173,15 @@ impl SystemTray {
 
         Self {
             hwnd_raw,
+            autostart_enabled,
             events_rx,
             thread: Some(thread),
         }
+    }
+
+    /// Updates the checkmark state for the `Start with Windows` tray menu item.
+    pub fn set_autostart_enabled(&self, enabled: bool) {
+        self.autostart_enabled.store(enabled, Ordering::Release);
     }
 
     pub fn events(&self) -> &Receiver<TrayEvent> {
@@ -172,7 +206,12 @@ impl Drop for SystemTray {
     }
 }
 
-fn tray_thread_main(tx: Sender<TrayEvent>, tooltip: String, ready_tx: Sender<isize>) {
+fn tray_thread_main(
+    tx: Sender<TrayEvent>,
+    tooltip: String,
+    autostart_enabled: Arc<AtomicBool>,
+    ready_tx: Sender<isize>,
+) {
     // SAFETY: retrieving current module handle.
     let Ok(hmodule) = (unsafe { GetModuleHandleW(None) }) else {
         let _ = ready_tx.send(0);
@@ -180,26 +219,28 @@ fn tray_thread_main(tx: Sender<TrayEvent>, tooltip: String, ready_tx: Sender<isi
     };
     let hinstance = HINSTANCE(hmodule.0);
 
-    // SAFETY: register `TaskbarCreated` once so the icon survives Explorer restarts.
+    // SAFETY: register `TaskbarCreated` once so the icon survives Explorer restarts,
+    // and `SlateHUD.OpenSettings` so a second GUI launch wakes Settings.
     let taskbar_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     TASKBAR_CREATED_MSG.store(taskbar_msg, Ordering::Relaxed);
+    OPEN_SETTINGS_MSG.store(register_open_settings_message(), Ordering::Relaxed);
 
-    let class_name = w!("SlateHudTrayMessageWindow");
+    let class_name = HSTRING::from(TRAY_WINDOW_CLASS);
     let wc = WNDCLASSW {
         lpfnWndProc: Some(tray_wnd_proc),
         hInstance: hinstance,
-        lpszClassName: class_name,
+        lpszClassName: PCWSTR(class_name.as_ptr()),
         ..Default::default()
     };
-    // SAFETY: `wc` uses a static UTF-16 class name and valid window proc.
+    // SAFETY: `wc` uses an owned UTF-16 class name alive for the thread and a valid wndproc.
     let registered = unsafe { RegisterClassW(&wc) } != 0;
 
     // SAFETY: creating an unshown top-level tool window so it receives `TaskbarCreated`
-    // broadcasts and works cleanly with `SetForegroundWindow` for `TrackPopupMenu`.
+    // broadcasts, `SlateHUD.OpenSettings`, and works cleanly with `SetForegroundWindow`.
     let hwnd = match unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
-            class_name,
+            PCWSTR(class_name.as_ptr()),
             w!("SlateHUD Tray"),
             Default::default(),
             0,
@@ -216,7 +257,7 @@ fn tray_thread_main(tx: Sender<TrayEvent>, tooltip: String, ready_tx: Sender<isi
         _ => {
             if registered {
                 unsafe {
-                    let _ = UnregisterClassW(class_name, Some(hinstance));
+                    let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(hinstance));
                 }
             }
             let _ = ready_tx.send(0);
@@ -227,13 +268,19 @@ fn tray_thread_main(tx: Sender<TrayEvent>, tooltip: String, ready_tx: Sender<isi
     let _window_guard = OwnedTrayWindow {
         hwnd,
         hinstance,
+        class_name,
         registered_class: registered,
     };
 
     let mut ctx = Box::new(TrayContext {
         tx,
         tooltip,
-        icon_guard: NotifyIconGuard { hwnd, added: false },
+        autostart_enabled,
+        icon_guard: NotifyIconGuard {
+            hwnd,
+            added: false,
+            _owned_icon: None,
+        },
     });
     ctx.icon_guard.add(&ctx.tooltip);
 
@@ -266,17 +313,31 @@ fn tray_thread_main(tx: Sender<TrayEvent>, tooltip: String, ready_tx: Sender<isi
     }
 }
 
-fn show_tray_menu(hwnd: HWND, tx: &Sender<TrayEvent>) {
+fn show_tray_menu(hwnd: HWND, tx: &Sender<TrayEvent>, autostart_enabled: &Arc<AtomicBool>) {
     // SAFETY: creating popup menu owned by `OwnedMenu`.
     let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
     let menu = OwnedMenu(hmenu);
+    let autostart_flags = MF_STRING
+        | if autostart_enabled.load(Ordering::Acquire) {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
 
-    // SAFETY: appending menu items with static UTF-16 labels.
+    // SAFETY: appending streamlined menu items with static UTF-16 labels.
     unsafe {
+        let _ = AppendMenuW(menu.0, MF_STRING, CMD_OPEN_SETTINGS, w!("Open Settings"));
+        let _ = SetMenuDefaultItem(menu.0, CMD_OPEN_SETTINGS as u32, 0);
         let _ = AppendMenuW(menu.0, MF_STRING, CMD_RELOAD_LAYOUT, w!("Reload Layout"));
         let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            menu.0,
+            autostart_flags,
+            CMD_TOGGLE_AUTOSTART,
+            w!("Start with Windows"),
+        );
         let _ = AppendMenuW(menu.0, MF_STRING, CMD_QUIT, w!("Quit"));
     }
 
@@ -300,8 +361,14 @@ fn show_tray_menu(hwnd: HWND, tx: &Sender<TrayEvent>) {
     };
 
     match cmd.0 as usize {
+        CMD_OPEN_SETTINGS => {
+            let _ = tx.try_send(TrayEvent::OpenSettings);
+        }
         CMD_RELOAD_LAYOUT => {
             let _ = tx.try_send(TrayEvent::ReloadLayout);
+        }
+        CMD_TOGGLE_AUTOSTART => {
+            let _ = tx.try_send(TrayEvent::ToggleAutostart);
         }
         CMD_QUIT => {
             let _ = tx.try_send(TrayEvent::Quit);
@@ -319,14 +386,21 @@ unsafe extern "system" fn tray_wnd_proc(
     // SAFETY: `GWLP_USERDATA` points to `TrayContext` while the message loop is live.
     let ctx_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut TrayContext;
 
-    if msg == WM_TRAY_CALLBACK {
+    if msg == WM_TRAY_CALLBACK && !ctx_ptr.is_null() {
         let event = lparam.0 as u32;
-        if (event == WM_RBUTTONUP || event == WM_CONTEXTMENU || event == WM_LBUTTONUP)
-            && !ctx_ptr.is_null()
-        {
-            let ctx = unsafe { &*ctx_ptr };
-            show_tray_menu(hwnd, &ctx.tx);
+        let ctx = unsafe { &*ctx_ptr };
+        if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
+            let _ = ctx.tx.try_send(TrayEvent::OpenSettings);
+        } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+            show_tray_menu(hwnd, &ctx.tx, &ctx.autostart_enabled);
         }
+        return LRESULT(0);
+    }
+
+    let open_settings_msg = OPEN_SETTINGS_MSG.load(Ordering::Relaxed);
+    if open_settings_msg != 0 && msg == open_settings_msg && !ctx_ptr.is_null() {
+        let ctx = unsafe { &*ctx_ptr };
+        let _ = ctx.tx.try_send(TrayEvent::OpenSettings);
         return LRESULT(0);
     }
 

@@ -61,6 +61,7 @@ struct WakeSignal {
     lock: Mutex<bool>,
     cond: Condvar,
     follow_up: AtomicBool,
+    tl_duration_missing: AtomicBool,
     last_timeline_ms: AtomicU64,
     epoch: Instant,
 }
@@ -71,13 +72,16 @@ impl WakeSignal {
             lock: Mutex::new(false),
             cond: Condvar::new(),
             follow_up: AtomicBool::new(false),
+            tl_duration_missing: AtomicBool::new(false),
             last_timeline_ms: AtomicU64::new(0),
             epoch: Instant::now(),
         }
     }
 
     fn signal(&self, request_follow_up: bool) {
-        if !request_follow_up {
+        let bypass_throttle =
+            request_follow_up || self.tl_duration_missing.load(Ordering::Acquire);
+        if !bypass_throttle {
             let now_ms = self.epoch.elapsed().as_millis() as u64;
             let prev = self.last_timeline_ms.load(Ordering::Relaxed);
             if prev != 0 && now_ms.saturating_sub(prev) < PLAYER_TIMELINE_THROTTLE_MS {
@@ -265,6 +269,7 @@ struct ArtworkState {
     active_cover_accent: Option<[u8; 3]>,
     last_track_key: String,
     last_track_album: String,
+    last_duration_ms: u64,
     last_cover_hash: String,
     stale_cover_hash: String,
     stale_cover_source_track: String,
@@ -280,6 +285,7 @@ impl ArtworkState {
             return;
         }
         self.generation = self.generation.wrapping_add(1);
+        self.last_duration_ms = 0;
         if title == "No Track Playing" {
             self.last_cover_hash.clear();
             self.stale_cover_hash.clear();
@@ -316,6 +322,7 @@ impl ArtworkState {
         self.stale_cover_source_track.clear();
         self.last_track_key.clear();
         self.last_track_album.clear();
+        self.last_duration_ms = 0;
         self.online_lookup_key.clear();
         self.online_artwork_track.clear();
     }
@@ -1092,29 +1099,59 @@ fn build_snapshot(
         })
         .unwrap_or(PlaybackState::Stopped);
 
-    let (position_ms, duration_ms, progress_pct) = if let Ok(tl) = session.GetTimelineProperties() {
-        let start_ms = (tl.StartTime().map(|t| t.Duration).unwrap_or(0).max(0) / 10_000) as u64;
-        let end_ms = (tl.EndTime().map(|t| t.Duration).unwrap_or(0).max(0) / 10_000) as u64;
-        let raw_pos_ms = (tl.Position().map(|t| t.Duration).unwrap_or(0).max(0) / 10_000) as u64;
-        let elapsed_ms = tl.LastUpdatedTime().ok().and_then(|dt| {
-            let now_ft = now_filetime_100ns();
-            if dt.UniversalTime > 0 && now_ft > dt.UniversalTime {
-                Some(((now_ft - dt.UniversalTime) / 10_000) as u64)
+    let (position_ms, duration_ms, progress_pct) = {
+        let mut cached_dur = artwork
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_duration_ms;
+        if let Ok(tl) = session.GetTimelineProperties() {
+            let start_ticks = tl.StartTime().map(|t| t.Duration).unwrap_or(0).max(0);
+            let raw_end_ticks = tl.EndTime().map(|t| t.Duration).unwrap_or(0).max(0);
+            let max_seek_ticks = tl.MaxSeekTime().map(|t| t.Duration).unwrap_or(0).max(0);
+            let end_ticks = if raw_end_ticks > start_ticks {
+                raw_end_ticks
+            } else if max_seek_ticks > start_ticks {
+                max_seek_ticks
+            } else if cached_dur > 0 {
+                start_ticks.saturating_add((cached_dur as i64).saturating_mul(10_000))
             } else {
-                None
+                raw_end_ticks
+            };
+            let start_ms = (start_ticks / 10_000) as u64;
+            let end_ms = (end_ticks / 10_000) as u64;
+            let raw_pos_ms = (tl.Position().map(|t| t.Duration).unwrap_or(0).max(0) / 10_000) as u64;
+            let elapsed_ms = tl.LastUpdatedTime().ok().and_then(|dt| {
+                let now_ft = now_filetime_100ns();
+                if dt.UniversalTime > 0 && now_ft > dt.UniversalTime {
+                    Some(((now_ft - dt.UniversalTime) / 10_000) as u64)
+                } else {
+                    None
+                }
+            });
+            let (pos, dur, pct) = interpolate_position_ms(
+                raw_pos_ms,
+                start_ms,
+                end_ms,
+                state,
+                elapsed_ms,
+                PLAYER_POSITION_LEAD_MS,
+            );
+            if dur > 0 {
+                cached_dur = dur;
+                artwork
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .last_duration_ms = dur;
             }
-        });
-        interpolate_position_ms(
-            raw_pos_ms,
-            start_ms,
-            end_ms,
-            state,
-            elapsed_ms,
-            PLAYER_POSITION_LEAD_MS,
-        )
-    } else {
-        (0, 0, 0)
+            (pos, dur.max(cached_dur), pct)
+        } else {
+            (0, cached_dur, 0)
+        }
     };
+    wake.tl_duration_missing.store(
+        state == PlaybackState::Playing && duration_ms == 0,
+        Ordering::Release,
+    );
 
     let controls = pb_info.as_ref().and_then(|pb| pb.Controls().ok());
     let caps = MediaControlsCaps {
@@ -1383,10 +1420,12 @@ fn media_worker(
         };
 
         let is_playing = snap.state == PlaybackState::Playing;
+        let missing_duration = is_playing && snap.duration_ms == 0;
         if last_published.as_ref() != Some(&snap) {
             *shared.lock().unwrap_or_else(|e| e.into_inner()) = snap.clone();
-            let _ = events_tx.try_send(snap.clone());
-            last_published = Some(snap);
+            if events_tx.try_send(snap.clone()).is_ok() {
+                last_published = Some(snap);
+            }
         }
 
         if Instant::now() >= next_gc {
@@ -1401,6 +1440,8 @@ fn media_worker(
 
         let delay = if follow_up {
             Duration::from_millis(150)
+        } else if missing_duration {
+            Duration::from_millis(500)
         } else if is_playing {
             Duration::from_millis(1000)
         } else {

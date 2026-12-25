@@ -11,31 +11,191 @@ use anyhow::{Context as _, Result, bail};
 use image::imageops::FilterType;
 use image::{ImageFormat, RgbaImage};
 use slate_core::write_bytes_atomic;
+use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    SHDefExtractIconW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL, SHGetFileInfoW,
-    SHParseDisplayName,
+    IShellItemImageFactory, SHCreateItemFromParsingName, SHDefExtractIconW, SHFILEINFOW,
+    SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL, SHGetFileInfoW, SHParseDisplayName,
+    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetIconInfo, HICON, ICONINFO, IDI_APPLICATION, LoadIconW,
+    DestroyIcon, GetIconInfo, GetSystemMetrics, HICON, ICON_BIG, ICON_SMALL, ICONINFO,
+    IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindow, LR_DEFAULTCOLOR, LoadIconW, LoadImageW,
+    SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_RESTORE, SendMessageW,
+    SetForegroundWindow, ShowWindow, WM_SETICON,
 };
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{BOOL, HSTRING, PCWSTR};
+
+use crate::ComInitGuard;
 
 pub const ICON_SIZE_PX: u32 = 128;
 pub const ICON_CACHE_GC_MAX_AGE_SECS: u64 = 300; // 5 minutes
+/// Win32 resource ID matching `IDI_APP_ICON` in `assets/slatehud.rc`.
+pub const APP_ICON_RESOURCE_ID: u16 = 1;
 
 /// RAII wrapper for owned Win32 `HICON` handles (`DestroyIcon`).
-pub(crate) struct OwnedHIcon(pub(crate) HICON);
+pub struct OwnedHIcon(pub(crate) HICON);
 
 impl OwnedHIcon {
-    pub(crate) fn is_valid(&self) -> bool {
+    pub fn is_valid(&self) -> bool {
         !self.0.0.is_null()
+    }
+
+    pub(crate) fn raw(&self) -> HICON {
+        self.0
+    }
+}
+
+/// Loads `IDI_APP_ICON` from the current executable's embedded resources at `(width, height)`.
+/// Returns `None` cleanly if the resource is absent (e.g. unit-test binaries).
+pub fn load_embedded_icon(width: i32, height: i32) -> Option<OwnedHIcon> {
+    // SAFETY: querying the current executable module handle (never freed).
+    let hmod = unsafe { GetModuleHandleW(None) }.ok()?;
+    let res = PCWSTR(usize::from(APP_ICON_RESOURCE_ID) as *const u16);
+    // SAFETY: loading an integer resource ID with `IMAGE_ICON` without `LR_SHARED`
+    // returns an owned handle released by `OwnedHIcon::drop`.
+    let handle = unsafe {
+        LoadImageW(
+            Some(hmod.into()),
+            res,
+            IMAGE_ICON,
+            width.max(16),
+            height.max(16),
+            LR_DEFAULTCOLOR,
+        )
+    }
+    .ok()?;
+    let hicon = HICON(handle.0);
+    (!hicon.0.is_null()).then_some(OwnedHIcon(hicon))
+}
+
+/// RAII guard keeping per-window `ICON_BIG` / `ICON_SMALL` handles alive until the window closes.
+pub struct WindowIconGuard {
+    hwnd: isize,
+    _big: Option<OwnedHIcon>,
+    _small: Option<OwnedHIcon>,
+}
+
+impl Drop for WindowIconGuard {
+    fn drop(&mut self) {
+        if self.hwnd != 0 {
+            let hwnd = HWND(self.hwnd as *mut std::ffi::c_void);
+            // SAFETY: clear `WM_SETICON` references before `DestroyIcon` runs on `_big`/`_small`.
+            if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                unsafe {
+                    let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(0)));
+                    let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(0)));
+                }
+            }
+        }
+    }
+}
+
+/// Applies the embedded `IDI_APP_ICON` (with shared `IDI_APPLICATION` fallback) to a top-level HWND.
+pub fn apply_window_icon(hwnd_raw: isize) -> WindowIconGuard {
+    if hwnd_raw == 0 {
+        return WindowIconGuard {
+            hwnd: 0,
+            _big: None,
+            _small: None,
+        };
+    }
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    // SAFETY: reading standard system icon dimensions.
+    let (cx_big, cy_big, cx_sm, cy_sm) = unsafe {
+        (
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+        )
+    };
+    let big = load_embedded_icon(cx_big, cy_big);
+    let small = load_embedded_icon(cx_sm, cy_sm);
+    let fallback = if big.is_none() || small.is_none() {
+        // Shared system icon does not require DestroyIcon.
+        unsafe { LoadIconW(None, IDI_APPLICATION) }.ok()
+    } else {
+        None
+    };
+
+    let big_h = big
+        .as_ref()
+        .map(OwnedHIcon::raw)
+        .or(fallback)
+        .unwrap_or_default();
+    let small_h = small
+        .as_ref()
+        .map(OwnedHIcon::raw)
+        .or(fallback)
+        .unwrap_or_default();
+
+    // SAFETY: sending `WM_SETICON` while keeping owned icons alive inside `WindowIconGuard`.
+    unsafe {
+        if !big_h.0.is_null() {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(big_h.0 as isize)),
+            );
+        }
+        if !small_h.0.is_null() {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(small_h.0 as isize)),
+            );
+        }
+    }
+
+    WindowIconGuard {
+        hwnd: hwnd_raw,
+        _big: big,
+        _small: small,
+    }
+}
+
+/// Sets native dark/light titlebar chrome (`DWMWA_USE_IMMERSIVE_DARK_MODE`).
+/// Strictly titlebar color only (no acrylic/blur/backdrop attributes).
+pub fn set_window_immersive_dark_mode(hwnd_raw: isize, dark: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    let val = BOOL::from(dark);
+    // SAFETY: standard `DWMWA_USE_IMMERSIVE_DARK_MODE` BOOL attribute query/set.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            std::ptr::addr_of!(val).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
+    }
+}
+
+/// Restores a minimized window if needed and brings it to the foreground.
+pub fn bring_window_to_foreground(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    // SAFETY: best-effort foreground focus on our own existing HWND.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
     }
 }
 
@@ -103,7 +263,8 @@ pub fn ensure_fallback_icon(icon_dir: &Path) -> Result<PathBuf> {
 }
 
 /// Extracts a 128 px ARGB PNG for `(shortcut_path, source, icon_index)` and saves atomically to `output_path`.
-/// Uses `SHParseDisplayName` + PIDL `SHGetFileInfoW` for `shell:AppsFolder\` entries,
+/// Uses `SHCreateItemFromParsingName` + `IShellItemImageFactory::GetImage` (128 px) for
+/// `shell:AppsFolder\` UWP/Store entries (falling back to PIDL `SHGetFileInfoW`),
 /// `SHDefExtractIconW(..., 128)` for files/DLLs/EXEs/ICOs, and `SHGetFileInfoW` on `shortcut_path` as fallback.
 pub fn extract_icon_png_atomic(
     shortcut_path: Option<&Path>,
@@ -111,7 +272,18 @@ pub fn extract_icon_png_atomic(
     icon_index: i32,
     output_path: &Path,
 ) -> Result<bool> {
-    let icon = extract_owned_hicon(shortcut_path, source, icon_index);
+    let _com = ComInitGuard::init_mta();
+    let src_trim = source.trim();
+    if is_apps_folder_source(src_trim)
+        && let Some(owned_bmp) = extract_shell_item_bitmap(src_trim)
+        && let Ok(rgba) = hbitmap_to_rgba128(owned_bmp.0)
+    {
+        let png = encode_png(&rgba)?;
+        write_bytes_atomic(output_path, &png)?;
+        return Ok(true);
+    }
+
+    let icon = extract_owned_hicon(shortcut_path, src_trim, icon_index);
     let Some(owned) = icon else {
         return Ok(false);
     };
@@ -121,15 +293,91 @@ pub fn extract_icon_png_atomic(
     Ok(true)
 }
 
+fn is_apps_folder_source(src: &str) -> bool {
+    src.get(..17)
+        .is_some_and(|p| p.eq_ignore_ascii_case("shell:AppsFolder\\"))
+}
+
+fn extract_shell_item_bitmap(src_trim: &str) -> Option<OwnedBitmap> {
+    let src_w = HSTRING::from(src_trim);
+    // SAFETY: `ComInitGuard::init_mta()` is active on the calling thread; returned COM interface
+    // releases automatically on drop.
+    let factory: IShellItemImageFactory =
+        unsafe { SHCreateItemFromParsingName(&src_w, None) }.ok()?;
+    let target = SIZE {
+        cx: ICON_SIZE_PX as i32,
+        cy: ICON_SIZE_PX as i32,
+    };
+    for flags in [SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, SIIGBF_BIGGERSIZEOK] {
+        // SAFETY: `GetImage` returns an owned `HBITMAP` transferred directly into `OwnedBitmap`.
+        if let Ok(hbm) = unsafe { factory.GetImage(target, flags) }
+            && !hbm.0.is_null()
+        {
+            return Some(OwnedBitmap(hbm));
+        }
+    }
+    None
+}
+
+fn hbitmap_to_rgba128(hbm: HBITMAP) -> Result<RgbaImage> {
+    // SAFETY: `hdc` is owned and released via `OwnedDc::drop`.
+    let hdc = OwnedDc(unsafe { CreateCompatibleDC(None) });
+    if hdc.0.0.is_null() {
+        bail!("CreateCompatibleDC failed");
+    }
+    let (w, h) = query_bitmap_size(hbm)?;
+    let mut pixels = read_bitmap_bgra_topdown(hdc.0, hbm, w, h)?;
+
+    let mut has_alpha = false;
+    let mut seems_premultiplied = true;
+    for px in pixels.chunks_exact_mut(4) {
+        px.swap(0, 2); // BGRA -> RGBA
+        let a = px[3];
+        if a != 0 {
+            has_alpha = true;
+        }
+        if px[0] > a || px[1] > a || px[2] > a {
+            seems_premultiplied = false;
+        }
+    }
+
+    if !has_alpha {
+        for px in pixels.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+    } else if seems_premultiplied {
+        for px in pixels.chunks_exact_mut(4) {
+            let a = u16::from(px[3]);
+            if a > 0 && a < 255 {
+                let half = a / 2;
+                px[0] = ((u16::from(px[0]) * 255 + half) / a).min(255) as u8;
+                px[1] = ((u16::from(px[1]) * 255 + half) / a).min(255) as u8;
+                px[2] = ((u16::from(px[2]) * 255 + half) / a).min(255) as u8;
+            }
+        }
+    }
+
+    let img = RgbaImage::from_raw(w as u32, h as u32, pixels)
+        .context("failed to construct RgbaImage from shell item bitmap")?;
+    if img.width() == ICON_SIZE_PX && img.height() == ICON_SIZE_PX {
+        Ok(img)
+    } else {
+        Ok(image::imageops::resize(
+            &img,
+            ICON_SIZE_PX,
+            ICON_SIZE_PX,
+            FilterType::Lanczos3,
+        ))
+    }
+}
+
 fn extract_owned_hicon(
     shortcut_path: Option<&Path>,
     source: &str,
     icon_index: i32,
 ) -> Option<OwnedHIcon> {
     let src_trim = source.trim();
-    let is_apps_folder = src_trim
-        .get(..17)
-        .is_some_and(|p| p.eq_ignore_ascii_case("shell:AppsFolder\\"));
+    let is_apps_folder = is_apps_folder_source(src_trim);
 
     if is_apps_folder {
         let src_w = HSTRING::from(src_trim);

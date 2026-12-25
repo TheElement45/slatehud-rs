@@ -12,7 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use slate_core::{
     CandidateExe, EPIC_CATALOG_CACHE_MAX_BYTES, EXCLUDED_INSTALL_DIRS,
-    EXCLUDED_TOP_LEVEL_GAME_FOLDERS, GAME_DEFAULT_FAVORITE_LIMIT, GameCatalog, GameCategory,
+    EXCLUDED_TOP_LEVEL_GAME_FOLDERS, GAME_CATALOG_VERSION, GAME_DEFAULT_FAVORITE_LIMIT,
+    GameCatalog, GameCategory,
     GameOverrideRule, GameRecord, GameSourceKind, GenreCache, PlatformEntry, SourceScanResult,
     apply_game_override, categorize_game_by_title, choose_game_target, clamp_favorite_limit,
     clean_game_title, clean_steam_title, default_cache_dir, default_data_dir, expand_env_vars,
@@ -573,7 +574,7 @@ pub fn scan_games(opts: &GameScanOptions) -> Result<GameScanReport> {
     }
 
     let catalog = GameCatalog {
-        version: 1,
+        version: GAME_CATALOG_VERSION,
         games: games.clone(),
         platforms: platforms.clone(),
         favorites: favorites.clone(),

@@ -14,6 +14,8 @@ use crate::config::write_bytes_atomic;
 use crate::migrate::AppPrefEntry;
 
 pub const APP_MAX_FAVORITES: usize = 8;
+pub const APP_CATALOG_VERSION: u32 = 2;
+pub const APP_ICON_CACHE_VERSION: &str = "v2";
 
 /// Unix-epoch to .NET `DateTime.Ticks` offset (100-ns ticks between 0001-01-01 and 1970-01-01).
 pub const DOTNET_TICKS_UNIX_OFFSET: i64 = 621_355_968_000_000_000;
@@ -119,9 +121,11 @@ pub fn app_shortcut_key(base_name: &str) -> String {
     sha256_hex(base_name.to_lowercase().as_bytes())
 }
 
-/// Cache filename stem for an app icon matching legacy `ScanApps.ps1`.
+/// Cache filename stem for an app icon (versioned so extractor upgrades invalidate stale PNGs).
 pub fn app_icon_cache_hash(path: &str, source: &str, icon_index: i32, mtime_ticks: i64) -> String {
-    sha256_hex(format!("{path}|{source}|{icon_index}|{mtime_ticks}").as_bytes())
+    sha256_hex(
+        format!("{APP_ICON_CACHE_VERSION}|{path}|{source}|{icon_index}|{mtime_ticks}").as_bytes(),
+    )
 }
 
 /// Auto-categorizes an app shortcut by display name matching `AppDiscovery.ps1` precedence.

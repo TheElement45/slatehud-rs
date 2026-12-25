@@ -277,6 +277,22 @@ pub fn mask_ipv4(ip: &str) -> String {
     }
 }
 
+/// Masks the first three octets of an IPv4 address matching legacy Rainmeter style:
+/// `203.0.113.42` -> `•••.•••.•••.42`.
+pub fn mask_ipv4_tail(ip: &str) -> String {
+    let trimmed = ip.trim();
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() == 4
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.parse::<u8>().is_ok())
+    {
+        format!("\u{2022}\u{2022}\u{2022}.\u{2022}\u{2022}\u{2022}.\u{2022}\u{2022}\u{2022}.{}", parts[3])
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Classifies well-known public DNS server IPs into friendly labels.
 pub fn classify_dns_server(ip: &str) -> String {
     let trimmed = ip.trim();
@@ -2026,5 +2042,14 @@ mod tests {
         let (stale, stale_diag) = parse_afterburner_buffer_diag(&buf, NOW_UNIX + 30);
         assert!(!stale.reachable);
         assert!(stale_diag.rejection_reason.is_some());
+    }
+
+    #[test]
+    fn mask_ipv4_tail_preserves_last_octet() {
+        assert_eq!(mask_ipv4_tail("203.0.113.42"), "•••.•••.•••.42");
+        assert_eq!(mask_ipv4_tail("  1.2.3.255  "), "•••.•••.•••.255");
+        assert_eq!(mask_ipv4_tail("Checking..."), "Checking...");
+        assert_eq!(mask_ipv4_tail("999.0.0.1"), "999.0.0.1");
+        assert_eq!(mask_ipv4_tail("2001:db8::1"), "2001:db8::1");
     }
 }

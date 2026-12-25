@@ -1,0 +1,1404 @@
+//! Shared UI-thread runtime state and background worker orchestration for all 9 cards.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::Sender;
+use gpui::{AnyWindowHandle, App, Entity};
+use slate_core::{
+    APP_MAX_FAVORITES, AppCatalog, AppCategory, AppPrefEntry, AudioEndpointState, BatterySnapshot,
+    CardId, Config, CpuSnapshot, DiskIoSnapshot, FullscreenState, GameCatalog, GameCategory,
+    GameFavoriteEntry, GamePrefEntry, GameRecord, GpuSnapshot, HistoryRing, LayoutInput,
+    LayoutPlan, MEDIA_COMPACT_IDLE_H, MediaCommand, MediaSnapshot, MonitorInfo, NetworkSnapshot,
+    NotesStore, PagefileSnapshot, PlaybackState, RamSnapshot, ThemeId, UsageResetKind, UsageScope,
+    UsageSnapshot, categorize_game_by_title, clamp_favorite_limit, enforce_app_favorite_cap,
+    monitor_dpi_scale, ordered_app_favorites, push_recent_game, resolve_monitor_layout,
+    save_app_catalog, save_apps_preferences, save_game_catalog, save_game_favorites,
+    save_game_preferences, save_recent_games, write_bytes_atomic,
+};
+use slate_win32::{
+    AppScanOptions, AppScanReport, AudioController, DesktopWidgetPin, DisplayProbe,
+    GameScanOptions, GameScanReport, MediaEngine, SystemTray, VisualizerEngine,
+    VisualizerSnapshot, apply_desktop_tidy, apply_dns_command, default_desktop_dir,
+    launch_app_or_uri, pick_game_target_exe, read_legacy_scan_settings, scan_apps, scan_games,
+};
+
+use crate::menu::{ContextMenuController, MenuItem, suite_menu_prefix};
+use crate::settings::{SettingsController, notify_settings, open_settings_window};
+use crate::theme::ThemeColors;
+use crate::widgets::{
+    AppsCardView, BatteryCardView, DisksCardView, GamesCardView, NetworkCardView, NotesCardView,
+    NowPlayingCardView, SystemCardView, VisualizerCardView,
+};
+
+/// Commands sent from the `gpui` UI thread to the 1 Hz background telemetry worker.
+pub enum WorkerCommand {
+    UpdateConfig(Config),
+    RefreshWan,
+    ResetUsage(UsageScope, UsageResetKind),
+    CyclePowerMode,
+    Shutdown,
+}
+
+/// Snapshot emitted at 1 Hz by the background telemetry worker.
+#[derive(Clone)]
+pub struct TelemetryTick {
+    pub cpu: CpuSnapshot,
+    pub gpu: Option<GpuSnapshot>,
+    pub ram: RamSnapshot,
+    pub pagefile: Option<PagefileSnapshot>,
+    pub disks: DiskIoSnapshot,
+    pub network: NetworkSnapshot,
+    pub battery: BatterySnapshot,
+    pub usage: UsageSnapshot,
+    pub wan_v4_updated: Option<String>,
+    pub wan_v6_updated: Option<String>,
+}
+
+/// DNS preset entries matching legacy `Network.lua`.
+pub struct DnsPreset {
+    pub name: &'static str,
+    pub mode: &'static str,
+    pub primary: Option<&'static str>,
+    pub secondary: Option<&'static str>,
+}
+
+pub const DNS_PRESETS: &[DnsPreset] = &[
+    DnsPreset {
+        name: "Automatic (DHCP)",
+        mode: "dhcp",
+        primary: None,
+        secondary: None,
+    },
+    DnsPreset {
+        name: "Cloudflare",
+        mode: "static",
+        primary: Some("1.1.1.1"),
+        secondary: Some("1.0.0.1"),
+    },
+    DnsPreset {
+        name: "Google",
+        mode: "static",
+        primary: Some("8.8.8.8"),
+        secondary: Some("8.8.4.4"),
+    },
+    DnsPreset {
+        name: "Quad9",
+        mode: "static",
+        primary: Some("9.9.9.9"),
+        secondary: Some("149.112.112.112"),
+    },
+    DnsPreset {
+        name: "AdGuard",
+        mode: "static",
+        primary: Some("94.140.14.14"),
+        secondary: Some("94.140.15.15"),
+    },
+    DnsPreset {
+        name: "OpenDNS",
+        mode: "static",
+        primary: Some("208.67.222.222"),
+        secondary: Some("208.67.220.220"),
+    },
+    DnsPreset {
+        name: "Control D",
+        mode: "static",
+        primary: Some("76.76.2.0"),
+        secondary: Some("76.76.10.0"),
+    },
+];
+
+pub fn legacy_rainmeter_skin_dir() -> Option<PathBuf> {
+    let profile = std::env::var_os("USERPROFILE")?;
+    let p = PathBuf::from(profile).join(r"Documents\Rainmeter\Skins\SlateHUD");
+    p.is_dir().then_some(p)
+}
+
+/// Copies a legacy Rainmeter data file read-only into `dest` once if `dest` does not exist yet.
+pub fn seed_file_from_legacy_once(legacy_path: &Path, dest: &Path) {
+    if dest.is_file() || !legacy_path.is_file() {
+        return;
+    }
+    if let Ok(bytes) = fs::read(legacy_path) {
+        let _ = write_bytes_atomic(dest, &bytes);
+    }
+}
+
+/// Owns all live state, config, snapshots, pins, popup menu, and all 9 card entity handles
+/// strictly on the `gpui` UI thread.
+pub struct AppState {
+    pub cfg: Config,
+    pub cfg_path: PathBuf,
+    pub cache_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub windows_accent: (u8, u8, u8),
+    pub monitors: Vec<MonitorInfo>,
+    pub fullscreen: FullscreenState,
+    pub layout_plan: LayoutPlan,
+    pub visualizer_hidden: bool,
+    pub target_dpi_scale: f32,
+
+    // Latest telemetry snapshots
+    pub cpu: CpuSnapshot,
+    pub gpu: Option<GpuSnapshot>,
+    pub ram: RamSnapshot,
+    pub pagefile: Option<PagefileSnapshot>,
+    pub disks: DiskIoSnapshot,
+    pub network: NetworkSnapshot,
+    pub battery: BatterySnapshot,
+    pub usage: UsageSnapshot,
+    pub visualizer: VisualizerSnapshot,
+    pub last_wan_v4_at: String,
+    pub last_wan_v6_at: String,
+    pub last_manual_refresh: Option<Instant>,
+    pub dns_status_note: Option<String>,
+
+    // Phase 5 interactive card state
+    pub media: MediaSnapshot,
+    pub audio: AudioEndpointState,
+    pub notes_store: NotesStore,
+    pub apps_catalog: AppCatalog,
+    pub apps_scanning: bool,
+    pub games_catalog: GameCatalog,
+    pub games_scanning: bool,
+
+    // History rings & decaying auto-peaks
+    pub cpu_history: HistoryRing,
+    pub gpu_history: HistoryRing,
+    pub net_down_history: HistoryRing,
+    pub net_up_history: HistoryRing,
+    pub net_down_peak: f64,
+    pub net_up_peak: f64,
+
+    // Owned native handles & UI entities
+    pub pins: BTreeMap<CardId, DesktopWidgetPin>,
+    pub windows: BTreeMap<CardId, AnyWindowHandle>,
+    pub menu: ContextMenuController,
+    pub settings: SettingsController,
+    pub worker_tx: Sender<WorkerCommand>,
+    pub dns_feedback_tx: Sender<String>,
+    pub apps_scan_tx: Sender<AppScanReport>,
+    pub games_scan_tx: Sender<GameScanReport>,
+    pub tray: Rc<SystemTray>,
+    pub probe: Rc<DisplayProbe>,
+    pub vis_engine: Rc<VisualizerEngine>,
+    pub media_engine: Rc<MediaEngine>,
+    pub audio_ctrl: Option<Arc<AudioController>>,
+
+    pub system_view: Option<Entity<SystemCardView>>,
+    pub disks_view: Option<Entity<DisksCardView>>,
+    pub network_view: Option<Entity<NetworkCardView>>,
+    pub battery_view: Option<Entity<BatteryCardView>>,
+    pub visualizer_view: Option<Entity<VisualizerCardView>>,
+    pub now_playing_view: Option<Entity<NowPlayingCardView>>,
+    pub notes_view: Option<Entity<NotesCardView>>,
+    pub apps_view: Option<Entity<AppsCardView>>,
+    pub games_view: Option<Entity<GamesCardView>>,
+}
+
+impl AppState {
+    pub fn colors(&self) -> ThemeColors {
+        ThemeColors::from_palette(
+            self.cfg
+                .theme
+                .palette(self.cfg.opacity_preset, Some(self.windows_accent)),
+        )
+    }
+
+    pub fn ui_scale(&self) -> f32 {
+        self.layout_plan.scale
+    }
+
+    pub fn disk_csv_path(&self) -> PathBuf {
+        self.cache_dir.join("disk-history.csv")
+    }
+
+    pub fn net_csv_path(&self) -> PathBuf {
+        self.cache_dir.join("net-history.csv")
+    }
+
+    pub fn apps_prefs_path(&self) -> PathBuf {
+        self.data_dir.join("apps-preferences.txt")
+    }
+
+    pub fn apps_catalog_path(&self) -> PathBuf {
+        self.data_dir.join("apps-catalog.json")
+    }
+
+    pub fn games_prefs_path(&self) -> PathBuf {
+        self.data_dir.join("games-preferences.txt")
+    }
+
+    pub fn games_favorites_path(&self) -> PathBuf {
+        self.data_dir.join("games-favorites.txt")
+    }
+
+    pub fn games_recent_path(&self) -> PathBuf {
+        self.data_dir.join("games-recent.txt")
+    }
+
+    pub fn games_overrides_path(&self) -> PathBuf {
+        self.data_dir.join("games-overrides.txt")
+    }
+
+    pub fn games_catalog_path(&self) -> PathBuf {
+        self.data_dir.join("games-catalog.json")
+    }
+
+    pub fn effective_media_accent(&self) -> Option<[u8; 3]> {
+        if self.cfg.media_cover_accent {
+            self.media.cover_accent
+        } else {
+            None
+        }
+    }
+
+    pub fn media_is_idle(&self) -> bool {
+        self.media.state == PlaybackState::Stopped
+            && (self.media.session_count == 0 || self.media.title == "No Track Playing")
+    }
+
+    pub fn resolved_games_folder(&self) -> PathBuf {
+        if !self.cfg.games_folder.trim().is_empty() {
+            return PathBuf::from(self.cfg.games_folder.trim());
+        }
+        if let Some(skin) = legacy_rainmeter_skin_dir() {
+            let legacy = read_legacy_scan_settings(&skin.join("@Resources"));
+            if let Some(gf) = legacy.games_folder {
+                return gf;
+            }
+        }
+        PathBuf::from(r"C:\Games")
+    }
+
+    /// Recomputes `layout_plan` and applies bounds + visibility to all 9 card HWNDs.
+    pub fn apply_layout(&mut self) {
+        let compact_idle = self.cfg.media_compact_idle && self.media_is_idle();
+        let input = LayoutInput {
+            preferred_scale: self.cfg.ui_scale,
+            force_wrap: self.cfg.layout_wrap,
+            net_history: self.cfg.net_history,
+            sys_history: self.cfg.sys_history,
+            net_ping_enabled: self.cfg.net_ping_enabled,
+            disk_count: self.cfg.disk_drives.len(),
+            stat_card_style: self.cfg.stat_card_style,
+            media_height_override: compact_idle.then_some(MEDIA_COMPACT_IDLE_H),
+            ..Default::default()
+        };
+
+        let Some((target, plan, vis_hidden)) = resolve_monitor_layout(
+            &self.monitors,
+            self.cfg.layout_placement,
+            &self.fullscreen,
+            self.cfg.layout_move_on_maximized,
+            &self.cfg.layout_external_id,
+            &self.cfg.layout_laptop_id,
+            input,
+        ) else {
+            return;
+        };
+
+        let dpi_scale = monitor_dpi_scale(target);
+        let work_area = target.work_area;
+        self.target_dpi_scale = dpi_scale;
+        self.layout_plan = plan;
+        self.visualizer_hidden = vis_hidden;
+
+        for card_id in CardId::ALL {
+            if let Some(pin) = self.pins.get(&card_id) {
+                let phys = self.layout_plan.physical_rect(card_id, work_area, dpi_scale);
+                pin.set_bounds(phys);
+                let visible = match card_id {
+                    CardId::Battery => self.battery.has_battery,
+                    CardId::Visualizer => !vis_hidden,
+                    _ => true,
+                };
+                pin.set_visible(visible);
+            }
+        }
+
+        self.vis_engine.set_fullscreen_hidden(vis_hidden);
+        let on_battery = self.battery.has_battery && !self.battery.on_ac;
+        self.vis_engine
+            .set_power_state(on_battery, self.cfg.visualizer_battery_saver);
+    }
+
+    pub fn save_config(&self) {
+        if let Err(err) = self.cfg.save_atomic(&self.cfg_path) {
+            eprintln!(
+                "[config] failed to save {}: {err:#}",
+                self.cfg_path.display()
+            );
+        }
+    }
+
+    /// Triggers a manual WAN IP refresh with a 2 s debounce.
+    pub fn request_manual_wan_refresh(&mut self) -> bool {
+        let now = Instant::now();
+        if self
+            .last_manual_refresh
+            .is_some_and(|prev| now.duration_since(prev) < Duration::from_secs(2))
+        {
+            return false;
+        }
+        self.last_manual_refresh = Some(now);
+        let _ = self.worker_tx.try_send(WorkerCommand::RefreshWan);
+        true
+    }
+
+    pub fn spawn_dns_apply(&mut self, preset: &'static DnsPreset) {
+        self.spawn_custom_dns_apply(preset.name, preset.mode, preset.primary, preset.secondary);
+    }
+
+    pub fn spawn_custom_dns_apply(
+        &mut self,
+        name: &str,
+        mode: &str,
+        primary: Option<&str>,
+        secondary: Option<&str>,
+    ) {
+        let adapter = self.network.adapter_alias.trim().to_string();
+        if adapter.is_empty() {
+            self.dns_status_note = Some("No active adapter".to_string());
+            return;
+        }
+        let mode = mode.to_string();
+        let primary = primary.map(str::to_string);
+        let secondary = secondary.map(str::to_string);
+        let name = name.to_string();
+        let feedback_tx = self.dns_feedback_tx.clone();
+        let worker_tx = self.worker_tx.clone();
+
+        self.dns_status_note = Some(format!("Applying {name}..."));
+        let _ = thread::Builder::new()
+            .name("slate-dns-uac".to_string())
+            .spawn(move || {
+                match apply_dns_command(&adapter, &mode, primary.as_deref(), secondary.as_deref()) {
+                    Ok(()) => {
+                        let _ = feedback_tx.try_send(format!("DNS set to {name}"));
+                        let _ = worker_tx.try_send(WorkerCommand::RefreshWan);
+                    }
+                    Err(err) => {
+                        let _ = feedback_tx.try_send(err.to_string());
+                    }
+                }
+            });
+    }
+
+    pub fn launch_music_app(&self) {
+        let configured = self.cfg.media_launch_target.trim();
+        if !configured.is_empty() {
+            let _ = launch_app_or_uri(configured, None, None);
+            return;
+        }
+        const NEEDLES: &[&str] = &[
+            "youtube music",
+            "pear desktop",
+            "spotify",
+            "apple music",
+            "tidal",
+            "musicbee",
+            "foobar2000",
+        ];
+        if let Some(app) = NEEDLES.iter().find_map(|needle| {
+            self.apps_catalog.apps.iter().find(|a| {
+                !a.hidden
+                    && (a.label.to_lowercase().contains(needle)
+                        || a.name.to_lowercase().contains(needle))
+            })
+        }) {
+            let _ = launch_app_or_uri(&app.path.to_string_lossy(), None, None);
+        } else {
+            let _ = launch_app_or_uri("ms-settings:sound", None, None);
+        }
+    }
+
+    pub fn spawn_volume_delta(&self, delta: f32) {
+        let Some(ctrl) = self.audio_ctrl.clone() else {
+            return;
+        };
+        let _ = thread::Builder::new()
+            .name("slate-audio-cmd".to_string())
+            .spawn(move || {
+                let _ = ctrl.change_volume(delta);
+            });
+    }
+
+    pub fn spawn_toggle_mute(&self) {
+        let Some(ctrl) = self.audio_ctrl.clone() else {
+            return;
+        };
+        let _ = thread::Builder::new()
+            .name("slate-audio-cmd".to_string())
+            .spawn(move || {
+                let _ = ctrl.toggle_mute();
+            });
+    }
+
+    pub fn spawn_cycle_audio_device(&self) {
+        let Some(ctrl) = self.audio_ctrl.clone() else {
+            return;
+        };
+        let _ = thread::Builder::new()
+            .name("slate-audio-cmd".to_string())
+            .spawn(move || {
+                let _ = ctrl.cycle_output_device();
+            });
+    }
+
+    pub fn open_config_file(&self) {
+        if !self.cfg_path.exists() {
+            self.save_config();
+        }
+        let _ = launch_app_or_uri(&self.cfg_path.to_string_lossy(), None, None);
+    }
+
+    pub fn open_csv_log(&self, path: PathBuf) {
+        if !path.exists() {
+            let _ = fs::write(&path, b"");
+        }
+        let _ = launch_app_or_uri(&path.to_string_lossy(), None, None);
+    }
+
+    /// Updates decaying auto-scale traffic peaks smoothly across ticks (0.94/s gentle decay).
+    pub fn update_net_peaks(&mut self) {
+        const FLOOR: f64 = 10_240.0;
+        const DECAY_AUTO: f64 = 0.94;
+        const DECAY_FIXED_FALLBACK: f64 = 0.92;
+        match self.cfg.net_traffic_scale {
+            slate_core::TrafficScale::Fixed => {
+                self.net_down_peak = if self.cfg.net_max_download_bps > 0 {
+                    self.cfg.net_max_download_bps as f64
+                } else {
+                    self.network
+                        .down_rate_bps
+                        .max(self.net_down_peak * DECAY_FIXED_FALLBACK)
+                        .max(FLOOR)
+                };
+                self.net_up_peak = if self.cfg.net_max_upload_bps > 0 {
+                    self.cfg.net_max_upload_bps as f64
+                } else {
+                    self.network
+                        .up_rate_bps
+                        .max(self.net_up_peak * DECAY_FIXED_FALLBACK)
+                        .max(FLOOR)
+                };
+            }
+            slate_core::TrafficScale::Auto => {
+                self.net_down_peak = self
+                    .network
+                    .down_rate_bps
+                    .max(self.net_down_peak * DECAY_AUTO)
+                    .max(FLOOR);
+                self.net_up_peak = self
+                    .network
+                    .up_rate_bps
+                    .max(self.net_up_peak * DECAY_AUTO)
+                    .max(FLOOR);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Apps Hub mutations & async scan
+    // -----------------------------------------------------------------------
+
+    fn persist_apps_state(&self) {
+        let prefs: Vec<AppPrefEntry> = self
+            .apps_catalog
+            .apps
+            .iter()
+            .map(|a| AppPrefEntry {
+                key: a.key.clone(),
+                favorite: a.favorite,
+                category: a.category.as_str().to_string(),
+                hidden: a.hidden,
+                rank: a.rank,
+            })
+            .collect();
+        let _ = save_apps_preferences(&self.apps_prefs_path(), &prefs);
+        let _ = save_app_catalog(&self.apps_catalog_path(), &self.apps_catalog);
+    }
+
+    pub fn toggle_app_favorite(&mut self, key: &str) {
+        let max_rank = self
+            .apps_catalog
+            .apps
+            .iter()
+            .filter(|a| a.favorite)
+            .map(|a| a.rank)
+            .max()
+            .unwrap_or(0);
+        let fav_count = ordered_app_favorites(&self.apps_catalog.apps).len();
+        if let Some(entry) = self.apps_catalog.apps.iter_mut().find(|a| a.key == key) {
+            if entry.favorite {
+                entry.favorite = false;
+            } else if fav_count < APP_MAX_FAVORITES {
+                entry.favorite = true;
+                entry.rank = max_rank.saturating_add(1);
+            }
+            enforce_app_favorite_cap(&mut self.apps_catalog.apps, APP_MAX_FAVORITES);
+            self.persist_apps_state();
+        }
+    }
+
+    pub fn update_app_category(&mut self, key: &str, cat: AppCategory) {
+        if let Some(entry) = self.apps_catalog.apps.iter_mut().find(|a| a.key == key) {
+            entry.category = cat;
+            self.persist_apps_state();
+        }
+    }
+
+    pub fn update_app_hidden(&mut self, key: &str, hidden: bool) {
+        if let Some(entry) = self.apps_catalog.apps.iter_mut().find(|a| a.key == key) {
+            entry.hidden = hidden;
+            if hidden {
+                entry.favorite = false;
+            }
+            self.persist_apps_state();
+        }
+    }
+
+    pub fn move_app_favorite(&mut self, key: &str, delta: i32) {
+        let mut keys: Vec<String> = ordered_app_favorites(&self.apps_catalog.apps)
+            .into_iter()
+            .map(|a| a.key.clone())
+            .collect();
+        let Some(pos) = keys.iter().position(|k| k == key) else {
+            return;
+        };
+        let target = if delta < 0 {
+            pos.saturating_sub(1)
+        } else {
+            (pos + 1).min(keys.len().saturating_sub(1))
+        };
+        if target == pos {
+            return;
+        }
+        keys.swap(pos, target);
+        for (idx, k) in keys.iter().enumerate() {
+            if let Some(entry) = self.apps_catalog.apps.iter_mut().find(|a| &a.key == k) {
+                entry.rank = (idx + 1) as u32;
+            }
+        }
+        self.persist_apps_state();
+    }
+
+    pub fn spawn_apps_scan(&mut self) {
+        if self.apps_scanning {
+            return;
+        }
+        self.apps_scanning = true;
+
+        let prefs_path = self.apps_prefs_path();
+        let mut opts = AppScanOptions {
+            auto_import: self.cfg.apps_auto_import,
+            desktop_tidy: self.cfg.desktop_tidy,
+            data_dir: self.data_dir.clone(),
+            cache_dir: self.cache_dir.clone(),
+            icon_cache_dir: self.cache_dir.join("AppIcons"),
+            ledger_path: self.cache_dir.join("apps-import.txt"),
+            preferences_path: Some(prefs_path.clone()),
+            ..Default::default()
+        };
+
+        if let Some(skin_dir) = legacy_rainmeter_skin_dir() {
+            let legacy = read_legacy_scan_settings(&skin_dir.join("@Resources"));
+            if self.cfg.games_folder.is_empty()
+                && let Some(gf) = legacy.games_folder
+            {
+                opts.games_folder = gf;
+            } else if !self.cfg.games_folder.is_empty() {
+                opts.games_folder = PathBuf::from(&self.cfg.games_folder);
+            }
+            opts.extra_game_folders = if self.cfg.extra_games_folders.is_empty() {
+                legacy.extra_games_folders
+            } else {
+                self.cfg
+                    .extra_games_folders
+                    .iter()
+                    .map(PathBuf::from)
+                    .collect()
+            };
+            opts.excluded_drives = if self.cfg.games_excluded_drives.is_empty() {
+                legacy.excluded_drives
+            } else {
+                self.cfg.games_excluded_drives.clone()
+            };
+            opts.xxmi_launcher = if self.cfg.xxmi_launcher.is_empty() {
+                legacy.xxmi_launcher
+            } else {
+                Some(PathBuf::from(&self.cfg.xxmi_launcher))
+            };
+            let csv = skin_dir.join(r"Apps\Shortcuts.csv");
+            if csv.is_file() {
+                opts.shortcuts_csv_path = Some(csv);
+            }
+            seed_file_from_legacy_once(&skin_dir.join(r"Apps\Preferences.txt"), &prefs_path);
+        } else {
+            if !self.cfg.games_folder.is_empty() {
+                opts.games_folder = PathBuf::from(&self.cfg.games_folder);
+            }
+            if !self.cfg.extra_games_folders.is_empty() {
+                opts.extra_game_folders = self
+                    .cfg
+                    .extra_games_folders
+                    .iter()
+                    .map(PathBuf::from)
+                    .collect();
+            }
+            if !self.cfg.games_excluded_drives.is_empty() {
+                opts.excluded_drives = self.cfg.games_excluded_drives.clone();
+            }
+            if !self.cfg.xxmi_launcher.is_empty() {
+                opts.xxmi_launcher = Some(PathBuf::from(&self.cfg.xxmi_launcher));
+            }
+        }
+
+        let tx = self.apps_scan_tx.clone();
+        let _ = thread::Builder::new()
+            .name("slate-apps-scan".to_string())
+            .spawn(move || {
+                let report = scan_apps(&opts).unwrap_or_else(|err| {
+                    eprintln!("[apps] scan failed: {err:#}");
+                    AppScanReport {
+                        apps: Vec::new(),
+                        favorite_keys: Vec::new(),
+                        counts_by_category: BTreeMap::new(),
+                        imported_count: 0,
+                        rolled_back: false,
+                        icon_hits: 0,
+                        icon_fallbacks: 0,
+                        icon_cache_dir: opts.icon_cache_dir,
+                        warnings: vec![format!("{err:#}")],
+                        elapsed_ms: 0,
+                    }
+                });
+                let _ = tx.try_send(report);
+            });
+    }
+
+    // -----------------------------------------------------------------------
+    // Game Hub mutations & async scan
+    // -----------------------------------------------------------------------
+
+    fn persist_games_state(&self) {
+        let limit = clamp_favorite_limit(self.cfg.game_favorite_limit);
+        let fav_entries: Vec<GameFavoriteEntry> = self
+            .games_catalog
+            .favorites
+            .iter()
+            .filter_map(|id| {
+                self.games_catalog
+                    .games
+                    .iter()
+                    .find(|g| g.id.eq_ignore_ascii_case(id))
+                    .map(|g| GameFavoriteEntry {
+                        id: g.id.clone(),
+                        title: g.title.clone(),
+                        path: g.path.clone(),
+                        legacy_format: false,
+                    })
+                    .or_else(|| {
+                        self.games_catalog
+                            .platforms
+                            .iter()
+                            .find(|p| p.id.eq_ignore_ascii_case(id))
+                            .map(|p| GameFavoriteEntry {
+                                id: p.id.clone(),
+                                title: p.title.clone(),
+                                path: p.path.clone(),
+                                legacy_format: false,
+                            })
+                    })
+            })
+            .collect();
+        let _ = save_game_favorites(&self.games_favorites_path(), &fav_entries, limit);
+
+        let prefs: Vec<GamePrefEntry> = self
+            .games_catalog
+            .games
+            .iter()
+            .filter(|g| g.hidden || g.presentation_override)
+            .map(|g| GamePrefEntry {
+                id: g.id.clone(),
+                hidden: g.hidden,
+                category: g
+                    .presentation_override
+                    .then(|| g.category.as_str().to_string()),
+            })
+            .collect();
+        let _ = save_game_preferences(&self.games_prefs_path(), &prefs);
+        let _ = save_recent_games(&self.games_recent_path(), &self.games_catalog.recents);
+        let _ = save_game_catalog(&self.games_catalog_path(), &self.games_catalog);
+    }
+
+    pub fn record_recent_game(&mut self, id: &str) {
+        push_recent_game(&mut self.games_catalog.recents, id);
+        let _ = save_recent_games(&self.games_recent_path(), &self.games_catalog.recents);
+        let _ = save_game_catalog(&self.games_catalog_path(), &self.games_catalog);
+    }
+
+    pub fn toggle_game_favorite(&mut self, id: &str) {
+        let limit = clamp_favorite_limit(self.cfg.game_favorite_limit);
+        if let Some(pos) = self
+            .games_catalog
+            .favorites
+            .iter()
+            .position(|f| f.eq_ignore_ascii_case(id))
+        {
+            self.games_catalog.favorites.remove(pos);
+        } else if self.games_catalog.favorites.len() < limit {
+            self.games_catalog.favorites.push(id.to_string());
+        }
+        for g in &mut self.games_catalog.games {
+            g.favorite = self
+                .games_catalog
+                .favorites
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(&g.id));
+        }
+        self.persist_games_state();
+    }
+
+    pub fn update_game_hidden(&mut self, id: &str, hidden: bool) {
+        if let Some(g) = self
+            .games_catalog
+            .games
+            .iter_mut()
+            .find(|g| g.id.eq_ignore_ascii_case(id))
+        {
+            g.hidden = hidden;
+            if hidden {
+                g.favorite = false;
+                self.games_catalog
+                    .favorites
+                    .retain(|f| !f.eq_ignore_ascii_case(id));
+            }
+            self.persist_games_state();
+        }
+    }
+
+    pub fn update_game_category(&mut self, id: &str, cat: Option<GameCategory>) {
+        if let Some(g) = self
+            .games_catalog
+            .games
+            .iter_mut()
+            .find(|g| g.id.eq_ignore_ascii_case(id))
+        {
+            match cat {
+                Some(c) => {
+                    g.category = c;
+                    g.presentation_override = true;
+                }
+                None => {
+                    g.category = categorize_game_by_title(&g.title);
+                    g.presentation_override = false;
+                }
+            }
+            self.persist_games_state();
+        }
+    }
+
+    pub fn move_game_favorite(&mut self, id: &str, delta: i32) {
+        let Some(pos) = self
+            .games_catalog
+            .favorites
+            .iter()
+            .position(|f| f.eq_ignore_ascii_case(id))
+        else {
+            return;
+        };
+        let len = self.games_catalog.favorites.len();
+        let target = if delta < 0 {
+            pos.saturating_sub(1)
+        } else {
+            (pos + 1).min(len.saturating_sub(1))
+        };
+        if target == pos {
+            return;
+        }
+        self.games_catalog.favorites.swap(pos, target);
+        self.persist_games_state();
+    }
+
+    pub fn spawn_pick_game_target(&mut self, game: GameRecord) {
+        let overrides_path = self.games_overrides_path();
+        let scan_opts = self.build_game_scan_options();
+        let scan_tx = self.games_scan_tx.clone();
+        let init_dir = {
+            let f = PathBuf::from(&game.folder);
+            if f.is_dir() {
+                Some(f)
+            } else {
+                PathBuf::from(&game.path).parent().map(Path::to_path_buf)
+            }
+        };
+        let _ = thread::Builder::new()
+            .name("slate-pick-game".to_string())
+            .spawn(move || {
+                let title = format!("Select executable for {}", game.title);
+                let Ok(Some(chosen)) = pick_game_target_exe(init_dir.as_deref(), Some(&title))
+                else {
+                    return;
+                };
+                let work_dir = chosen
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let new_rule = format!(
+                    "id:{} | {} | {} | {} | | {}",
+                    game.id,
+                    game.title,
+                    game.category.as_str(),
+                    chosen.to_string_lossy(),
+                    work_dir
+                );
+                let exact_prefix = format!("id:{} ", game.id).to_ascii_lowercase();
+                let exact_prefix_pipe = format!("id:{}|", game.id).to_ascii_lowercase();
+                let existing = fs::read_to_string(&overrides_path).unwrap_or_default();
+                let mut lines: Vec<String> = existing
+                    .lines()
+                    .filter(|l| {
+                        let lower = l.trim().to_ascii_lowercase();
+                        !lower.starts_with(&exact_prefix) && !lower.starts_with(&exact_prefix_pipe)
+                    })
+                    .map(ToOwned::to_owned)
+                    .collect();
+                lines.push(new_rule);
+                let body = format!("{}\n", lines.join("\n"));
+                if write_bytes_atomic(&overrides_path, body.as_bytes()).is_ok()
+                    && let Ok(report) = scan_games(&scan_opts)
+                {
+                    let _ = scan_tx.try_send(report);
+                }
+            });
+    }
+
+    fn build_game_scan_options(&self) -> GameScanOptions {
+        let overrides_path = self.games_overrides_path();
+        let favorites_path = self.games_favorites_path();
+        let preferences_path = self.games_prefs_path();
+        let recent_path = self.games_recent_path();
+
+        let mut opts = GameScanOptions {
+            data_dir: self.data_dir.clone(),
+            cache_dir: self.cache_dir.clone(),
+            icon_cache_dir: self.cache_dir.join("GameIcons"),
+            overrides_path: Some(overrides_path.clone()),
+            favorites_path: Some(favorites_path.clone()),
+            preferences_path: Some(preferences_path.clone()),
+            recent_path: Some(recent_path.clone()),
+            favorite_limit: clamp_favorite_limit(self.cfg.game_favorite_limit),
+            no_network: false,
+            extract_icons: true,
+            ..Default::default()
+        };
+
+        if let Some(skin_dir) = legacy_rainmeter_skin_dir() {
+            let legacy = read_legacy_scan_settings(&skin_dir.join("@Resources"));
+            if self.cfg.games_folder.is_empty()
+                && let Some(gf) = legacy.games_folder
+            {
+                opts.games_root = gf;
+            } else if !self.cfg.games_folder.is_empty() {
+                opts.games_root = PathBuf::from(&self.cfg.games_folder);
+            }
+            opts.extra_game_roots = if self.cfg.extra_games_folders.is_empty() {
+                legacy.extra_games_folders
+            } else {
+                self.cfg
+                    .extra_games_folders
+                    .iter()
+                    .map(PathBuf::from)
+                    .collect()
+            };
+            opts.excluded_drives = if self.cfg.games_excluded_drives.is_empty() {
+                legacy.excluded_drives
+            } else {
+                self.cfg.games_excluded_drives.clone()
+            };
+            opts.xxmi_launcher = if self.cfg.xxmi_launcher.is_empty() {
+                legacy.xxmi_launcher
+            } else {
+                Some(PathBuf::from(&self.cfg.xxmi_launcher))
+            };
+            seed_file_from_legacy_once(&skin_dir.join(r"Games\Overrides.txt"), &overrides_path);
+            seed_file_from_legacy_once(&skin_dir.join(r"Games\Favorites.txt"), &favorites_path);
+            seed_file_from_legacy_once(&skin_dir.join(r"Games\Preferences.txt"), &preferences_path);
+            seed_file_from_legacy_once(&skin_dir.join(r"Games\Recent.txt"), &recent_path);
+        } else {
+            if !self.cfg.games_folder.is_empty() {
+                opts.games_root = PathBuf::from(&self.cfg.games_folder);
+            }
+            if !self.cfg.extra_games_folders.is_empty() {
+                opts.extra_game_roots = self
+                    .cfg
+                    .extra_games_folders
+                    .iter()
+                    .map(PathBuf::from)
+                    .collect();
+            }
+            if !self.cfg.games_excluded_drives.is_empty() {
+                opts.excluded_drives = self.cfg.games_excluded_drives.clone();
+            }
+            if !self.cfg.xxmi_launcher.is_empty() {
+                opts.xxmi_launcher = Some(PathBuf::from(&self.cfg.xxmi_launcher));
+            }
+        }
+        opts
+    }
+
+    pub fn spawn_games_scan(&mut self) {
+        if self.games_scanning {
+            return;
+        }
+        self.games_scanning = true;
+        let opts = self.build_game_scan_options();
+        let tx = self.games_scan_tx.clone();
+        let _ = thread::Builder::new()
+            .name("slate-games-scan".to_string())
+            .spawn(move || {
+                let report = scan_games(&opts).unwrap_or_else(|err| {
+                    eprintln!("[games] scan failed: {err:#}");
+                    GameScanReport {
+                        games: Vec::new(),
+                        platforms: Vec::new(),
+                        favorites: Vec::new(),
+                        recents: Vec::new(),
+                        counts_by_source: BTreeMap::new(),
+                        counts_by_category: BTreeMap::new(),
+                        overrides_applied: 0,
+                        icon_hits: 0,
+                        icon_fallbacks: 0,
+                        icon_cache_dir: opts.icon_cache_dir,
+                        warnings: vec![format!("{err:#}")],
+                        elapsed_ms: 0,
+                    }
+                });
+                let _ = tx.try_send(report);
+            });
+    }
+}
+
+/// Temporarily enables or disables keyboard focus (`WS_EX_NOACTIVATE`) on a card HWND.
+pub fn set_card_keyboard_focus(state: &Rc<RefCell<AppState>>, card: CardId, enabled: bool) {
+    let st = state.borrow();
+    if let Some(pin) = st.pins.get(&card) {
+        pin.set_keyboard_focus_enabled(enabled);
+    }
+}
+
+/// Dismisses any open popup context menu without holding a `RefCell<AppState>` borrow.
+pub fn dismiss_menu(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let menu = state.borrow().menu.clone();
+    menu.dismiss(cx);
+}
+
+/// Syncs every card window's cached `gpui` `viewport_size` and `scale_factor` with its
+/// actual Win32 HWND client rect. MUST be called outside any `RefCell<AppState>` borrow.
+pub fn sync_all_viewports(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let handles: Vec<AnyWindowHandle> = state.borrow().windows.values().copied().collect();
+    for handle in handles {
+        let _ = handle.update(cx, |_, window, cx| {
+            window.bounds_changed(cx);
+        });
+    }
+}
+
+/// Notifies all 9 active cards without holding a `RefCell<AppState>` borrow during updates.
+pub fn notify_all_cards(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let ids: Vec<_> = {
+        let st = state.borrow();
+        vec![
+            st.system_view.as_ref().map(|e| e.entity_id()),
+            st.disks_view.as_ref().map(|e| e.entity_id()),
+            st.network_view.as_ref().map(|e| e.entity_id()),
+            st.battery_view.as_ref().map(|e| e.entity_id()),
+            st.visualizer_view.as_ref().map(|e| e.entity_id()),
+            st.now_playing_view.as_ref().map(|e| e.entity_id()),
+            st.notes_view.as_ref().map(|e| e.entity_id()),
+            st.apps_view.as_ref().map(|e| e.entity_id()),
+            st.games_view.as_ref().map(|e| e.entity_id()),
+        ]
+    };
+    for id in ids.into_iter().flatten() {
+        cx.notify(id);
+    }
+}
+
+/// Notifies a single card without holding a `RefCell<AppState>` borrow during the update.
+pub fn notify_card(state: &Rc<RefCell<AppState>>, card: CardId, cx: &mut App) {
+    let entity_opt = {
+        let st = state.borrow();
+        match card {
+            CardId::System => st.system_view.as_ref().map(|e| e.entity_id()),
+            CardId::Disks => st.disks_view.as_ref().map(|e| e.entity_id()),
+            CardId::Network => st.network_view.as_ref().map(|e| e.entity_id()),
+            CardId::Battery => st.battery_view.as_ref().map(|e| e.entity_id()),
+            CardId::Visualizer => st.visualizer_view.as_ref().map(|e| e.entity_id()),
+            CardId::NowPlaying => st.now_playing_view.as_ref().map(|e| e.entity_id()),
+            CardId::Notes => st.notes_view.as_ref().map(|e| e.entity_id()),
+            CardId::Apps => st.apps_view.as_ref().map(|e| e.entity_id()),
+            CardId::Games => st.games_view.as_ref().map(|e| e.entity_id()),
+        }
+    };
+    if let Some(entity_id) = entity_opt {
+        cx.notify(entity_id);
+    }
+}
+
+/// Applies a config mutation, persists atomically, notifies worker, updates tray/layout,
+/// syncs viewports, and repaints all 9 cards.
+pub fn mutate_config(
+    state: &Rc<RefCell<AppState>>,
+    cx: &mut App,
+    mutate: impl FnOnce(&mut Config),
+) {
+    let (colors_changed, layout_changed, worker_cfg) = {
+        let mut st = state.borrow_mut();
+        let before = st.cfg.clone();
+        mutate(&mut st.cfg);
+        st.cfg = st.cfg.clone().normalized();
+        if before.daily_reset_hour != st.cfg.daily_reset_hour {
+            let hour = st.cfg.daily_reset_hour;
+            st.notes_store.set_reset_hour(hour);
+        }
+        st.save_config();
+
+        let l_chg = before.ui_scale != st.cfg.ui_scale
+            || before.layout_placement != st.cfg.layout_placement
+            || before.layout_wrap != st.cfg.layout_wrap
+            || before.layout_move_on_maximized != st.cfg.layout_move_on_maximized
+            || before.sys_history != st.cfg.sys_history
+            || before.net_history != st.cfg.net_history
+            || before.net_ping_enabled != st.cfg.net_ping_enabled
+            || before.disk_drives != st.cfg.disk_drives
+            || before.stat_card_style != st.cfg.stat_card_style
+            || before.visualizer_battery_saver != st.cfg.visualizer_battery_saver
+            || before.media_compact_idle != st.cfg.media_compact_idle;
+
+        let c_chg = before.theme != st.cfg.theme
+            || before.opacity_preset != st.cfg.opacity_preset
+            || before.stat_card_style != st.cfg.stat_card_style
+            || before.disk_display_mode != st.cfg.disk_display_mode
+            || before.disk_binary_units != st.cfg.disk_binary_units
+            || before.disk_io_scale != st.cfg.disk_io_scale
+            || before.net_traffic_scale != st.cfg.net_traffic_scale
+            || before.net_ping_host != st.cfg.net_ping_host
+            || before.net_ping_custom_host != st.cfg.net_ping_custom_host
+            || before.net_custom_dns != st.cfg.net_custom_dns
+            || before.sys_sensor_provider != st.cfg.sys_sensor_provider
+            || before.sys_external_sensors_enabled != st.cfg.sys_external_sensors_enabled
+            || before.sys_lhm_enabled != st.cfg.sys_lhm_enabled
+            || before.ui_animations != st.cfg.ui_animations
+            || before.media_cover_accent != st.cfg.media_cover_accent
+            || before.apps_auto_import != st.cfg.apps_auto_import
+            || before.desktop_tidy != st.cfg.desktop_tidy
+            || before.game_favorite_limit != st.cfg.game_favorite_limit;
+
+        if l_chg {
+            st.apply_layout();
+        }
+        st.update_net_peaks();
+        (c_chg, l_chg, st.cfg.clone())
+    };
+
+    let worker_tx = state.borrow().worker_tx.clone();
+    let _ = worker_tx.try_send(WorkerCommand::UpdateConfig(worker_cfg));
+
+    if layout_changed {
+        sync_all_viewports(state, cx);
+    }
+    if colors_changed || layout_changed {
+        notify_all_cards(state, cx);
+    }
+    notify_settings(state, cx);
+}
+
+pub fn toggle_desktop_tidy(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let next = !state.borrow().cfg.desktop_tidy;
+    mutate_config(state, cx, |c| c.desktop_tidy = next);
+    let _ = thread::Builder::new()
+        .name("slate-desktop-tidy".to_string())
+        .spawn(move || {
+            if let Err(err) = apply_desktop_tidy(next, default_desktop_dir().as_deref(), None, true)
+            {
+                eprintln!("[desktop-tidy] toggle({next}) failed: {err:#}");
+            }
+        });
+}
+
+pub fn toggle_apps_auto_import(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let next = !state.borrow().cfg.apps_auto_import;
+    mutate_config(state, cx, |c| c.apps_auto_import = next);
+    if next {
+        state.borrow_mut().spawn_apps_scan();
+        notify_card(state, CardId::Apps, cx);
+    }
+}
+
+/// Opens the standard shared suite context menu + card-specific extras.
+pub fn open_suite_menu(state: &Rc<RefCell<AppState>>, extras: Vec<MenuItem>, cx: &mut App) {
+    let (ui_scale, opacity, placement, colors, scale, menu) = {
+        let st = state.borrow();
+        (
+            st.cfg.ui_scale,
+            st.cfg.opacity_preset,
+            st.cfg.layout_placement,
+            st.colors(),
+            st.ui_scale(),
+            st.menu.clone(),
+        )
+    };
+
+    let st_s = Rc::clone(state);
+    let st_o = Rc::clone(state);
+    let st_p = Rc::clone(state);
+    let mut items = suite_menu_prefix(
+        ui_scale,
+        opacity,
+        placement,
+        move |next_scale, cx| mutate_config(&st_s, cx, |c| c.ui_scale = next_scale),
+        move |next_op, cx| mutate_config(&st_o, cx, |c| c.opacity_preset = next_op),
+        move |next_pl, cx| mutate_config(&st_p, cx, |c| c.layout_placement = next_pl),
+    );
+    if !extras.is_empty() {
+        items.push(MenuItem::separator());
+        items.extend(extras);
+    }
+    let st_settings = Rc::clone(state);
+    items.push(MenuItem::separator());
+    items.push(MenuItem::action("Open Settings...", false, move |cx| {
+        open_settings_window(&st_settings, cx);
+    }));
+    menu.open(items, colors, scale, cx);
+}
+
+/// Opens the 9-theme picker menu via the shared popup window.
+pub fn open_theme_picker(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let (current, colors, scale, menu) = {
+        let st = state.borrow();
+        (st.cfg.theme, st.colors(), st.ui_scale(), st.menu.clone())
+    };
+    let items: Vec<MenuItem> = ThemeId::ALL
+        .iter()
+        .map(|&id| {
+            let st = Rc::clone(state);
+            MenuItem::action(id.display_name(), id == current, move |cx| {
+                mutate_config(&st, cx, |c| c.theme = id);
+            })
+        })
+        .collect();
+    menu.open(items, colors, scale, cx);
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('\u{2026}');
+        out
+    }
+}
+
+/// Opens the Player Picker popup listing active SMTC sessions truncated to 30 chars,
+/// `* ` active, `[Locked]`, `Lock`/`Unlock`, and `Automatic (reset)`.
+pub fn open_player_picker(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let (sessions, locked, colors, scale, menu) = {
+        let st = state.borrow();
+        (
+            st.media.sessions.clone(),
+            st.media.locked,
+            st.colors(),
+            st.ui_scale(),
+            st.menu.clone(),
+        )
+    };
+
+    let mut items = Vec::new();
+    for sess in &sessions {
+        let prefix = if sess.is_current { "* " } else { "  " };
+        let lock_tag = if sess.is_current && locked {
+            " [Locked]"
+        } else {
+            ""
+        };
+        let label = format!("{prefix}{}{lock_tag}", truncate_chars(&sess.friendly_name, 30));
+        let st = Rc::clone(state);
+        let id = sess.id.clone();
+        items.push(MenuItem::action(label, sess.is_current, move |_| {
+            st.borrow()
+                .media_engine
+                .send_command(MediaCommand::SelectPlayer(id.clone()));
+        }));
+    }
+    if !items.is_empty() {
+        items.push(MenuItem::separator());
+    }
+    {
+        let st = Rc::clone(state);
+        items.push(MenuItem::action(
+            if locked { "Unlock player" } else { "Lock player" },
+            locked,
+            move |_| {
+                st.borrow()
+                    .media_engine
+                    .send_command(MediaCommand::ToggleLockPlayer);
+            },
+        ));
+    }
+    {
+        let st = Rc::clone(state);
+        items.push(MenuItem::action("Automatic (reset)", false, move |_| {
+            st.borrow()
+                .media_engine
+                .send_command(MediaCommand::ResetPlayer);
+        }));
+    }
+
+    menu.open(items, colors, scale, cx);
+}
+
+/// Opens the DNS preset + custom DNS picker popup (`Automatic DHCP`, presets, custom entries, `Add custom DNS...`).
+pub fn open_dns_picker(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let (dns_mode, dns_servers, custom_dns, colors, scale, menu, net_view) = {
+        let st = state.borrow();
+        (
+            st.network.dns.mode,
+            st.network.dns.servers.clone(),
+            st.cfg.net_custom_dns.clone(),
+            st.colors(),
+            st.ui_scale(),
+            st.menu.clone(),
+            st.network_view.clone(),
+        )
+    };
+    let mut items: Vec<MenuItem> = DNS_PRESETS
+        .iter()
+        .map(|preset| {
+            let label = match preset.primary {
+                Some(ip) => format!("{} ({ip})", preset.name),
+                None => preset.name.to_string(),
+            };
+            let active = if preset.mode == "dhcp" {
+                dns_mode == slate_core::DnsMode::Dhcp
+            } else {
+                dns_servers.iter().any(|s| {
+                    preset.primary.is_some_and(|p| s.eq_ignore_ascii_case(p))
+                        || preset.secondary.is_some_and(|p| s.eq_ignore_ascii_case(p))
+                })
+            };
+            let st = Rc::clone(state);
+            MenuItem::action(label, active, move |cx| {
+                st.borrow_mut().spawn_dns_apply(preset);
+                notify_card(&st, CardId::Network, cx);
+            })
+        })
+        .collect();
+
+    if !custom_dns.is_empty() {
+        items.push(MenuItem::separator());
+        for entry in &custom_dns {
+            let active = dns_servers.iter().any(|s| {
+                s.eq_ignore_ascii_case(&entry.primary)
+                    || entry
+                        .secondary
+                        .as_deref()
+                        .is_some_and(|sec| s.eq_ignore_ascii_case(sec))
+            });
+            let st_apply = Rc::clone(state);
+            let e_apply = entry.clone();
+            items.push(MenuItem::action(
+                format!("{} ({})", entry.name, entry.primary),
+                active,
+                move |cx| {
+                    st_apply.borrow_mut().spawn_custom_dns_apply(
+                        &e_apply.name,
+                        "static",
+                        Some(e_apply.primary.as_str()),
+                        e_apply.secondary.as_deref(),
+                    );
+                    notify_card(&st_apply, CardId::Network, cx);
+                },
+            ));
+        }
+        for entry in &custom_dns {
+            let st_rm = Rc::clone(state);
+            let name_rm = entry.name.clone();
+            items.push(MenuItem::action(
+                format!("Remove: {}", entry.name),
+                false,
+                move |cx| {
+                    mutate_config(&st_rm, cx, |c| {
+                        c.net_custom_dns
+                            .retain(|x| !x.name.eq_ignore_ascii_case(&name_rm));
+                    });
+                },
+            ));
+        }
+    }
+
+    items.push(MenuItem::separator());
+    items.push(MenuItem::action("Add custom DNS...", false, move |cx| {
+        if let Some(v) = &net_view {
+            v.update(cx, |view, cx| {
+                view.open_custom_dns_input(cx);
+            });
+        }
+    }));
+
+    menu.open(items, colors, scale, cx);
+}
+
+/// Opens the reset / open-log popup menu for Disks or Network `S/D` counters.
+pub fn open_usage_menu(state: &Rc<RefCell<AppState>>, scope: UsageScope, cx: &mut App) {
+    let (colors, scale, menu, tx1, tx2, csv_path) = {
+        let st = state.borrow();
+        let path = match scope {
+            UsageScope::Disk => st.disk_csv_path(),
+            UsageScope::Net => st.net_csv_path(),
+        };
+        (
+            st.colors(),
+            st.ui_scale(),
+            st.menu.clone(),
+            st.worker_tx.clone(),
+            st.worker_tx.clone(),
+            path,
+        )
+    };
+    let (sess_lbl, day_lbl, log_lbl) = match scope {
+        UsageScope::Disk => (
+            "Reset session disk I/O",
+            "Reset today's disk I/O",
+            "Open disk usage log",
+        ),
+        UsageScope::Net => (
+            "Reset session data",
+            "Reset today's data",
+            "Open network usage log",
+        ),
+    };
+
+    let st_open = Rc::clone(state);
+    let items = vec![
+        MenuItem::action(sess_lbl, false, move |_| {
+            let _ = tx1.try_send(WorkerCommand::ResetUsage(scope, UsageResetKind::Session));
+        }),
+        MenuItem::action(day_lbl, false, move |_| {
+            let _ = tx2.try_send(WorkerCommand::ResetUsage(scope, UsageResetKind::Daily));
+        }),
+        MenuItem::action(log_lbl, false, move |_| {
+            st_open.borrow().open_csv_log(csv_path.clone());
+        }),
+    ];
+    menu.open(items, colors, scale, cx);
+}

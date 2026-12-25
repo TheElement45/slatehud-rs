@@ -1,0 +1,1131 @@
+//! Phase 5 `gpui` desktop shell runtime for all 9 SlateHUD widget cards:
+//! - Hot-reloadable `config.toml` + startup `DesktopTidy` re-apply
+//! - Deadline-based 1 Hz telemetry worker (`TelemetryEngine`, `BatteryMonitor`, `NetworkMonitor`, `UsageTracker`)
+//! - Event-driven bridge across `DisplayProbe`, `SystemTray`, `AccentWatcher`, `VisualizerEngine`,
+//!   `MediaEngine`, `AudioController`, async `scan_apps`, and async `scan_games`
+//! - 1 frameless transparent desktop-pinned `gpui` HWND per card (`System`, `Disks`, `Network`,
+//!   `Battery`, `Visualizer`, `NowPlaying`, `Notes`, `Apps`, `Games`)
+//! - Zero `unsafe` code; zero idle repaint loops.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, never, select};
+use gpui::{
+    App, AsyncApp, Bounds, QuitMode, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, point, prelude::*, px, size,
+};
+use jiff::Zoned;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use slate_core::{
+    APP_CATALOG_VERSION, AppCatalog, AudioEndpointState, CardId, Config, ConfigLoader,
+    DisplayEvent, GAME_CATALOG_VERSION, GameCatalog, LayoutInput, MEDIA_COMPACT_IDLE_H,
+    MediaSnapshot, NotesStore, PlaybackState, ThemeId, UsageTracker, VIS_BAND_COUNT,
+    VisualizerMode, default_cache_dir, default_config_path, default_data_dir, default_notes_path,
+    load_app_catalog, load_game_catalog, plan_layout,
+};
+use slate_win32::{
+    AccentWatcher, AppScanReport, AudioController, BatteryMonitor, DesktopWidgetPin, DisplayProbe,
+    GameScanReport, MediaEngine, NetworkMonitor, SystemTray, TelemetryEngine, TrayEvent,
+    VisualizerEngine, VisualizerSnapshot, cycle_power_mode, default_desktop_dir,
+    ensure_per_monitor_dpi_v2, is_autostart_enabled, reapply_desktop_tidy_on_startup,
+    repin_all_widgets, set_autostart_enabled, system_boot_unix_secs, telemetry::disk_raw_map,
+};
+
+use crate::menu::ContextMenuController;
+use crate::settings::{
+    SettingsController, close_settings_window, notify_settings, open_settings_window,
+};
+use crate::state::{
+    AppState, TelemetryTick, WorkerCommand, dismiss_menu, legacy_rainmeter_skin_dir,
+    notify_all_cards, notify_card, seed_file_from_legacy_once, sync_all_viewports,
+};
+use crate::widgets::{
+    AppsCardView, BatteryCardView, DisksCardView, GamesCardView, NetworkCardView, NotesCardView,
+    NowPlayingCardView, SystemCardView, VisualizerCardView,
+};
+
+enum ShellEvent {
+    Display(DisplayEvent),
+    Tray(TrayEvent),
+    Accent((u8, u8, u8)),
+    Visualizer(VisualizerSnapshot),
+    Media(Box<MediaSnapshot>),
+    Audio(AudioEndpointState),
+    AppsScanned(Box<AppScanReport>),
+    GamesScanned(Box<GameScanReport>),
+    Telemetry(Box<TelemetryTick>),
+    ConfigReloaded(Config),
+    DnsFeedback(String),
+}
+
+fn extract_win32_hwnd(window: &Window) -> Option<isize> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+        _ => None,
+    }
+}
+
+fn widget_window_options(w: f32, h: f32) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(0.0), px(0.0)),
+            size(px(w), px(h)),
+        ))),
+        titlebar: None,
+        focus: false,
+        show: false,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Transparent,
+        ..Default::default()
+    }
+}
+
+fn format_local_hms() -> String {
+    let now = Zoned::now();
+    format!("{:02}:{:02}:{:02}", now.hour(), now.minute(), now.second())
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn run_telemetry_worker(
+    initial_cfg: Config,
+    cfg_path: std::path::PathBuf,
+    cache_dir: std::path::PathBuf,
+    cmd_rx: Receiver<WorkerCommand>,
+    tick_tx: Sender<Box<TelemetryTick>>,
+    cfg_tx: Sender<Config>,
+    initial_poll: BatteryMonitor,
+) {
+    let mut cfg = initial_cfg;
+    let mut cfg_loader = ConfigLoader::new(cfg_path).ok();
+    let mut engine = TelemetryEngine::new();
+    let mut battery_mon = initial_poll;
+    let mut net_mon = NetworkMonitor::new();
+    let mut usage = UsageTracker::new(cache_dir, cfg.daily_reset_hour);
+
+    let mut last_wan_v4: Option<String> = None;
+    let mut last_wan_v6: Option<String> = None;
+
+    let poll_once = |cfg: &Config,
+                         fetch_wan: bool,
+                         engine: &mut TelemetryEngine,
+                         battery_mon: &mut BatteryMonitor,
+                         net_mon: &mut NetworkMonitor,
+                         usage: &mut UsageTracker,
+                         last_wan_v4: &mut Option<String>,
+                         last_wan_v6: &mut Option<String>| {
+        let now_unix = now_unix_secs();
+        let boot_unix = system_boot_unix_secs();
+        let local_now = Zoned::now();
+
+        let batt = battery_mon.poll();
+        let on_battery = batt.has_battery && !batt.on_ac;
+        let reading = engine.poll(cfg, on_battery);
+        let (net, net_raw) = net_mon.poll(cfg, fetch_wan);
+        let disk_raw = disk_raw_map(&reading.disks.drives);
+        let u = usage.step(now_unix, boot_unix, &local_now, &disk_raw, &net_raw, 1.0);
+
+        let mut wan_v4_updated = None;
+        if net.wan.ipv4.is_some() && net.wan.ipv4 != *last_wan_v4 {
+            *last_wan_v4 = net.wan.ipv4.clone();
+            wan_v4_updated = Some(format_local_hms());
+        }
+        let mut wan_v6_updated = None;
+        if net.wan.ipv6.is_some() && net.wan.ipv6 != *last_wan_v6 {
+            *last_wan_v6 = net.wan.ipv6.clone();
+            wan_v6_updated = Some(format_local_hms());
+        }
+
+        let _ = tick_tx.try_send(Box::new(TelemetryTick {
+            cpu: reading.cpu,
+            gpu: reading.gpu,
+            ram: reading.ram,
+            pagefile: reading.pagefile,
+            disks: reading.disks,
+            network: net,
+            battery: batt,
+            usage: u,
+            wan_v4_updated,
+            wan_v6_updated,
+        }));
+    };
+
+    // Prime baseline & initial WAN lookup immediately so cards render real data on open.
+    poll_once(
+        &cfg,
+        true,
+        &mut engine,
+        &mut battery_mon,
+        &mut net_mon,
+        &mut usage,
+        &mut last_wan_v4,
+        &mut last_wan_v6,
+    );
+
+    // Steady deadline-based 1.0 s cadence (clamped if behind after sleep/wake).
+    let interval = Duration::from_secs(1);
+    let mut next_tick = Instant::now() + interval;
+    let mut tick_count: u64 = 0;
+
+    loop {
+        let now = Instant::now();
+        let timeout = next_tick.saturating_duration_since(now);
+        let mut force_wan = false;
+
+        match cmd_rx.recv_timeout(timeout) {
+            Ok(WorkerCommand::UpdateConfig(next)) => {
+                cfg = next;
+                usage.set_reset_hour(cfg.daily_reset_hour);
+                continue;
+            }
+            Ok(WorkerCommand::RefreshWan) => {
+                force_wan = true;
+            }
+            Ok(WorkerCommand::ResetUsage(scope, kind)) => {
+                let now_unix = now_unix_secs();
+                let local_now = Zoned::now();
+                let _ = usage.reset(scope, kind, now_unix, &local_now);
+                continue;
+            }
+            Ok(WorkerCommand::CyclePowerMode) => {
+                let _ = cycle_power_mode();
+                continue;
+            }
+            Ok(WorkerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                let _ = usage.flush(true, now_unix_secs());
+                break;
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                // Advance deadline cleanly by exactly 1 s; clamp if we fell far behind.
+                next_tick += interval;
+                let after = Instant::now();
+                if next_tick < after {
+                    next_tick = after + interval;
+                }
+
+                // Hot-reload config.toml if edited externally.
+                if let Some(ref mut loader) = cfg_loader
+                    && let Ok(true) = loader.reload_if_changed()
+                {
+                    let reloaded = loader.config().clone();
+                    if reloaded != cfg {
+                        cfg = reloaded;
+                        usage.set_reset_hour(cfg.daily_reset_hour);
+                        let _ = cfg_tx.try_send(cfg.clone());
+                    }
+                }
+            }
+        }
+
+        tick_count = tick_count.wrapping_add(1);
+        let check_wan = force_wan || tick_count % 15 == 0;
+        poll_once(
+            &cfg,
+            check_wan,
+            &mut engine,
+            &mut battery_mon,
+            &mut net_mon,
+            &mut usage,
+            &mut last_wan_v4,
+            &mut last_wan_v6,
+        );
+    }
+}
+
+pub fn run_shell(debug_desktop: bool) {
+    ensure_per_monitor_dpi_v2();
+
+    let cfg_path = default_config_path();
+    let cache_dir = default_cache_dir();
+    let data_dir = default_data_dir();
+    let notes_path = default_notes_path();
+    let cfg = Config::load_or_default(&cfg_path).unwrap_or_else(|err| {
+        eprintln!(
+            "[config] failed to load {}: {err:#}; using defaults",
+            cfg_path.display()
+        );
+        Config::default()
+    });
+
+    if cfg.desktop_tidy
+        && let Err(err) = reapply_desktop_tidy_on_startup(true)
+    {
+        eprintln!("[desktop-tidy] startup re-apply failed: {err:#}");
+    }
+
+    // Read-only legacy seeding for first-run interactive stores (never modifies legacy files).
+    let legacy_skin = legacy_rainmeter_skin_dir();
+    if let Some(ref skin_dir) = legacy_skin {
+        seed_file_from_legacy_once(
+            &skin_dir.join(r"Apps\Preferences.txt"),
+            &data_dir.join("apps-preferences.txt"),
+        );
+        seed_file_from_legacy_once(
+            &skin_dir.join(r"Games\Overrides.txt"),
+            &data_dir.join("games-overrides.txt"),
+        );
+        seed_file_from_legacy_once(
+            &skin_dir.join(r"Games\Favorites.txt"),
+            &data_dir.join("games-favorites.txt"),
+        );
+        seed_file_from_legacy_once(
+            &skin_dir.join(r"Games\Preferences.txt"),
+            &data_dir.join("games-preferences.txt"),
+        );
+        seed_file_from_legacy_once(
+            &skin_dir.join(r"Games\Recent.txt"),
+            &data_dir.join("games-recent.txt"),
+        );
+    }
+    let legacy_notes_dir = legacy_skin.as_ref().map(|d| d.join(r"Notes\Data"));
+    let notes_store = NotesStore::load_or_import(
+        notes_path.clone(),
+        legacy_notes_dir.as_deref(),
+        cfg.daily_reset_hour,
+        &Zoned::now(),
+    )
+    .unwrap_or_else(|err| {
+        eprintln!("[notes] load/import failed ({}): {err:#}; using empty store", notes_path.display());
+        NotesStore::load_or_import(notes_path, None, cfg.daily_reset_hour, &Zoned::now())
+            .expect("empty NotesStore initialization failed")
+    });
+
+    let apps_catalog_path = data_dir.join("apps-catalog.json");
+    let apps_catalog = load_app_catalog(&apps_catalog_path)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| AppCatalog {
+            version: APP_CATALOG_VERSION,
+            shortcut_folder: default_desktop_dir()
+                .map(|d| d.join("Apps"))
+                .unwrap_or_default(),
+            warnings: 0,
+            apps: Vec::new(),
+        });
+    let apps_needs_scan =
+        !apps_catalog_path.is_file() || apps_catalog.version != APP_CATALOG_VERSION;
+
+    let games_catalog_path = data_dir.join("games-catalog.json");
+    let games_catalog = load_game_catalog(&games_catalog_path)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| GameCatalog {
+            version: GAME_CATALOG_VERSION,
+            games: Vec::new(),
+            platforms: Vec::new(),
+            favorites: Vec::new(),
+            recents: Vec::new(),
+            warnings: Vec::new(),
+        });
+    let games_needs_scan =
+        !games_catalog_path.is_file() || games_catalog.version != GAME_CATALOG_VERSION;
+
+    if debug_desktop {
+        eprintln!(
+            "[slate-app] Phase 5 shell starting (all 9 cards) | theme={} opacity={:?} scale={:?} placement={:?}",
+            cfg.theme.display_name(),
+            cfg.opacity_preset,
+            cfg.ui_scale,
+            cfg.layout_placement
+        );
+    }
+
+    let probe = Rc::new(DisplayProbe::start(debug_desktop));
+    let tray = Rc::new(SystemTray::start("SlateHUD"));
+    tray.set_autostart_enabled(is_autostart_enabled());
+    let accent_watcher = Rc::new(AccentWatcher::start());
+
+    let mut initial_batt_mon = BatteryMonitor::new();
+    let initial_batt = initial_batt_mon.poll();
+    let initial_on_battery = initial_batt.has_battery && !initial_batt.on_ac;
+
+    let vis_engine = Rc::new(VisualizerEngine::start(
+        initial_on_battery,
+        cfg.visualizer_battery_saver,
+    ));
+    let media_engine = Rc::new(MediaEngine::start(cache_dir.clone()));
+    let audio_ctrl = AudioController::start()
+        .map_err(|err| eprintln!("[audio] Core Audio unavailable: {err:#}"))
+        .ok()
+        .map(Arc::new);
+
+    let initial_display = probe.snapshot();
+    let initial_accent = accent_watcher.current();
+    let initial_media = media_engine.snapshot();
+    let initial_audio = audio_ctrl
+        .as_ref()
+        .map(|c| c.state())
+        .unwrap_or_default();
+
+    let (worker_tx, worker_rx) = bounded::<WorkerCommand>(32);
+    let (tick_tx, tick_rx) = bounded::<Box<TelemetryTick>>(8);
+    let (cfg_tx, cfg_rx) = bounded::<Config>(8);
+    let (dns_fb_tx, dns_fb_rx) = bounded::<String>(8);
+    let (apps_scan_tx, apps_scan_rx) = bounded::<AppScanReport>(4);
+    let (games_scan_tx, games_scan_rx) = bounded::<GameScanReport>(4);
+
+    let worker_handle = {
+        let cfg_clone = cfg.clone();
+        let cfg_path_clone = cfg_path.clone();
+        let cache_dir_clone = cache_dir.clone();
+        thread::Builder::new()
+            .name("slate-telemetry-worker".to_string())
+            .spawn(move || {
+                run_telemetry_worker(
+                    cfg_clone,
+                    cfg_path_clone,
+                    cache_dir_clone,
+                    worker_rx,
+                    tick_tx,
+                    cfg_tx,
+                    initial_batt_mon,
+                );
+            })
+            .expect("failed to spawn slate-telemetry-worker thread")
+    };
+    let worker_handle = Rc::new(RefCell::new(Some(worker_handle)));
+
+    // Single bridge thread multiplexing all background crossbeam channels onto gpui's async channel.
+    // Crucially drops redundant Visualizer snapshots while Idle or Suspended so the UI thread sleeps 0% CPU.
+    let (bridge_tx, bridge_rx) = async_channel::bounded::<ShellEvent>(64);
+    let display_rx = probe.events().clone();
+    let tray_rx = tray.events().clone();
+    let accent_rx = accent_watcher.events().clone();
+    let vis_rx = vis_engine.events().clone();
+    let mut media_rx = media_engine.events().clone();
+    let mut audio_rx = audio_ctrl
+        .as_ref()
+        .map(|c| c.events().clone())
+        .unwrap_or_else(never);
+
+    thread::Builder::new()
+        .name("slate-event-bridge".to_string())
+        .spawn(move || {
+            let mut last_vis_mode: Option<VisualizerMode> = None;
+            let mut last_vis_bands: [f32; VIS_BAND_COUNT] = [0.0; VIS_BAND_COUNT];
+            let mut last_vis_loopback = false;
+
+            loop {
+                let ev = select! {
+                    recv(display_rx) -> msg => match msg {
+                        Ok(ev) => ShellEvent::Display(ev),
+                        Err(_) => break,
+                    },
+                    recv(tray_rx) -> msg => match msg {
+                        Ok(ev) => ShellEvent::Tray(ev),
+                        Err(_) => break,
+                    },
+                    recv(accent_rx) -> msg => match msg {
+                        Ok(rgb) => ShellEvent::Accent(rgb),
+                        Err(_) => break,
+                    },
+                    recv(vis_rx) -> msg => match msg {
+                        Ok(snap) => {
+                            let mode_changed = last_vis_mode != Some(snap.mode);
+                            let loopback_changed = last_vis_loopback != snap.loopback_active;
+                            let bands_changed = snap.mode.captures_loopback() && snap.bands != last_vis_bands;
+                            if !mode_changed && !loopback_changed && !bands_changed {
+                                continue;
+                            }
+                            last_vis_mode = Some(snap.mode);
+                            last_vis_loopback = snap.loopback_active;
+                            last_vis_bands = snap.bands;
+                            ShellEvent::Visualizer(snap)
+                        }
+                        Err(_) => break,
+                    },
+                    recv(media_rx) -> msg => match msg {
+                        Ok(snap) => ShellEvent::Media(Box::new(snap)),
+                        Err(_) => {
+                            media_rx = never();
+                            continue;
+                        }
+                    },
+                    recv(audio_rx) -> msg => match msg {
+                        Ok(ep) => ShellEvent::Audio(ep),
+                        Err(_) => {
+                            audio_rx = never();
+                            continue;
+                        }
+                    },
+                    recv(apps_scan_rx) -> msg => match msg {
+                        Ok(rep) => ShellEvent::AppsScanned(Box::new(rep)),
+                        Err(_) => break,
+                    },
+                    recv(games_scan_rx) -> msg => match msg {
+                        Ok(rep) => ShellEvent::GamesScanned(Box::new(rep)),
+                        Err(_) => break,
+                    },
+                    recv(tick_rx) -> msg => match msg {
+                        Ok(tick) => ShellEvent::Telemetry(tick),
+                        Err(_) => break,
+                    },
+                    recv(cfg_rx) -> msg => match msg {
+                        Ok(c) => ShellEvent::ConfigReloaded(c),
+                        Err(_) => break,
+                    },
+                    recv(dns_fb_rx) -> msg => match msg {
+                        Ok(s) => ShellEvent::DnsFeedback(s),
+                        Err(_) => break,
+                    },
+                };
+                if bridge_tx.send_blocking(ev).is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("failed to spawn slate-event-bridge thread");
+
+    let init_media_idle = initial_media.state == PlaybackState::Stopped
+        && (initial_media.session_count == 0 || initial_media.title == "No Track Playing");
+    let initial_plan = plan_layout(&LayoutInput {
+        preferred_scale: cfg.ui_scale,
+        force_wrap: cfg.layout_wrap,
+        net_history: cfg.net_history,
+        sys_history: cfg.sys_history,
+        net_ping_enabled: cfg.net_ping_enabled,
+        disk_count: cfg.disk_drives.len(),
+        stat_card_style: cfg.stat_card_style,
+        media_height_override: (cfg.media_compact_idle && init_media_idle)
+            .then_some(MEDIA_COMPACT_IDLE_H),
+        ..Default::default()
+    });
+
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx: &mut App| {
+            let state = Rc::new(RefCell::new(AppState {
+                cfg,
+                cfg_path,
+                cache_dir,
+                data_dir,
+                windows_accent: initial_accent,
+                monitors: initial_display.monitors,
+                fullscreen: initial_display.fullscreen,
+                layout_plan: initial_plan,
+                visualizer_hidden: false,
+                target_dpi_scale: 1.0,
+                cpu: Default::default(),
+                gpu: None,
+                ram: Default::default(),
+                pagefile: None,
+                disks: Default::default(),
+                network: Default::default(),
+                battery: initial_batt,
+                usage: Default::default(),
+                visualizer: VisualizerSnapshot::default(),
+                last_wan_v4_at: "Never".to_string(),
+                last_wan_v6_at: "Never".to_string(),
+                last_manual_refresh: None,
+                dns_status_note: None,
+                media: initial_media,
+                audio: initial_audio,
+                notes_store,
+                apps_catalog,
+                apps_scanning: false,
+                games_catalog,
+                games_scanning: false,
+                cpu_history: Default::default(),
+                gpu_history: Default::default(),
+                net_down_history: Default::default(),
+                net_up_history: Default::default(),
+                net_down_peak: 10_240.0,
+                net_up_peak: 10_240.0,
+                pins: BTreeMap::new(),
+                windows: BTreeMap::new(),
+                menu: ContextMenuController::default(),
+                settings: SettingsController::default(),
+                worker_tx: worker_tx.clone(),
+                dns_feedback_tx: dns_fb_tx.clone(),
+                apps_scan_tx: apps_scan_tx.clone(),
+                games_scan_tx: games_scan_tx.clone(),
+                tray: Rc::clone(&tray),
+                probe: Rc::clone(&probe),
+                vis_engine: Rc::clone(&vis_engine),
+                media_engine: Rc::clone(&media_engine),
+                audio_ctrl: audio_ctrl.clone(),
+                system_view: None,
+                disks_view: None,
+                network_view: None,
+                battery_view: None,
+                visualizer_view: None,
+                now_playing_view: None,
+                notes_view: None,
+                apps_view: None,
+                games_view: None,
+            }));
+
+            // Wire tooltip suppression notifications across all 9 cards whenever menu visibility flips.
+            {
+                let st_vis = Rc::clone(&state);
+                let menu_ctrl = state.borrow().menu.clone();
+                menu_ctrl.set_visibility_callback(move |_open, cx| {
+                    notify_all_cards(&st_vis, cx);
+                });
+            }
+
+            // Cleanly flush UsageTracker, stop worker, dismiss menu, and unpin HWNDs on UI thread.
+            let state_quit = Rc::clone(&state);
+            let worker_tx_quit = worker_tx.clone();
+            let worker_handle_quit = Rc::clone(&worker_handle);
+            let accent_keep = Rc::clone(&accent_watcher);
+            cx.on_app_quit(move |cx| {
+                let _ = &accent_keep;
+                close_settings_window(&state_quit, cx);
+                dismiss_menu(&state_quit, cx);
+                let _ = worker_tx_quit.try_send(WorkerCommand::Shutdown);
+                if let Some(h) = worker_handle_quit.borrow_mut().take() {
+                    let _ = h.join();
+                }
+                let drained_pins = std::mem::take(&mut state_quit.borrow_mut().pins);
+                drop(drained_pins);
+                async {}
+            })
+            .detach();
+
+            let open_card = |card: CardId| {
+                let r = state.borrow().layout_plan.rect(card);
+                (r.width, r.height)
+            };
+
+            let (sys_w, sys_h) = open_card(CardId::System);
+            let (disk_w, disk_h) = open_card(CardId::Disks);
+            let (net_w, net_h) = open_card(CardId::Network);
+            let (batt_w, batt_h) = open_card(CardId::Battery);
+            let (vis_w, vis_h) = open_card(CardId::Visualizer);
+            let (np_w, np_h) = open_card(CardId::NowPlaying);
+            let (notes_w, notes_h) = open_card(CardId::Notes);
+            let (apps_w, apps_h) = open_card(CardId::Apps);
+            let (games_w, games_h) = open_card(CardId::Games);
+
+            let open_sys = {
+                let st = Rc::clone(&state);
+                cx.open_window(widget_window_options(sys_w, sys_h), move |window, cx| {
+                    if let Some(hwnd) = extract_win32_hwnd(window)
+                        && let Ok(pin) = DesktopWidgetPin::attach(hwnd, "System", debug_desktop)
+                    {
+                        st.borrow_mut().pins.insert(CardId::System, pin);
+                    }
+                    let v = cx.new(|_| SystemCardView::new(Rc::clone(&st)));
+                    st.borrow_mut().system_view = Some(v.clone());
+                    v
+                })
+            };
+            let open_disks = {
+                let st = Rc::clone(&state);
+                cx.open_window(widget_window_options(disk_w, disk_h), move |window, cx| {
+                    if let Some(hwnd) = extract_win32_hwnd(window)
+                        && let Ok(pin) = DesktopWidgetPin::attach(hwnd, "Disks", debug_desktop)
+                    {
+                        st.borrow_mut().pins.insert(CardId::Disks, pin);
+                    }
+                    let v = cx.new(|_| DisksCardView::new(Rc::clone(&st)));
+                    st.borrow_mut().disks_view = Some(v.clone());
+                    v
+                })
+            };
+            let open_net = {
+                let st = Rc::clone(&state);
+                cx.open_window(widget_window_options(net_w, net_h), move |window, cx| {
+                    if let Some(hwnd) = extract_win32_hwnd(window)
+                        && let Ok(pin) = DesktopWidgetPin::attach(hwnd, "Network", debug_desktop)
+                    {
+                        st.borrow_mut().pins.insert(CardId::Network, pin);
+                    }
+                    let v = cx.new(|cx| NetworkCardView::new(Rc::clone(&st), cx));
+                    st.borrow_mut().network_view = Some(v.clone());
+                    v
+                })
+            };
+            let open_batt = {
+                let st = Rc::clone(&state);
+                cx.open_window(widget_window_options(batt_w, batt_h), move |window, cx| {
+                    if let Some(hwnd) = extract_win32_hwnd(window)
+                        && let Ok(pin) = DesktopWidgetPin::attach(hwnd, "Battery", debug_desktop)
+                    {
+                        st.borrow_mut().pins.insert(CardId::Battery, pin);
+                    }
+                    let v = cx.new(|_| BatteryCardView::new(Rc::clone(&st)));
+                    st.borrow_mut().battery_view = Some(v.clone());
+                    v
+                })
+            };
+            let open_vis = {
+                let st = Rc::clone(&state);
+                cx.open_window(widget_window_options(vis_w, vis_h), move |window, cx| {
+                    if let Some(hwnd) = extract_win32_hwnd(window)
+                        && let Ok(pin) =
+                            DesktopWidgetPin::attach(hwnd, "Visualizer", debug_desktop)
+                    {
+                        st.borrow_mut().pins.insert(CardId::Visualizer, pin);
+                    }
+                    let v = cx.new(|_| VisualizerCardView::new(Rc::clone(&st)));
+                    st.borrow_mut().visualizer_view = Some(v.clone());
+                    v
+                })
+            };
+            let open_np = {
+                let st = Rc::clone(&state);
+                cx.open_window(widget_window_options(np_w, np_h), move |window, cx| {
+                    if let Some(hwnd) = extract_win32_hwnd(window)
+                        && let Ok(pin) =
+                            DesktopWidgetPin::attach(hwnd, "NowPlaying", debug_desktop)
+                    {
+                        st.borrow_mut().pins.insert(CardId::NowPlaying, pin);
+                    }
+                    let v = cx.new(|_| NowPlayingCardView::new(Rc::clone(&st)));
+                    st.borrow_mut().now_playing_view = Some(v.clone());
+                    v
+                })
+            };
+            let open_notes = {
+                let st = Rc::clone(&state);
+                cx.open_window(
+                    widget_window_options(notes_w, notes_h),
+                    move |window, cx| {
+                        if let Some(hwnd) = extract_win32_hwnd(window)
+                            && let Ok(pin) = DesktopWidgetPin::attach(hwnd, "Notes", debug_desktop)
+                        {
+                            st.borrow_mut().pins.insert(CardId::Notes, pin);
+                        }
+                        let v = cx.new(|cx| NotesCardView::new(Rc::clone(&st), cx));
+                        st.borrow_mut().notes_view = Some(v.clone());
+                        v
+                    },
+                )
+            };
+            let open_apps = {
+                let st = Rc::clone(&state);
+                cx.open_window(widget_window_options(apps_w, apps_h), move |window, cx| {
+                    if let Some(hwnd) = extract_win32_hwnd(window)
+                        && let Ok(pin) = DesktopWidgetPin::attach(hwnd, "Apps", debug_desktop)
+                    {
+                        st.borrow_mut().pins.insert(CardId::Apps, pin);
+                    }
+                    let v = cx.new(|cx| AppsCardView::new(Rc::clone(&st), cx));
+                    st.borrow_mut().apps_view = Some(v.clone());
+                    v
+                })
+            };
+            let open_games = {
+                let st = Rc::clone(&state);
+                cx.open_window(
+                    widget_window_options(games_w, games_h),
+                    move |window, cx| {
+                        if let Some(hwnd) = extract_win32_hwnd(window)
+                            && let Ok(pin) = DesktopWidgetPin::attach(hwnd, "Games", debug_desktop)
+                        {
+                            st.borrow_mut().pins.insert(CardId::Games, pin);
+                        }
+                        let v = cx.new(|cx| GamesCardView::new(Rc::clone(&st), cx));
+                        st.borrow_mut().games_view = Some(v.clone());
+                        v
+                    },
+                )
+            };
+
+            let state_after_open = Rc::clone(&state);
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                let mut opened = Vec::with_capacity(9);
+                for (id, fut_res) in [
+                    (CardId::System, open_sys.await.map(Into::into)),
+                    (CardId::Disks, open_disks.await.map(Into::into)),
+                    (CardId::Network, open_net.await.map(Into::into)),
+                    (CardId::Battery, open_batt.await.map(Into::into)),
+                    (CardId::Visualizer, open_vis.await.map(Into::into)),
+                    (CardId::NowPlaying, open_np.await.map(Into::into)),
+                    (CardId::Notes, open_notes.await.map(Into::into)),
+                    (CardId::Apps, open_apps.await.map(Into::into)),
+                    (CardId::Games, open_games.await.map(Into::into)),
+                ] {
+                    match fut_res {
+                        Ok(h) => opened.push((id, h)),
+                        Err(err) => {
+                            eprintln!("[slate-app] failed to open {}: {err:#}", id.as_str());
+                            cx.update(|cx| cx.quit());
+                            return;
+                        }
+                    }
+                }
+
+                cx.update(|cx| {
+                    {
+                        let mut st = state_after_open.borrow_mut();
+                        for (id, h) in opened {
+                            st.windows.insert(id, h);
+                        }
+                        st.apply_layout();
+                        // Trigger initial async scans when no cached catalog exists or cache version bumped.
+                        if apps_needs_scan {
+                            st.spawn_apps_scan();
+                        }
+                        if games_needs_scan {
+                            st.spawn_games_scan();
+                        }
+                    }
+                    sync_all_viewports(&state_after_open, cx);
+                    notify_all_cards(&state_after_open, cx);
+                });
+                if debug_desktop {
+                    eprintln!("[slate-app] all 9 SlateHUD cards opened, sized, and pinned");
+                }
+            })
+            .detach();
+
+            // Periodic 30 s Notes rollover check (04:00 daily reset; zero repaints unless changed).
+            let state_rollover = Rc::clone(&state);
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(30))
+                        .await;
+                    let changed = {
+                        let mut st = state_rollover.borrow_mut();
+                        let hour = st.cfg.daily_reset_hour;
+                        st.notes_store.set_reset_hour(hour);
+                        st.notes_store
+                            .rollover_if_needed(&Zoned::now())
+                            .map(|r| r.changed())
+                            .unwrap_or(false)
+                    };
+                    if changed {
+                        cx.update(|cx| notify_card(&state_rollover, CardId::Notes, cx));
+                    }
+                }
+            })
+            .detach();
+
+            // Event-driven UI loop: completely idle until a real event arrives.
+            let state_ev = Rc::clone(&state);
+            let dns_clear_gen = Rc::new(Cell::new(0u64));
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                while let Ok(ev) = bridge_rx.recv().await {
+                    match ev {
+                        ShellEvent::Display(display_ev) => {
+                            let st = Rc::clone(&state_ev);
+                            cx.update(|cx| {
+                                let relayout = {
+                                    let mut s = st.borrow_mut();
+                                    let mut r = false;
+                                    match display_ev {
+                                        DisplayEvent::MonitorsChanged(monitors) => {
+                                            s.monitors = monitors;
+                                            r = true;
+                                        }
+                                        DisplayEvent::FullscreenStableChanged(fs) => {
+                                            s.fullscreen = fs;
+                                            r = true;
+                                        }
+                                        DisplayEvent::FullscreenRawChanged(fs) => {
+                                            s.fullscreen = fs;
+                                        }
+                                    }
+                                    if r {
+                                        s.apply_layout();
+                                    }
+                                    r
+                                };
+                                if relayout {
+                                    sync_all_viewports(&st, cx);
+                                    notify_all_cards(&st, cx);
+                                }
+                            });
+                        }
+                        ShellEvent::Tray(tray_ev) => {
+                            let st = Rc::clone(&state_ev);
+                            match tray_ev {
+                                TrayEvent::OpenSettings => {
+                                    cx.update(|cx| open_settings_window(&st, cx));
+                                }
+                                TrayEvent::ReloadLayout => {
+                                    let _ = repin_all_widgets("tray_reload");
+                                    st.borrow().probe.request_refresh();
+                                    cx.update(|cx| {
+                                        st.borrow_mut().apply_layout();
+                                        sync_all_viewports(&st, cx);
+                                        notify_all_cards(&st, cx);
+                                        notify_settings(&st, cx);
+                                    });
+                                }
+                                TrayEvent::ToggleAutostart => {
+                                    let next = !is_autostart_enabled();
+                                    match set_autostart_enabled(next) {
+                                        Ok(()) => {
+                                            st.borrow().tray.set_autostart_enabled(next);
+                                            cx.update(|cx| notify_settings(&st, cx));
+                                        }
+                                        Err(err) => {
+                                            eprintln!("[autostart] failed to update Run key: {err:#}");
+                                        }
+                                    }
+                                }
+                                TrayEvent::Quit => {
+                                    cx.update(|cx| cx.quit());
+                                    break;
+                                }
+                            }
+                        }
+                        ShellEvent::Accent(rgb) => {
+                            let st = Rc::clone(&state_ev);
+                            cx.update(|cx| {
+                                let is_accent_theme = {
+                                    let mut s = st.borrow_mut();
+                                    s.windows_accent = rgb;
+                                    s.cfg.theme == ThemeId::WindowsAccent
+                                };
+                                if is_accent_theme {
+                                    notify_all_cards(&st, cx);
+                                    notify_settings(&st, cx);
+                                }
+                            });
+                        }
+                        ShellEvent::Visualizer(snap) => {
+                            let st = Rc::clone(&state_ev);
+                            cx.update(|cx| {
+                                st.borrow_mut().visualizer = snap;
+                                notify_card(&st, CardId::Visualizer, cx);
+                            });
+                        }
+                        ShellEvent::Media(snap) => {
+                            let st = Rc::clone(&state_ev);
+                            cx.update(|cx| {
+                                let (relayout, accent_changed) = {
+                                    let mut s = st.borrow_mut();
+                                    let prev_idle = s.media_is_idle();
+                                    let prev_accent = s.effective_media_accent();
+                                    s.media = *snap;
+                                    let next_idle = s.media_is_idle();
+                                    let next_accent = s.effective_media_accent();
+                                    let r = s.cfg.media_compact_idle && prev_idle != next_idle;
+                                    if r {
+                                        s.apply_layout();
+                                    }
+                                    (r, prev_accent != next_accent)
+                                };
+                                if relayout {
+                                    sync_all_viewports(&st, cx);
+                                    notify_card(&st, CardId::Apps, cx);
+                                    notify_card(&st, CardId::Visualizer, cx);
+                                }
+                                notify_card(&st, CardId::NowPlaying, cx);
+                                if accent_changed && !relayout {
+                                    notify_card(&st, CardId::Visualizer, cx);
+                                }
+                            });
+                        }
+                        ShellEvent::Audio(ep) => {
+                            let st = Rc::clone(&state_ev);
+                            cx.update(|cx| {
+                                st.borrow_mut().audio = ep;
+                                notify_card(&st, CardId::NowPlaying, cx);
+                            });
+                        }
+                        ShellEvent::AppsScanned(report) => {
+                            let st = Rc::clone(&state_ev);
+                            cx.update(|cx| {
+                                {
+                                    let mut s = st.borrow_mut();
+                                    s.apps_scanning = false;
+                                    if !report.apps.is_empty() || report.warnings.is_empty() {
+                                        s.apps_catalog.version = APP_CATALOG_VERSION;
+                                        s.apps_catalog.apps = report.apps;
+                                        s.apps_catalog.warnings = report.warnings.len();
+                                    }
+                                }
+                                notify_card(&st, CardId::Apps, cx);
+                                notify_settings(&st, cx);
+                            });
+                        }
+                        ShellEvent::GamesScanned(report) => {
+                            let st = Rc::clone(&state_ev);
+                            cx.update(|cx| {
+                                {
+                                    let mut s = st.borrow_mut();
+                                    s.games_scanning = false;
+                                    if !report.games.is_empty()
+                                        || !report.platforms.is_empty()
+                                        || report.warnings.is_empty()
+                                    {
+                                        s.games_catalog.version = GAME_CATALOG_VERSION;
+                                        s.games_catalog.games = report.games;
+                                        s.games_catalog.platforms = report.platforms;
+                                        s.games_catalog.favorites = report.favorites;
+                                        s.games_catalog.recents = report.recents;
+                                        s.games_catalog.warnings = report.warnings;
+                                    }
+                                }
+                                notify_card(&st, CardId::Games, cx);
+                                notify_settings(&st, cx);
+                            });
+                        }
+                        ShellEvent::Telemetry(tick) => {
+                            let st = Rc::clone(&state_ev);
+                            cx.update(|cx| {
+                                let (
+                                    batt_vis_changed,
+                                    batt_changed,
+                                    power_changed,
+                                    on_battery,
+                                    saver,
+                                    sys_v,
+                                    disks_v,
+                                    net_v,
+                                    batt_v,
+                                ) = {
+                                    let mut s = st.borrow_mut();
+                                    let prev_has_batt = s.battery.has_battery;
+                                    let prev_on_ac = s.battery.on_ac;
+                                    let prev_batt_sig = (
+                                        s.battery.has_battery,
+                                        s.battery.percent,
+                                        s.battery.on_ac,
+                                        s.battery.charging,
+                                        s.battery.remaining_secs.map(|r| r / 60),
+                                        s.battery.health_pct,
+                                        s.battery.wear_pct,
+                                        s.battery.rate_mw.map(|m| m / 100),
+                                        s.battery.power_mode,
+                                    );
+
+                                    s.cpu = tick.cpu;
+                                    s.gpu = tick.gpu;
+                                    s.ram = tick.ram;
+                                    s.pagefile = tick.pagefile;
+                                    s.disks = tick.disks;
+                                    s.network = tick.network;
+                                    s.battery = tick.battery;
+                                    s.usage = tick.usage;
+                                    if let Some(ts) = tick.wan_v4_updated {
+                                        s.last_wan_v4_at = ts;
+                                    }
+                                    if let Some(ts) = tick.wan_v6_updated {
+                                        s.last_wan_v6_at = ts;
+                                    }
+
+                                    let cpu_val = s.cpu.usage_pct as f32;
+                                    let gpu_val = s
+                                        .gpu
+                                        .as_ref()
+                                        .filter(|g| !g.paused_on_battery)
+                                        .map(|g| g.usage_pct as f32)
+                                        .unwrap_or(0.0);
+                                    let down_val = s.network.down_rate_bps as f32;
+                                    let up_val = s.network.up_rate_bps as f32;
+
+                                    s.cpu_history.push(cpu_val);
+                                    s.gpu_history.push(gpu_val);
+                                    s.net_down_history.push(down_val);
+                                    s.net_up_history.push(up_val);
+                                    s.update_net_peaks();
+
+                                    let next_batt_sig = (
+                                        s.battery.has_battery,
+                                        s.battery.percent,
+                                        s.battery.on_ac,
+                                        s.battery.charging,
+                                        s.battery.remaining_secs.map(|r| r / 60),
+                                        s.battery.health_pct,
+                                        s.battery.wear_pct,
+                                        s.battery.rate_mw.map(|m| m / 100),
+                                        s.battery.power_mode,
+                                    );
+                                    if prev_has_batt != s.battery.has_battery {
+                                        s.apply_layout();
+                                    }
+                                    (
+                                        prev_has_batt != s.battery.has_battery,
+                                        prev_batt_sig != next_batt_sig,
+                                        prev_on_ac != s.battery.on_ac,
+                                        s.battery.has_battery && !s.battery.on_ac,
+                                        s.cfg.visualizer_battery_saver,
+                                        s.system_view.clone(),
+                                        s.disks_view.clone(),
+                                        s.network_view.clone(),
+                                        s.battery_view.clone(),
+                                    )
+                                };
+
+                                if batt_vis_changed {
+                                    sync_all_viewports(&st, cx);
+                                }
+                                if power_changed || batt_vis_changed {
+                                    let vis_engine = Rc::clone(&st.borrow().vis_engine);
+                                    vis_engine.set_power_state(on_battery, saver);
+                                }
+                                if let Some(v) = sys_v {
+                                    v.update(cx, |view, cx| view.on_telemetry_tick(cx));
+                                }
+                                if let Some(v) = disks_v {
+                                    v.update(cx, |view, cx| view.on_telemetry_tick(cx));
+                                }
+                                if let Some(v) = net_v {
+                                    v.update(cx, |view, cx| view.on_telemetry_tick(cx));
+                                }
+                                if (batt_changed || batt_vis_changed)
+                                    && let Some(v) = batt_v
+                                {
+                                    v.update(cx, |view, cx| view.on_telemetry_tick(cx));
+                                }
+                            });
+                        }
+                        ShellEvent::ConfigReloaded(next_cfg) => {
+                            let st = Rc::clone(&state_ev);
+                            cx.update(|cx| {
+                                {
+                                    let mut s = st.borrow_mut();
+                                    s.notes_store.set_reset_hour(next_cfg.daily_reset_hour);
+                                    s.cfg = next_cfg;
+                                    s.apply_layout();
+                                    s.update_net_peaks();
+                                }
+                                sync_all_viewports(&st, cx);
+                                notify_all_cards(&st, cx);
+                                notify_settings(&st, cx);
+                            });
+                        }
+                        ShellEvent::DnsFeedback(msg) => {
+                            let st = Rc::clone(&state_ev);
+                            let gen_slot = Rc::clone(&dns_clear_gen);
+                            let generation = gen_slot.get().wrapping_add(1);
+                            gen_slot.set(generation);
+                            cx.update(|cx| {
+                                st.borrow_mut().dns_status_note = Some(msg);
+                                notify_card(&st, CardId::Network, cx);
+                                notify_settings(&st, cx);
+                            });
+                            let st_clr = Rc::clone(&state_ev);
+                            let gen_clr = Rc::clone(&dns_clear_gen);
+                            cx.spawn(async move |cx: &mut AsyncApp| {
+                                cx.background_executor()
+                                    .timer(Duration::from_secs(4))
+                                    .await;
+                                if gen_clr.get() == generation {
+                                    cx.update(|cx| {
+                                        st_clr.borrow_mut().dns_status_note = None;
+                                        notify_card(&st_clr, CardId::Network, cx);
+                                        notify_settings(&st_clr, cx);
+                                    });
+                                }
+                            })
+                            .detach();
+                        }
+                    }
+                }
+            })
+            .detach();
+        });
+}

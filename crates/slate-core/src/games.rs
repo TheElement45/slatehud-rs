@@ -19,6 +19,8 @@ use crate::migrate::{GameFavoriteEntry, GamePrefEntry};
 pub const EPIC_CATALOG_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 pub const GAME_DEFAULT_FAVORITE_LIMIT: usize = 8;
 pub const GAME_MAX_RECENT: usize = 4;
+pub const GAME_CATALOG_VERSION: u32 = 2;
+pub const GAME_ICON_CACHE_VERSION: &str = "v2";
 pub const GENRE_CACHE_VERSION: u32 = 3;
 pub const GENRE_TTL_CATEGORIZED_SECS: i64 = 30 * 86_400;
 pub const GENRE_TTL_NEGATIVE_SECS: i64 = 86_400;
@@ -176,6 +178,75 @@ pub struct SourceScanResult {
     pub games: Vec<GameRecord>,
 }
 
+/// Resolved pinned favorite item in Game Hub (`games` entry or `platform:*` entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinnedGameItem {
+    Game(GameRecord),
+    Platform(PlatformEntry),
+}
+
+impl PinnedGameItem {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Game(g) => &g.id,
+            Self::Platform(p) => &p.id,
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Game(g) => &g.title,
+            Self::Platform(p) => &p.title,
+        }
+    }
+
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Game(g) => &g.path,
+            Self::Platform(p) => &p.path,
+        }
+    }
+
+    pub fn icon_path(&self) -> Option<&Path> {
+        match self {
+            Self::Game(g) => g.icon_path.as_deref(),
+            Self::Platform(p) => p.icon_path.as_deref(),
+        }
+    }
+
+    pub fn available(&self) -> bool {
+        match self {
+            Self::Game(g) => g.available,
+            Self::Platform(p) => p.available,
+        }
+    }
+}
+
+/// Resolves pinned Game Hub favorite IDs preserving order and capping at `limit`,
+/// matching visible games first and falling back to `platforms` (e.g. `platform:steam`).
+pub fn resolve_pinned_favorites(
+    favorite_ids: &[String],
+    games: &[GameRecord],
+    platforms: &[PlatformEntry],
+    limit: usize,
+) -> Vec<PinnedGameItem> {
+    let cap = clamp_favorite_limit(limit);
+    let mut out = Vec::with_capacity(favorite_ids.len().min(cap));
+    for id in favorite_ids {
+        if out.len() >= cap {
+            break;
+        }
+        if let Some(g) = games.iter().find(|g| {
+            g.id.eq_ignore_ascii_case(id) && !g.hidden && g.category != GameCategory::Hide
+        }) {
+            out.push(PinnedGameItem::Game(g.clone()));
+        } else if let Some(p) = platforms.iter().find(|p| p.id.eq_ignore_ascii_case(id)) {
+            out.push(PinnedGameItem::Platform(p.clone()));
+        }
+    }
+    out
+}
+
 /// Persisted Game Hub catalog (`%LOCALAPPDATA%\SlateHUD\Data\games-catalog.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameCatalog {
@@ -203,7 +274,7 @@ pub fn source_id(kind: &str, path: &Path) -> String {
     format!("{kind}:{norm}")
 }
 
-/// Cache filename stem for a game icon matching legacy `GameIcons.ps1`.
+/// Cache filename stem for a game icon (versioned so extractor upgrades invalidate stale PNGs).
 pub fn game_icon_cache_hash(
     shortcut_path: &str,
     source: &str,
@@ -211,9 +282,9 @@ pub fn game_icon_cache_hash(
     mtime_ticks: i64,
 ) -> String {
     let key = if !shortcut_path.is_empty() {
-        format!("{shortcut_path}|{source}|{icon_index}|{mtime_ticks}")
+        format!("{GAME_ICON_CACHE_VERSION}|{shortcut_path}|{source}|{icon_index}|{mtime_ticks}")
     } else {
-        format!("{source}|{icon_index}|{mtime_ticks}")
+        format!("{GAME_ICON_CACHE_VERSION}|{source}|{icon_index}|{mtime_ticks}")
     };
     sha256_hex(key.as_bytes())
 }
@@ -2258,5 +2329,56 @@ steam:730 | CS2 Bare ID | ACTION |
         assert_eq!(rec, vec!["g4", "g6", "g5", "g3"]);
         assert_eq!(clamp_favorite_limit(0), 1);
         assert_eq!(clamp_favorite_limit(99), 12);
+    }
+
+    #[test]
+    fn resolve_pinned_favorites_includes_platform_entries_in_order() {
+        let make_game = |id: &str, title: &str, hidden: bool| GameRecord {
+            id: id.to_string(),
+            title: title.to_string(),
+            path: format!("steam://rungameid/{id}"),
+            source: "steam:c".to_string(),
+            source_kind: GameSourceKind::Steam,
+            folder: r"C:\Steam".to_string(),
+            category: GameCategory::Action,
+            arguments: String::new(),
+            working_directory: String::new(),
+            confidence: "platform".to_string(),
+            available: true,
+            aliases: Vec::new(),
+            override_applied: false,
+            steam_install_missing: false,
+            presentation_override: false,
+            hidden,
+            favorite: true,
+            icon_path: None,
+            icon_is_fallback: true,
+        };
+        let games = vec![
+            make_game("steam:730", "CS2", false),
+            make_game("steam:999", "Hidden Game", true),
+        ];
+        let platforms = vec![PlatformEntry {
+            id: "platform:steam".to_string(),
+            title: "Steam".to_string(),
+            path: "steam://open/main".to_string(),
+            icon_source: String::new(),
+            icon_index: 0,
+            icon_path: None,
+            icon_is_fallback: true,
+            available: true,
+        }];
+        let fav_ids = vec![
+            "steam:730".to_string(),
+            "platform:steam".to_string(),
+            "steam:999".to_string(),
+        ];
+        let resolved = resolve_pinned_favorites(&fav_ids, &games, &platforms, 8);
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].id(), "steam:730");
+        assert!(matches!(resolved[0], PinnedGameItem::Game(_)));
+        assert_eq!(resolved[1].id(), "platform:steam");
+        assert!(matches!(resolved[1], PinnedGameItem::Platform(_)));
+        assert_eq!(resolved[1].title(), "Steam");
     }
 }

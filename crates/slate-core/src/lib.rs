@@ -4,6 +4,7 @@ pub mod apps;
 pub mod config;
 pub mod display;
 pub mod games;
+pub mod layout;
 pub mod media;
 pub mod migrate;
 pub mod notes;
@@ -12,8 +13,8 @@ pub mod usage;
 pub mod visualizer;
 
 pub use apps::{
-    APP_MAX_FAVORITES, AppCatalog, AppCategory, AppEntry, AppShortcutRow,
-    DOTNET_TICKS_UNIX_OFFSET, ImportLedger, UrlShortcutInfo, app_icon_cache_hash, app_shortcut_key,
+    APP_CATALOG_VERSION, APP_ICON_CACHE_VERSION, APP_MAX_FAVORITES, AppCatalog, AppCategory,
+    AppEntry, AppShortcutRow, DOTNET_TICKS_UNIX_OFFSET, ImportLedger, UrlShortcutInfo, app_icon_cache_hash, app_shortcut_key,
     build_app_entries, categorize_app, enforce_app_favorite_cap, expand_env_vars,
     format_apps_preferences, format_shortcuts_csv, has_unsafe_shortcut_chars,
     is_allowed_app_target_ext, is_app_game_launcher_name, is_app_noise_name,
@@ -23,9 +24,19 @@ pub use apps::{
     sha256_hex,
 };
 pub use config::{
-    Config, ConfigLoader, DiskDisplayMode, DiskIoScale, LayoutPlacement, OpacityPreset, Rgba,
-    SensorProvider, StatCardStyle, ThemeId, ThemePalette, TrafficScale, UiScale,
-    default_cache_dir, default_config_path, write_bytes_atomic,
+    Config, ConfigLoader, CustomDnsEntry, DiskDisplayMode, DiskIoScale, GradientStop, HistoryRing,
+    LayoutPlacement, OpacityPreset, Rgba, SensorProvider, StatCardStyle, ThemeId, ThemePalette,
+    TrafficScale, UiScale, default_cache_dir, default_config_path, parse_custom_dns_input,
+    write_bytes_atomic,
+};
+pub use layout::{
+    BATTERY_CARD_H, CARD_GAP, CardId, DEFAULT_LAPTOP_SCALE, DISK_EXTRA_H, HISTORY_STRIP_H,
+    ICON_RAIL_W, LayoutInput, LayoutPlan, LogicalRect, MEDIA_CARD_H, MEDIA_COMPACT_IDLE_H,
+    NET_BASE_EXTRA_H, NET_PING_EXTRA_H, NOTES_GAP, RESERVED_APPS_CARD_H, RESERVED_GAMES_CARD_H,
+    RESERVED_NOTES_CARD_H, STAT_CARD_H, STAT_CARD_W, VISUALIZER_CARD_H, WIDE_CARD_W, WorkArea,
+    card_base_height, classify_monitor_roles, fit_scale, match_monitor_areas, monitor_dpi_scale,
+    plan_layout, resolve_monitor_layout, select_target_monitor, should_relocate_for_fullscreen,
+    suite_row_width,
 };
 pub use display::{
     CaptureOverlayInfo, DisplayEvent, DisplaySnapshot, FullscreenDebouncer, FullscreenReason,
@@ -34,10 +45,11 @@ pub use display::{
 };
 pub use games::{
     CandidateExe, EPIC_CATALOG_CACHE_MAX_BYTES, EXCLUDED_INSTALL_DIRS,
-    EXCLUDED_TOP_LEVEL_GAME_FOLDERS, EpicManifest, GAME_DEFAULT_FAVORITE_LIMIT, GAME_MAX_RECENT,
-    GENRE_CACHE_VERSION, GENRE_TTL_CATEGORIZED_SECS, GENRE_TTL_NEGATIVE_SECS, GameCatalog,
-    GameCategory, GameOverrideRule, GameRecord, GameSourceKind, GameTargetChoice, GenreCache,
-    GenreCacheEntry, HoyoGameInfo, PlatformEntry, ResolvedOverride, SourceScanResult,
+    EXCLUDED_TOP_LEVEL_GAME_FOLDERS, EpicManifest, GAME_CATALOG_VERSION,
+    GAME_DEFAULT_FAVORITE_LIMIT, GAME_ICON_CACHE_VERSION, GAME_MAX_RECENT, GENRE_CACHE_VERSION,
+    GENRE_TTL_CATEGORIZED_SECS, GENRE_TTL_NEGATIVE_SECS, GameCatalog, GameCategory,
+    GameOverrideRule, GameRecord, GameSourceKind, GameTargetChoice, GenreCache, GenreCacheEntry,
+    HoyoGameInfo, PinnedGameItem, PlatformEntry, ResolvedOverride, SourceScanResult,
     SteamManifest, apply_game_override, categorize_game_by_title, choose_game_target,
     clamp_favorite_limit, clean_game_title, clean_steam_title, format_game_favorites,
     format_game_preferences, game_icon_cache_hash, game_id, is_excluded_game_exe,
@@ -47,8 +59,9 @@ pub use games::{
     parse_epic_launch_url_identity, parse_epic_v1_item_json, parse_epic_v2_installations_jsonl,
     parse_excluded_drives, parse_game_overrides_rules, parse_launcher_ini_target,
     parse_steam_appmanifest_acf, parse_steam_library_folders_vdf, parse_steam_store_category_json,
-    parse_steamspy_category_json, push_recent_game, resolve_metadata_category, save_game_catalog,
-    save_game_favorites, save_game_preferences, save_recent_games, score_game_exe, source_id,
+    parse_steamspy_category_json, push_recent_game, resolve_metadata_category,
+    resolve_pinned_favorites, save_game_catalog, save_game_favorites, save_game_preferences,
+    save_recent_games, score_game_exe, source_id,
 };
 pub use media::{
     ARTWORK_HTTP_TIMEOUT_MS, ARTWORK_MAX_REDIRECTS, AudioEndpointState, COVER_CACHE_KEEP_NEWEST,
@@ -83,7 +96,7 @@ pub use telemetry::{
     ExternalSensorSample, ExternalTelemetry, GpuSnapshot, NetworkSnapshot, PagefileSnapshot,
     PowerMode, RamSnapshot, SensorSource, ShmParseDiag, TelemetrySample, WanIpInfo,
     classify_dns_server, compute_battery_health, detect_vpn_label, is_loopback_endpoint,
-    is_virtual_or_tunnel_nic, mask_ipv4, next_power_mode, parse_afterburner_buffer,
+    is_virtual_or_tunnel_nic, mask_ipv4, mask_ipv4_tail, next_power_mode, parse_afterburner_buffer,
     parse_afterburner_buffer_diag, parse_hwinfo_buffer, parse_hwinfo_buffer_diag, parse_lhm_json,
     resolve_external_telemetry, select_lhm_telemetry,
 };

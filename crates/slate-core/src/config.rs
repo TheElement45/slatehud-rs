@@ -1,11 +1,72 @@
 //! Hot-reloadable `config.toml` schema, defaults, and all 9 SlateHUD theme palettes.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
+
+/// Bounded ring buffer storing sparkline history samples (e.g. 60 samples for CPU/GPU/Net).
+#[derive(Debug, Clone)]
+pub struct HistoryRing {
+    buf: VecDeque<f32>,
+    capacity: usize,
+}
+
+impl HistoryRing {
+    pub const DEFAULT_CAPACITY: usize = 60;
+
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(2);
+        Self {
+            buf: VecDeque::with_capacity(cap),
+            capacity: cap,
+        }
+    }
+
+    pub fn push(&mut self, value: f32) {
+        let sanitized = if value.is_finite() { value } else { 0.0 };
+        if self.buf.len() >= self.capacity {
+            self.buf.pop_front();
+        }
+        self.buf.push_back(sanitized);
+    }
+
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = f32> + '_ {
+        self.buf.iter().copied()
+    }
+
+    pub fn max_value(&self) -> f32 {
+        self.buf
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max)
+    }
+
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+}
+
+impl Default for HistoryRing {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_CAPACITY)
+    }
+}
 
 /// Pure RGBA color (0..=255 per channel).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -481,8 +542,82 @@ fn default_lhm_endpoint() -> String {
     "http://127.0.0.1:8085/data.json".to_string()
 }
 
+fn default_disk_drives() -> Vec<String> {
+    vec!["C".to_string(), "D".to_string(), "E".to_string()]
+}
+
+fn default_net_max_bps() -> u64 {
+    125_000_000
+}
+
+fn default_disk_activity_max_bps() -> u64 {
+    4_294_967_296
+}
+
 fn default_true() -> bool {
     true
+}
+
+fn default_game_favorite_limit() -> usize {
+    8
+}
+
+/// User-defined custom DNS entry persisted in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomDnsEntry {
+    pub name: String,
+    pub primary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary: Option<String>,
+}
+
+/// Parses `[label=]ip[,secondary_ip]` into a validated `CustomDnsEntry`.
+pub fn parse_custom_dns_input(raw: &str) -> std::result::Result<CustomDnsEntry, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter [label=]ip[,secondary_ip]".to_string());
+    }
+    let (label_opt, ips_part) = match trimmed.split_once('=') {
+        Some((label, rest)) => (Some(label.trim()), rest.trim()),
+        None => (None, trimmed),
+    };
+    let mut parts = ips_part.split(',').map(str::trim).filter(|s| !s.is_empty());
+    let Some(p_raw) = parts.next() else {
+        return Err("Missing primary DNS IP".to_string());
+    };
+    if p_raw.contains('%') {
+        return Err("Zone suffix (%) is not allowed".to_string());
+    }
+    let p_ip: std::net::IpAddr = p_raw
+        .parse()
+        .map_err(|_| format!("Invalid primary IP: {p_raw}"))?;
+    let secondary = match parts.next() {
+        Some(s_raw) => {
+            if s_raw.contains('%') {
+                return Err("Zone suffix (%) is not allowed".to_string());
+            }
+            let s_ip: std::net::IpAddr = s_raw
+                .parse()
+                .map_err(|_| format!("Invalid secondary IP: {s_raw}"))?;
+            if s_ip.is_ipv4() != p_ip.is_ipv4() {
+                return Err("Primary and secondary DNS must share IP family".to_string());
+            }
+            Some(s_ip.to_string())
+        }
+        None => None,
+    };
+    if parts.next().is_some() {
+        return Err("Use at most two comma-separated IPs".to_string());
+    }
+    let name = label_opt
+        .filter(|l| !l.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| p_ip.to_string());
+    Ok(CustomDnsEntry {
+        name,
+        primary: p_ip.to_string(),
+        secondary,
+    })
 }
 
 /// Root `config.toml` configuration for SlateHUD.
@@ -493,11 +628,31 @@ pub struct Config {
     pub ui_scale: UiScale,
     pub opacity_preset: OpacityPreset,
     pub layout_placement: LayoutPlacement,
+    pub layout_wrap: bool,
+    pub layout_move_on_maximized: bool,
+    pub layout_external_id: String,
+    pub layout_laptop_id: String,
     pub stat_card_style: StatCardStyle,
     pub theme: ThemeId,
     pub ui_animations: bool,
+    pub desktop_tidy: bool,
+    #[serde(default = "default_true")]
+    pub visualizer_battery_saver: bool,
     #[serde(default = "default_daily_reset_hour")]
     pub daily_reset_hour: u8,
+
+    // --- Interactive cards (Phase 5) ---
+    pub media_compact_idle: bool,
+    pub media_cover_accent: bool,
+    pub media_launch_target: String,
+    pub apps_auto_import: bool,
+    #[serde(default = "default_game_favorite_limit")]
+    pub game_favorite_limit: usize,
+    pub games_folder: String,
+    pub extra_games_folders: Vec<String>,
+    pub games_excluded_drives: Vec<String>,
+    pub xxmi_launcher: String,
+    pub net_custom_dns: Vec<CustomDnsEntry>,
 
     // --- System / Network / Disks settings ---
     pub sys_history: bool,
@@ -516,10 +671,18 @@ pub struct Config {
     pub net_ping_host: String,
     pub net_ping_custom_host: String,
     pub net_traffic_scale: TrafficScale,
+    #[serde(default = "default_net_max_bps")]
+    pub net_max_download_bps: u64,
+    #[serde(default = "default_net_max_bps")]
+    pub net_max_upload_bps: u64,
+    #[serde(default = "default_disk_drives")]
+    pub disk_drives: Vec<String>,
     pub disk_display_mode: DiskDisplayMode,
     #[serde(default = "default_true")]
     pub disk_binary_units: bool,
     pub disk_io_scale: DiskIoScale,
+    #[serde(default = "default_disk_activity_max_bps")]
+    pub disk_activity_max_bps: u64,
 }
 
 impl Default for Config {
@@ -528,10 +691,26 @@ impl Default for Config {
             ui_scale: UiScale::Readable,
             opacity_preset: OpacityPreset::Dark,
             layout_placement: LayoutPlacement::Auto,
+            layout_wrap: false,
+            layout_move_on_maximized: false,
+            layout_external_id: String::new(),
+            layout_laptop_id: String::new(),
             stat_card_style: StatCardStyle::Modern,
             theme: ThemeId::Default,
             ui_animations: false,
+            desktop_tidy: false,
+            visualizer_battery_saver: true,
             daily_reset_hour: 4,
+            media_compact_idle: false,
+            media_cover_accent: false,
+            media_launch_target: String::new(),
+            apps_auto_import: false,
+            game_favorite_limit: default_game_favorite_limit(),
+            games_folder: String::new(),
+            extra_games_folders: Vec::new(),
+            games_excluded_drives: Vec::new(),
+            xxmi_launcher: String::new(),
+            net_custom_dns: Vec::new(),
             sys_history: false,
             sys_external_sensors_enabled: true,
             sys_lhm_enabled: false,
@@ -543,17 +722,28 @@ impl Default for Config {
             net_ping_host: default_ping_host(),
             net_ping_custom_host: String::new(),
             net_traffic_scale: TrafficScale::Auto,
+            net_max_download_bps: default_net_max_bps(),
+            net_max_upload_bps: default_net_max_bps(),
+            disk_drives: default_disk_drives(),
             disk_display_mode: DiskDisplayMode::PercentAndFree,
             disk_binary_units: true,
             disk_io_scale: DiskIoScale::Log,
+            disk_activity_max_bps: default_disk_activity_max_bps(),
         }
     }
 }
 
 impl Config {
-    /// Clamps numeric fields and normalizes optional endpoints/hosts.
+    /// Clamps numeric fields and normalizes optional endpoints/hosts/drives.
     pub fn normalized(mut self) -> Self {
         self.daily_reset_hour = self.daily_reset_hour.min(23);
+        self.game_favorite_limit = self.game_favorite_limit.clamp(1, 12);
+        self.media_launch_target = self.media_launch_target.trim().to_string();
+        self.games_folder = self.games_folder.trim().to_string();
+        self.xxmi_launcher = self.xxmi_launcher.trim().to_string();
+        self.net_custom_dns.retain(|e| !e.primary.trim().is_empty());
+        self.layout_external_id = self.layout_external_id.trim().to_string();
+        self.layout_laptop_id = self.layout_laptop_id.trim().to_string();
         self.net_ping_host = self.net_ping_host.trim().to_string();
         if self.net_ping_host.is_empty() {
             self.net_ping_host = default_ping_host();
@@ -563,7 +753,49 @@ impl Config {
         if self.lhm_endpoint.is_empty() {
             self.lhm_endpoint = default_lhm_endpoint();
         }
+        if self.disk_activity_max_bps == 0 {
+            self.disk_activity_max_bps = default_disk_activity_max_bps();
+        }
+        let mut normalized_drives = Vec::new();
+        for raw in self.disk_drives {
+            let trimmed = raw
+                .trim()
+                .trim_end_matches(['\\', '/'])
+                .trim_end_matches(':')
+                .to_ascii_uppercase();
+            if trimmed.len() == 1
+                && trimmed.as_bytes()[0].is_ascii_alphabetic()
+                && !normalized_drives.iter().any(|d| d == &trimmed)
+            {
+                normalized_drives.push(trimmed);
+            }
+        }
+        self.disk_drives = if normalized_drives.is_empty() {
+            default_disk_drives()
+        } else {
+            normalized_drives
+        };
         self
+    }
+
+    /// Returns the next theme in `ThemeId::ALL` cycle order.
+    pub fn next_theme(self_theme: ThemeId) -> ThemeId {
+        let idx = ThemeId::ALL
+            .iter()
+            .position(|&t| t == self_theme)
+            .unwrap_or(0);
+        ThemeId::ALL[(idx + 1) % ThemeId::ALL.len()]
+    }
+
+    /// Returns the next sensor provider in cycle order: `Auto -> HwInfo -> Afterburner -> Lhm -> Nvml`.
+    pub fn next_sensor_provider(current: SensorProvider) -> SensorProvider {
+        match current {
+            SensorProvider::Auto => SensorProvider::HwInfo,
+            SensorProvider::HwInfo => SensorProvider::Afterburner,
+            SensorProvider::Afterburner => SensorProvider::Lhm,
+            SensorProvider::Lhm => SensorProvider::Nvml,
+            SensorProvider::Nvml => SensorProvider::Auto,
+        }
     }
 
     /// Returns true when local shared-memory sensor backends (HWiNFO / Afterburner)
@@ -771,5 +1003,45 @@ net_ping_host = ""
         let serialized = cfg.to_toml_string().unwrap();
         let reparsed = Config::from_toml_str(&serialized).unwrap();
         assert_eq!(cfg, reparsed);
+    }
+
+    #[test]
+    fn disk_drives_normalization_and_history_ring() {
+        let cfg = Config::from_toml_str(r#"disk_drives = ["c:\\", "D:", "e", "C", "invalid", "  "]"#)
+            .unwrap();
+        assert_eq!(cfg.disk_drives, vec!["C", "D", "E"]);
+
+        let mut ring = HistoryRing::new(3);
+        assert!(ring.is_empty());
+        ring.push(10.0);
+        ring.push(20.0);
+        ring.push(30.0);
+        ring.push(40.0);
+        assert_eq!(ring.len(), 3);
+        let vals: Vec<f32> = ring.iter().collect();
+        assert_eq!(vals, vec![20.0, 30.0, 40.0]);
+        assert_eq!(ring.max_value(), 40.0);
+    }
+
+    #[test]
+    fn custom_dns_input_validation_and_parsing() {
+        let labeled = parse_custom_dns_input("NextDNS=45.90.28.0, 45.90.30.0").unwrap();
+        assert_eq!(labeled.name, "NextDNS");
+        assert_eq!(labeled.primary, "45.90.28.0");
+        assert_eq!(labeled.secondary.as_deref(), Some("45.90.30.0"));
+
+        let bare = parse_custom_dns_input("1.1.1.1").unwrap();
+        assert_eq!(bare.name, "1.1.1.1");
+        assert_eq!(bare.secondary, None);
+
+        let v6 = parse_custom_dns_input("CFv6=2606:4700:4700::1111,2606:4700:4700::1001").unwrap();
+        assert_eq!(v6.name, "CFv6");
+        assert_eq!(v6.primary, "2606:4700:4700::1111");
+
+        assert!(parse_custom_dns_input("").is_err());
+        assert!(parse_custom_dns_input("bad=not_an_ip").is_err());
+        assert!(parse_custom_dns_input("mix=1.1.1.1,2606:4700:4700::1111").is_err());
+        assert!(parse_custom_dns_input("extra=1.1.1.1,1.0.0.1,8.8.8.8").is_err());
+        assert!(parse_custom_dns_input("fe80::1%12").is_err());
     }
 }

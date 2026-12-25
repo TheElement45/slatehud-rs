@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use slate_core::{
-    AppCatalog, AppCategory, AppEntry, AppPrefEntry, ImportLedger, app_icon_cache_hash,
+    APP_CATALOG_VERSION, AppCatalog, AppCategory, AppEntry, AppPrefEntry, ImportLedger,
+    app_icon_cache_hash,
     build_app_entries, default_cache_dir, default_data_dir, has_unsafe_shortcut_chars,
     is_allowed_app_target_ext, is_app_game_launcher_name, is_app_noise_name,
     is_eligible_app_url_target, is_excluded_app_target_exe, is_excluded_game_source,
@@ -245,7 +246,7 @@ pub fn scan_apps(opts: &AppScanOptions) -> Result<AppScanReport> {
     }
 
     let catalog = AppCatalog {
-        version: 1,
+        version: APP_CATALOG_VERSION,
         shortcut_folder: apps_folder.clone(),
         warnings: warnings.len(),
         apps: apps.clone(),

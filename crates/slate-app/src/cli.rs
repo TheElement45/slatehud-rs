@@ -12,8 +12,9 @@ use slate_core::{
 };
 use slate_win32::{
     AppScanOptions, AudioController, BatteryMonitor, GameScanOptions, MediaEngine, NetworkMonitor,
-    TelemetryEngine, VisualizerEngine, apply_dns_command, read_legacy_scan_settings, scan_apps,
-    scan_games, system_boot_unix_secs, telemetry::disk_raw_map,
+    TelemetryEngine, VisualizerEngine, apply_dns_command, install_start_menu_shortcut,
+    read_legacy_scan_settings, remove_start_menu_shortcut, scan_apps, scan_games,
+    system_boot_unix_secs, telemetry::disk_raw_map,
 };
 
 pub enum CliAction {
@@ -28,6 +29,8 @@ pub enum CliAction {
     ScanApps { auto_import: bool },
     ScanGames { no_network: bool },
     DumpNotes,
+    InstallShortcut,
+    UninstallShortcut,
     ApplyDns {
         adapter: String,
         mode: String,
@@ -88,6 +91,12 @@ pub fn parse_cli(args: &[String]) -> CliAction {
             }
             "--dump-notes" => {
                 dump_notes_flag = true;
+            }
+            "--install-shortcut" => {
+                return CliAction::InstallShortcut;
+            }
+            "--uninstall-shortcut" => {
+                return CliAction::UninstallShortcut;
             }
             "--provider" => {
                 let Some(val) = args.get(i + 1) else {
@@ -1044,6 +1053,36 @@ pub fn run_dump_notes() -> i32 {
         }
         Err(err) => {
             eprintln!("\nRound-trip self-test: FAIL: {err:#}");
+            1
+        }
+    }
+}
+
+pub fn run_install_shortcut() -> i32 {
+    match install_start_menu_shortcut() {
+        Ok(path) => {
+            println!("Start Menu shortcut installed: {}", path.display());
+            0
+        }
+        Err(err) => {
+            eprintln!("Failed to install Start Menu shortcut: {err:#}");
+            1
+        }
+    }
+}
+
+pub fn run_uninstall_shortcut() -> i32 {
+    match remove_start_menu_shortcut() {
+        Ok(true) => {
+            println!("Start Menu shortcut removed.");
+            0
+        }
+        Ok(false) => {
+            println!("Start Menu shortcut was not installed.");
+            0
+        }
+        Err(err) => {
+            eprintln!("Failed to remove Start Menu shortcut: {err:#}");
             1
         }
     }
