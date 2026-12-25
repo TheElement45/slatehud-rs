@@ -4,7 +4,11 @@
 
 use std::f32::consts::PI;
 
+use crate::config::VisualizerDecay;
+
 pub const VIS_BAND_COUNT: usize = 36;
+pub const VIS_MAX_BAR_COUNT: usize = 48;
+pub const VIS_VALID_BAR_COUNTS: [usize; 3] = [24, 36, 48];
 pub const VIS_FFT_SIZE: usize = 1024;
 pub const VIS_HOP_SIZE: usize = 512;
 pub const VIS_MIN_FREQ_HZ: f32 = 25.0;
@@ -320,6 +324,10 @@ impl SpectrumAnalyzer {
         }
     }
 
+    pub fn set_decay(&mut self, decay: VisualizerDecay) {
+        self.decay = decay.analyzer_decay();
+    }
+
     pub const fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
@@ -470,6 +478,128 @@ impl SpectrumAnalyzer {
     }
 }
 
+/// Zero-allocation linear resampling of the 36-band FFT spectrum into `24`, `36`, or `48` bars
+/// with `sensitivity` gain applied and clamped to `0.0..=1.0`.
+pub fn resample_spectrum(
+    src: &[f32; VIS_BAND_COUNT],
+    out: &mut [f32; VIS_MAX_BAR_COUNT],
+    bar_count: usize,
+    sensitivity: f32,
+) -> usize {
+    let count = match bar_count {
+        0..=30 => 24,
+        31..=42 => 36,
+        _ => 48,
+    };
+    let gain = if sensitivity.is_finite() {
+        sensitivity.clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
+    if count == VIS_BAND_COUNT {
+        for i in 0..VIS_BAND_COUNT {
+            let v = if src[i].is_finite() { src[i] } else { 0.0 };
+            out[i] = (v.max(0.0) * gain).clamp(0.0, 1.0);
+        }
+    } else {
+        let max_src = (VIS_BAND_COUNT - 1) as f32;
+        let denom = (count - 1).max(1) as f32;
+        for (i, slot) in out[..count].iter_mut().enumerate() {
+            let pos = i as f32 * max_src / denom;
+            let lo = (pos.floor() as usize).min(VIS_BAND_COUNT - 1);
+            let hi = (lo + 1).min(VIS_BAND_COUNT - 1);
+            let frac = pos - lo as f32;
+            let a = if src[lo].is_finite() { src[lo] } else { 0.0 };
+            let b = if src[hi].is_finite() { src[hi] } else { 0.0 };
+            *slot = ((a + (b - a) * frac).max(0.0) * gain).clamp(0.0, 1.0);
+        }
+    }
+    for slot in &mut out[count..] {
+        *slot = 0.0;
+    }
+    count
+}
+
+/// Zero-allocation floating peak-cap tracker that settles strictly to `0.0` when audio goes quiet.
+#[derive(Debug, Clone)]
+pub struct VisualizerPeakState {
+    caps: [f32; VIS_MAX_BAR_COUNT],
+    hold_secs: [f32; VIS_MAX_BAR_COUNT],
+}
+
+impl Default for VisualizerPeakState {
+    fn default() -> Self {
+        Self {
+            caps: [0.0; VIS_MAX_BAR_COUNT],
+            hold_secs: [0.0; VIS_MAX_BAR_COUNT],
+        }
+    }
+}
+
+impl VisualizerPeakState {
+    pub fn reset(&mut self) {
+        self.caps.fill(0.0);
+        self.hold_secs.fill(0.0);
+    }
+
+    pub fn cap(&self, index: usize) -> f32 {
+        self.caps.get(index).copied().unwrap_or(0.0)
+    }
+
+    pub fn has_active(&self, bar_count: usize) -> bool {
+        let n = bar_count.min(VIS_MAX_BAR_COUNT);
+        self.caps[..n].iter().any(|&v| v > 0.001)
+    }
+
+    /// Updates peak caps against live `levels` over elapsed `dt_secs`.
+    /// Returns `true` while any cap remains above `0.0`.
+    pub fn update(
+        &mut self,
+        levels: &[f32; VIS_MAX_BAR_COUNT],
+        bar_count: usize,
+        dt_secs: f32,
+        decay: VisualizerDecay,
+    ) -> bool {
+        let n = bar_count.min(VIS_MAX_BAR_COUNT);
+        let dt = dt_secs.clamp(0.0, 0.25);
+        let hold_dur = decay.peak_hold_secs();
+        let fall = decay.peak_fall_per_sec() * dt;
+        let mut any_active = false;
+
+        for i in 0..n {
+            let lvl = if levels[i].is_finite() {
+                levels[i].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if lvl >= self.caps[i] {
+                self.caps[i] = lvl;
+                self.hold_secs[i] = if lvl > 0.001 { hold_dur } else { 0.0 };
+            } else if self.hold_secs[i] > 0.0 {
+                self.hold_secs[i] = (self.hold_secs[i] - dt).max(0.0);
+            } else {
+                let next = self.caps[i] - fall;
+                self.caps[i] = if next <= 0.002 { 0.0 } else { next };
+            }
+            if self.caps[i] > 0.0 {
+                any_active = true;
+            }
+        }
+        for i in n..VIS_MAX_BAR_COUNT {
+            self.caps[i] = 0.0;
+            self.hold_secs[i] = 0.0;
+        }
+        any_active
+    }
+
+    /// Decays all peak caps toward `0.0` (used when audio enters `Idle` until caps settle).
+    /// Returns `true` while at least one cap is still non-zero.
+    pub fn decay_only(&mut self, bar_count: usize, dt_secs: f32, decay: VisualizerDecay) -> bool {
+        let zeros = [0.0f32; VIS_MAX_BAR_COUNT];
+        self.update(&zeros, bar_count, dt_secs, decay)
+    }
+}
+
 /// Renders 36 normalized bar heights (`0.0..=1.0`) into a fixed 36-char ASCII meter.
 pub fn render_ascii_bars(bands: &[f32; VIS_BAND_COUNT]) -> String {
     const RAMP: &[u8] = b" .:-=+*#%@";
@@ -586,5 +716,62 @@ mod tests {
         assert_eq!(rendered.len(), VIS_BAND_COUNT);
         assert!(rendered.starts_with('@'));
         assert!(rendered.ends_with(' '));
+    }
+
+    #[test]
+    fn resample_spectrum_supports_24_36_48_and_sensitivity() {
+        let mut src = [0.0f32; VIS_BAND_COUNT];
+        for (i, slot) in src.iter_mut().enumerate() {
+            *slot = i as f32 / (VIS_BAND_COUNT - 1) as f32;
+        }
+        let mut out = [0.0f32; VIS_MAX_BAR_COUNT];
+
+        assert_eq!(resample_spectrum(&src, &mut out, 24, 1.0), 24);
+        assert!((out[0] - 0.0).abs() < 1e-4);
+        assert!((out[23] - 1.0).abs() < 1e-4);
+        assert!((out[24] - 0.0).abs() < 1e-4);
+
+        assert_eq!(resample_spectrum(&src, &mut out, 36, 1.5), 36);
+        assert!((out[17] - (17.0f32 / 35.0 * 1.5).clamp(0.0, 1.0)).abs() < 1e-4);
+        assert!((out[35] - 1.0).abs() < 1e-4);
+
+        assert_eq!(resample_spectrum(&src, &mut out, 48, 0.5), 48);
+        assert!((out[47] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn peak_caps_hold_decay_and_settle_to_zero() {
+        let mut peaks = VisualizerPeakState::default();
+        let mut levels = [0.0f32; VIS_MAX_BAR_COUNT];
+        levels[0] = 0.9;
+        assert!(peaks.update(&levels, 36, 0.04, VisualizerDecay::Balanced));
+        assert!((peaks.cap(0) - 0.9).abs() < 1e-4);
+
+        // First silent step is still inside hold window.
+        assert!(peaks.decay_only(36, 0.04, VisualizerDecay::Balanced));
+        assert!((peaks.cap(0) - 0.9).abs() < 1e-4);
+
+        // Advance until fully settled to strictly zero.
+        let mut active = true;
+        for _ in 0..80 {
+            active = peaks.decay_only(36, 0.04, VisualizerDecay::Balanced);
+            if !active {
+                break;
+            }
+        }
+        assert!(!active);
+        assert_eq!(peaks.cap(0), 0.0);
+        assert!(!peaks.has_active(36));
+
+        // Fast decays faster than Smooth.
+        let mut fast = VisualizerPeakState::default();
+        let mut smooth = VisualizerPeakState::default();
+        fast.update(&levels, 24, 0.04, VisualizerDecay::Fast);
+        smooth.update(&levels, 24, 0.04, VisualizerDecay::Smooth);
+        for _ in 0..10 {
+            fast.decay_only(24, 0.04, VisualizerDecay::Fast);
+            smooth.decay_only(24, 0.04, VisualizerDecay::Smooth);
+        }
+        assert!(fast.cap(0) < smooth.cap(0));
     }
 }

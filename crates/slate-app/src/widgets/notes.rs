@@ -133,7 +133,7 @@ impl NotesCardView {
     }
 
     fn open_row_menu(&self, row: u8, cx: &mut gpui::App) {
-        let (page, is_empty, is_daily, colors, scale, menu) = {
+        let (page, is_empty, is_daily, privacy, colors, scale, menu) = {
             let st = self.state.borrow();
             let doc = st.notes_store.document();
             let p = doc.active_page;
@@ -142,6 +142,7 @@ impl NotesCardView {
                 p,
                 item.is_empty(),
                 item.daily,
+                st.cfg.privacy_mode,
                 st.colors(),
                 st.ui_scale(),
                 st.menu.clone(),
@@ -149,6 +150,11 @@ impl NotesCardView {
         };
 
         let mut items = Vec::new();
+        if privacy {
+            items.push(MenuItem::action("Hidden (Privacy Mode)", false, |_| {}));
+            menu.open(items, colors, scale, cx);
+            return;
+        }
         if !is_empty {
             let st_d = Rc::clone(&self.state);
             let vw_d = self.state.borrow().notes_view.clone();
@@ -227,7 +233,7 @@ impl NotesCardView {
 
 impl Render for NotesCardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (colors, scale, active_page, page_title, items, has_undo) = {
+        let (colors, scale, text_scale, privacy, active_page, page_title, items, has_undo) = {
             let st = self.state.borrow();
             let doc = st.notes_store.document();
             let p = doc.active_page.clamp(1, NOTES_PAGE_COUNT as u8);
@@ -235,15 +241,19 @@ impl Render for NotesCardView {
             (
                 st.colors(),
                 st.ui_scale(),
+                st.text_scale(),
+                st.cfg.privacy_mode,
                 p,
                 page.title.clone(),
                 page.items.clone(),
                 st.notes_store.has_undo(),
             )
         };
+        let t_scale = scale * text_scale;
 
         self.editor.update(cx, |inp, _| {
             inp.set_theme(colors, scale);
+            inp.set_text_scale(text_scale);
         });
 
         let st_dismiss = Rc::clone(&self.state);
@@ -410,7 +420,7 @@ impl Render for NotesCardView {
                             .when(done, |d| d.child("\u{E73E}")),
                     )
                     // Text or inline editor
-                    .child(if is_editing {
+                    .child(if is_editing && !privacy {
                         div()
                             .flex_1()
                             .min_w_0()
@@ -419,40 +429,46 @@ impl Render for NotesCardView {
                     } else {
                         let label = if is_empty {
                             "+ Add task".to_string()
+                        } else if privacy {
+                            "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}".to_string()
                         } else {
                             row_text
                         };
                         let text_color = if is_empty {
                             with_alpha(colors.muted, 0.72)
-                        } else if done {
+                        } else if privacy || done {
                             colors.muted
                         } else {
                             colors.text
                         };
-                        div()
+                        let txt_div = div()
                             .id(("notes-txt", idx))
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_size(px(11.2 * scale))
+                            .text_size(px(11.2 * t_scale))
                             .text_color(text_color)
-                            .when(done, |d| d.line_through())
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.begin_edit(
-                                        EditTarget::Row(row_num),
-                                        row_text_edit.clone(),
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .child(label)
-                            .into_any_element()
+                            .when(done && !privacy, |d| d.line_through())
+                            .when(privacy && !is_empty, |d| {
+                                d.tooltip(TextTooltip::factory("Hidden (Privacy Mode)", colors))
+                            })
+                            .when(!(privacy && !is_empty), |d| {
+                                d.cursor_pointer().on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.begin_edit(
+                                            EditTarget::Row(row_num),
+                                            row_text_edit.clone(),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                            })
+                            .child(label);
+                        txt_div.into_any_element()
                     })
                     // Daily repeat badge
                     .when(daily && !is_editing, |d| {
@@ -534,12 +550,16 @@ impl Render for NotesCardView {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_size(px(11.0 * scale))
+                            .text_size(px(11.0 * t_scale))
                             .font_weight(FontWeight::BOLD)
                             .text_color(colors.primary)
                             .cursor_pointer()
                             .tooltip(TextTooltip::factory(
-                                "Click: rename page\nRight-click: open notes.json",
+                                if privacy {
+                                    "Hidden (Privacy Mode)"
+                                } else {
+                                    "Click: rename page\nRight-click: open notes.json"
+                                },
                                 colors,
                             ))
                             .on_mouse_down(
@@ -697,11 +717,19 @@ impl Render for NotesCardView {
                     .items_center()
                     .justify_center()
                     .gap(px(1.5 * scale))
-                    .text_size(px(9.5 * scale))
-                    .line_height(px(12.0 * scale))
+                    .text_size(px(9.5 * t_scale))
+                    .line_height(px(12.0 * scale * text_scale.clamp(0.90, 1.15)))
                     .text_color(colors.muted)
-                    .child("Click a row to add a task")
-                    .child("Right-click a task for options")
+                    .child(if privacy {
+                        "Privacy Mode active"
+                    } else {
+                        "Click a row to add a task"
+                    })
+                    .child(if privacy {
+                        "Tasks masked on screen"
+                    } else {
+                        "Right-click a task for options"
+                    })
                     .into_any_element()
             })
     }

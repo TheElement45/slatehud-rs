@@ -19,8 +19,9 @@ use gpui::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slate_core::{
-    CardId, DiskDisplayMode, DiskIoScale, LayoutPlacement, OpacityPreset, Rgba as CoreRgba,
-    SensorProvider, StatCardStyle, ThemeId, TrafficScale, UiScale, parse_custom_dns_input,
+    CardId, DiskDisplayMode, DiskIoScale, LayoutPlacement, OpacityPreset, QuickPreset,
+    Rgba as CoreRgba, SecondaryContrast, SensorProvider, StatCardStyle, ThemeId, TrafficScale,
+    UiScale, VisualizerDecay, VisualizerStyle, parse_custom_dns_input,
 };
 use slate_win32::{
     WindowIconGuard, apply_window_icon, bring_window_to_foreground, install_start_menu_shortcut,
@@ -30,11 +31,11 @@ use slate_win32::{
 };
 
 use crate::state::{
-    AppState, DNS_PRESETS, mutate_config, notify_all_cards, notify_card, sync_all_viewports,
-    toggle_apps_auto_import, toggle_desktop_tidy,
+    AppState, DNS_PRESETS, apply_desktop_tidy_async, mutate_config, notify_all_cards, notify_card,
+    reset_config_to_defaults, sync_all_viewports, toggle_apps_auto_import, toggle_desktop_tidy,
 };
 use crate::text_input::{InlineTextInput, TextInputOptions};
-use crate::theme::{FONT_ICON, FONT_TEXT, ThemeColors, to_hsla, with_alpha};
+use crate::theme::{FONT_ICON, FONT_TEXT, TextTooltip, ThemeColors, to_hsla, with_alpha};
 
 const APP_ICON_64_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app_icon_64.png"));
 
@@ -99,6 +100,10 @@ impl SettingsSection {
             Self::AppStartup => "\u{E713}",
         }
     }
+
+    const fn has_section_reset(self) -> bool {
+        !matches!(self, Self::AppStartup)
+    }
 }
 
 struct OpenSettingsState {
@@ -156,6 +161,7 @@ struct SettingsPalette {
     text_body: Hsla,
     text_muted: Hsla,
     crit: Hsla,
+    crit_fg: Hsla,
 }
 
 impl SettingsPalette {
@@ -165,7 +171,7 @@ impl SettingsPalette {
             .cfg
             .theme
             .palette(OpacityPreset::Dark, Some(st.windows_accent));
-        let colors = ThemeColors::from_palette(pal);
+        let colors = ThemeColors::from_palette_with_contrast(pal, st.cfg.secondary_contrast);
 
         let base = pal.input_fill.with_alpha(255);
         let section_rgba = if is_dark {
@@ -186,14 +192,18 @@ impl SettingsPalette {
         let control_rgba = composite_rgb(section_rgba, pal.pill.with_alpha(if is_dark { 34 } else { 22 }));
         let hover_rgba = composite_rgb(section_rgba, pal.accent.with_alpha(38));
 
-        let accent_luma = 0.2126 * f32::from(pal.accent.r)
-            + 0.7152 * f32::from(pal.accent.g)
-            + 0.0722 * f32::from(pal.accent.b);
-        let accent_fg = if accent_luma > 165.0 {
-            to_hsla(CoreRgba::new(18, 20, 24, 255))
-        } else {
-            to_hsla(CoreRgba::new(255, 255, 255, 255))
+        let fg_for = |c: CoreRgba| -> Hsla {
+            let luma = 0.2126 * f32::from(c.r)
+                + 0.7152 * f32::from(c.g)
+                + 0.0722 * f32::from(c.b);
+            if luma > 165.0 {
+                to_hsla(CoreRgba::new(18, 20, 24, 255))
+            } else {
+                to_hsla(CoreRgba::new(255, 255, 255, 255))
+            }
         };
+        let accent_fg = fg_for(pal.accent);
+        let crit_fg = fg_for(pal.crit);
 
         Self {
             colors,
@@ -210,6 +220,7 @@ impl SettingsPalette {
             text_body: colors.text,
             text_muted: colors.muted,
             crit: colors.crit,
+            crit_fg,
         }
     }
 }
@@ -378,6 +389,7 @@ pub struct SettingsView {
     media_target_note: Option<String>,
     games_folder_note: Option<String>,
     shortcut_status_note: Option<(String, bool)>,
+    reset_confirm_pending: bool,
     autostart_cached: bool,
     shortcut_installed_cached: bool,
     exe_path_display: String,
@@ -529,6 +541,7 @@ impl SettingsView {
             media_target_note: None,
             games_folder_note: None,
             shortcut_status_note: None,
+            reset_confirm_pending: false,
             autostart_cached: is_autostart_enabled(),
             shortcut_installed_cached: is_start_menu_shortcut_installed(),
             exe_path_display,
@@ -697,6 +710,75 @@ impl SettingsView {
         notify_all_cards(&self.state, cx);
     }
 
+    fn refresh_section_inputs(&mut self, sec: SettingsSection, cx: &mut Context<Self>) {
+        match sec {
+            SettingsSection::SystemDisks => {
+                let drives_str = self.state.borrow().cfg.disk_drives.join(", ");
+                self.drives_input
+                    .update(cx, |inp, cx| inp.set_text(drives_str, cx));
+                self.drives_note = None;
+            }
+            SettingsSection::NetworkDns => {
+                self.dns_input.update(cx, |inp, cx| inp.set_text("", cx));
+                self.dns_input_error = None;
+            }
+            SettingsSection::MediaVisualizer => {
+                let target = self.state.borrow().cfg.media_launch_target.clone();
+                self.media_target_input
+                    .update(cx, |inp, cx| inp.set_text(target, cx));
+                self.media_target_note = None;
+            }
+            SettingsSection::AppsGamesNotes => {
+                let games_folder = self.state.borrow().cfg.games_folder.clone();
+                self.games_folder_input
+                    .update(cx, |inp, cx| inp.set_text(games_folder, cx));
+                self.extra_game_folder_input
+                    .update(cx, |inp, cx| inp.set_text("", cx));
+                self.games_folder_note = None;
+            }
+            SettingsSection::Appearance
+            | SettingsSection::LayoutDisplay
+            | SettingsSection::AppStartup => {}
+        }
+    }
+
+    fn reset_section(&mut self, sec: SettingsSection, cx: &mut Context<Self>) {
+        let prev_tidy = self.state.borrow().cfg.desktop_tidy;
+        let st = Rc::clone(&self.state);
+        mutate_config(&st, cx, |c| match sec {
+            SettingsSection::Appearance => c.reset_appearance(),
+            SettingsSection::LayoutDisplay => c.reset_layout(),
+            SettingsSection::SystemDisks => c.reset_system_disks(),
+            SettingsSection::NetworkDns => c.reset_network(),
+            SettingsSection::MediaVisualizer => c.reset_media_visualizer(),
+            SettingsSection::AppsGamesNotes => c.reset_apps_games_notes(),
+            SettingsSection::AppStartup => {}
+        });
+        if sec == SettingsSection::AppsGamesNotes {
+            let next_tidy = self.state.borrow().cfg.desktop_tidy;
+            if prev_tidy != next_tidy {
+                apply_desktop_tidy_async(next_tidy);
+            }
+        }
+        self.refresh_section_inputs(sec, cx);
+        cx.notify();
+    }
+
+    fn confirm_reset_all(&mut self, cx: &mut Context<Self>) {
+        self.reset_confirm_pending = false;
+        let st = Rc::clone(&self.state);
+        reset_config_to_defaults(&st, cx);
+        for sec in [
+            SettingsSection::SystemDisks,
+            SettingsSection::NetworkDns,
+            SettingsSection::MediaVisualizer,
+            SettingsSection::AppsGamesNotes,
+        ] {
+            self.refresh_section_inputs(sec, cx);
+        }
+        cx.notify();
+    }
+
     fn cycle_ping_host(&self, cx: &mut Context<Self>) {
         mutate_config(&self.state, cx, |c| {
             let custom = c.net_ping_custom_host.trim().to_string();
@@ -717,7 +799,18 @@ impl SettingsView {
     // -----------------------------------------------------------------------
 
     fn render_appearance(&self, pal: SettingsPalette) -> gpui::Div {
-        let (theme, opacity, ui_scale, card_style, animations, win_accent) = {
+        let (
+            theme,
+            opacity,
+            ui_scale,
+            card_style,
+            animations,
+            text_scale,
+            contrast,
+            tabular,
+            win_accent,
+            matched_presets,
+        ) = {
             let st = self.state.borrow();
             (
                 st.cfg.theme,
@@ -725,9 +818,60 @@ impl SettingsView {
                 st.cfg.ui_scale,
                 st.cfg.stat_card_style,
                 st.cfg.ui_animations,
+                st.cfg.text_scale,
+                st.cfg.secondary_contrast,
+                st.cfg.tabular_numbers,
                 st.windows_accent,
+                [
+                    st.cfg.matches_preset(QuickPreset::SlateDefault),
+                    st.cfg.matches_preset(QuickPreset::Minimal),
+                    st.cfg.matches_preset(QuickPreset::HighReadability),
+                ],
             )
         };
+
+        let mut presets_row = div().w_full().flex().flex_row().gap(px(8.0));
+        for (idx, &preset) in QuickPreset::ALL.iter().enumerate() {
+            let active = matched_presets[idx];
+            let st_p = Rc::clone(&self.state);
+            presets_row = presets_row.child(
+                div()
+                    .id(("settings-quick-preset", idx))
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .rounded(px(7.0))
+                    .bg(if active { pal.accent_soft } else { pal.control_bg })
+                    .border_1()
+                    .border_color(if active { pal.accent } else { pal.border })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.5))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active { pal.accent } else { pal.text_body })
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .tooltip(TextTooltip::factory(preset.tooltip(), pal.colors))
+                    .hover(move |s| {
+                        s.bg(if active {
+                            pal.accent_soft
+                        } else {
+                            pal.control_hover
+                        })
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        mutate_config(&st_p, cx, |c| c.apply_preset(preset));
+                    })
+                    .child(preset.label()),
+            );
+        }
 
         // 3×3 Theme Swatch Grid
         let mut grid = div().w_full().flex().flex_col().gap(px(8.0));
@@ -847,6 +991,10 @@ impl SettingsView {
         let st_sc = Rc::clone(&self.state);
         let st_cs = Rc::clone(&self.state);
         let st_an = Rc::clone(&self.state);
+        let st_ts_dec = Rc::clone(&self.state);
+        let st_ts_inc = Rc::clone(&self.state);
+        let st_ct = Rc::clone(&self.state);
+        let st_tb = Rc::clone(&self.state);
 
         let opacity_seg = segmented_control(
             "settings-opacity",
@@ -880,11 +1028,23 @@ impl SettingsView {
             pal,
             move |val, cx| mutate_config(&st_cs, cx, |c| c.stat_card_style = val),
         );
+        let contrast_seg = segmented_control(
+            "settings-secondary-contrast",
+            &[
+                ("Standard", contrast == SecondaryContrast::Standard, SecondaryContrast::Standard),
+                ("High", contrast == SecondaryContrast::High, SecondaryContrast::High),
+                ("Max", contrast == SecondaryContrast::Max, SecondaryContrast::Max),
+            ],
+            pal,
+            move |val, cx| mutate_config(&st_ct, cx, |c| c.secondary_contrast = val),
+        );
+        let text_scale_label = format!("{}%", (text_scale * 100.0).round() as u32);
 
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .child(section_card(pal, "Quick Presets").child(presets_row))
             .child(
                 section_card(pal, "Theme")
                     .child(grid),
@@ -907,6 +1067,43 @@ impl SettingsView {
                     .child(hairline(pal))
                     .child(setting_row(
                         pal,
+                        "Text size multiplier",
+                        "Independent widget typography scale (90% to 120%, step 5%).",
+                        stepper_control(
+                            "settings-text-scale",
+                            &text_scale_label,
+                            pal,
+                            move |cx| {
+                                mutate_config(&st_ts_dec, cx, |c| {
+                                    c.text_scale = (c.text_scale - 0.05).max(0.90);
+                                });
+                            },
+                            move |cx| {
+                                mutate_config(&st_ts_inc, cx, |c| {
+                                    c.text_scale = (c.text_scale + 0.05).min(1.20);
+                                });
+                            },
+                        ),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Secondary text contrast",
+                        "Lifts secondary labels and muted hints on both dark and light themes.",
+                        contrast_seg,
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Tabular numbers",
+                        "Uses equal-width figures for live stats so values never jitter horizontally.",
+                        toggle_switch("settings-tabular-nums", tabular, pal, move |cx| {
+                            mutate_config(&st_tb, cx, |c| c.tabular_numbers = !c.tabular_numbers);
+                        }),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
                         "Card style",
                         "Modern rounded layout or classic compact telemetry layout.",
                         style_seg,
@@ -924,18 +1121,46 @@ impl SettingsView {
     }
 
     fn render_layout(&self, pal: SettingsPalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let (placement, wrap, move_on_max, mon_count) = {
+        let (
+            placement,
+            wrap,
+            move_on_max,
+            mon_count,
+            has_battery,
+            show_system,
+            show_disks,
+            show_network,
+            show_battery,
+            show_now_playing,
+            show_visualizer,
+            show_apps,
+            show_games,
+            show_notes,
+            vis_auto_hide,
+        ) = {
             let st = self.state.borrow();
             (
                 st.cfg.layout_placement,
                 st.cfg.layout_wrap,
                 st.cfg.layout_move_on_maximized,
                 st.monitors.len(),
+                st.battery.has_battery,
+                st.cfg.show_system,
+                st.cfg.show_disks,
+                st.cfg.show_network,
+                st.cfg.show_battery,
+                st.cfg.show_now_playing,
+                st.cfg.show_visualizer,
+                st.cfg.show_apps,
+                st.cfg.show_games,
+                st.cfg.show_notes,
+                st.cfg.visualizer_auto_hide,
             )
         };
         let st_pl = Rc::clone(&self.state);
         let st_wr = Rc::clone(&self.state);
         let st_mv = Rc::clone(&self.state);
+        let st_vah = Rc::clone(&self.state);
 
         let placement_seg = segmented_control(
             "settings-placement",
@@ -970,6 +1195,77 @@ impl SettingsView {
             cx.listener(|this, _, _, cx| this.reload_layout(cx)),
         );
 
+        let card_chip = |id: &'static str, label: &'static str, on: bool, setter: fn(&mut slate_core::Config)| {
+            let st_c = Rc::clone(&self.state);
+            div()
+                .id(id)
+                .px(px(10.0))
+                .h(px(28.0))
+                .rounded(px(6.0))
+                .bg(if on { pal.accent_soft } else { pal.control_bg })
+                .border_1()
+                .border_color(if on { pal.accent } else { pal.border })
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(11.5))
+                .font_weight(if on {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if on { pal.accent } else { pal.text_muted })
+                .cursor_pointer()
+                .hover(move |s| s.bg(if on { pal.accent_soft } else { pal.control_hover }))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    mutate_config(&st_c, cx, setter);
+                })
+                .child(dot(if on { pal.accent } else { pal.border }, 6.5))
+                .child(label)
+        };
+
+        let cards_section = section_card(pal, "Cards")
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(pal.text_muted)
+                    .child(if has_battery {
+                        "Show or hide individual cards; hidden cards reflow cleanly with 0% overhead."
+                    } else {
+                        "Show or hide individual cards; hidden cards reflow cleanly (Battery auto-hides on desktops)."
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(card_chip("card-vis-sys", "System", show_system, |c| c.show_system = !c.show_system))
+                    .child(card_chip("card-vis-disks", "Disks", show_disks, |c| c.show_disks = !c.show_disks))
+                    .child(card_chip("card-vis-net", "Network", show_network, |c| c.show_network = !c.show_network))
+                    .child(card_chip("card-vis-batt", "Battery", show_battery, |c| c.show_battery = !c.show_battery))
+                    .child(card_chip("card-vis-np", "Now Playing", show_now_playing, |c| c.show_now_playing = !c.show_now_playing))
+                    .child(card_chip("card-vis-vis", "Visualizer", show_visualizer, |c| c.show_visualizer = !c.show_visualizer))
+                    .child(card_chip("card-vis-apps", "Apps", show_apps, |c| c.show_apps = !c.show_apps))
+                    .child(card_chip("card-vis-games", "Game Hub", show_games, |c| c.show_games = !c.show_games))
+                    .child(card_chip("card-vis-notes", "Notes", show_notes, |c| c.show_notes = !c.show_notes)),
+            )
+            .child(hairline(pal))
+            .child(setting_row(
+                pal,
+                "Auto-hide Visualizer on silence",
+                "Hides the Visualizer card when audio is idle and slides APPS up to close the gap.",
+                toggle_switch("settings-vis-autohide", vis_auto_hide, pal, move |cx| {
+                    mutate_config(&st_vah, cx, |c| {
+                        c.visualizer_auto_hide = !c.visualizer_auto_hide;
+                    });
+                }),
+            ));
+
         div()
             .flex()
             .flex_col()
@@ -1001,18 +1297,32 @@ impl SettingsView {
                         }),
                     )),
             )
+            .child(cards_section)
             .child(
                 section_card(pal, "Maintenance").child(setting_row(
                     pal,
                     "Re-pin desktop cards",
-                    "Re-probes displays, re-pins all 9 HWNDs above the wallpaper, and recalculates layout.",
+                    "Re-probes displays, re-pins visible HWNDs above the wallpaper, and recalculates layout.",
                     reload_btn,
                 )),
             )
     }
 
     fn render_system_disks(&self, pal: SettingsPalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let (provider, ext_shm, lhm, sys_hist, binary, disp_mode, io_scale) = {
+        let (
+            provider,
+            ext_shm,
+            lhm,
+            sys_hist,
+            binary,
+            disp_mode,
+            io_scale,
+            warn_on,
+            temp_warn,
+            temp_crit,
+            disk_warn,
+            disk_crit,
+        ) = {
             let st = self.state.borrow();
             (
                 st.cfg.sys_sensor_provider,
@@ -1022,6 +1332,11 @@ impl SettingsView {
                 st.cfg.disk_binary_units,
                 st.cfg.disk_display_mode,
                 st.cfg.disk_io_scale,
+                st.cfg.warning_colors_enabled,
+                st.cfg.temp_warn_c,
+                st.cfg.temp_crit_c,
+                st.cfg.disk_warn_pct,
+                st.cfg.disk_crit_pct,
             )
         };
 
@@ -1032,6 +1347,15 @@ impl SettingsView {
         let st_bin = Rc::clone(&self.state);
         let st_dm = Rc::clone(&self.state);
         let st_io = Rc::clone(&self.state);
+        let st_wc = Rc::clone(&self.state);
+        let st_tw_d = Rc::clone(&self.state);
+        let st_tw_i = Rc::clone(&self.state);
+        let st_tc_d = Rc::clone(&self.state);
+        let st_tc_i = Rc::clone(&self.state);
+        let st_dw_d = Rc::clone(&self.state);
+        let st_dw_i = Rc::clone(&self.state);
+        let st_dc_d = Rc::clone(&self.state);
+        let st_dc_i = Rc::clone(&self.state);
 
         let provider_seg = segmented_control(
             "settings-sensor-provider",
@@ -1199,12 +1523,121 @@ impl SettingsView {
                     )),
             )
             .child(disks_card)
+            .child(
+                section_card(pal, "Alert Thresholds")
+                    .child(setting_row(
+                        pal,
+                        "Dynamic warning colors",
+                        "Tint hot CPU/GPU rows and full drives amber (#F59E0B) or red (#EF4444).",
+                        toggle_switch("settings-warn-colors", warn_on, pal, move |cx| {
+                            mutate_config(&st_wc, cx, |c| {
+                                c.warning_colors_enabled = !c.warning_colors_enabled;
+                            });
+                        }),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Temperature warning",
+                        "Amber thermal threshold for CPU/GPU (50\u{00B0}C to 95\u{00B0}C).",
+                        stepper_control(
+                            "settings-temp-warn",
+                            &format!("{temp_warn}\u{00B0}C"),
+                            pal,
+                            move |cx| {
+                                mutate_config(&st_tw_d, cx, |c| {
+                                    c.temp_warn_c = c.temp_warn_c.saturating_sub(1).max(50);
+                                });
+                            },
+                            move |cx| {
+                                mutate_config(&st_tw_i, cx, |c| {
+                                    c.temp_warn_c = (c.temp_warn_c + 1).min(95);
+                                });
+                            },
+                        ),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Temperature critical",
+                        "Red thermal threshold (60\u{00B0}C to 105\u{00B0}C, at least warn + 5\u{00B0}C).",
+                        stepper_control(
+                            "settings-temp-crit",
+                            &format!("{temp_crit}\u{00B0}C"),
+                            pal,
+                            move |cx| {
+                                mutate_config(&st_tc_d, cx, |c| {
+                                    c.temp_crit_c = c.temp_crit_c.saturating_sub(1);
+                                });
+                            },
+                            move |cx| {
+                                mutate_config(&st_tc_i, cx, |c| {
+                                    c.temp_crit_c = (c.temp_crit_c + 1).min(105);
+                                });
+                            },
+                        ),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Disk warning",
+                        "Amber drive usage threshold (60% to 95%).",
+                        stepper_control(
+                            "settings-disk-warn",
+                            &format!("{disk_warn}%"),
+                            pal,
+                            move |cx| {
+                                mutate_config(&st_dw_d, cx, |c| {
+                                    c.disk_warn_pct = c.disk_warn_pct.saturating_sub(1).max(60);
+                                });
+                            },
+                            move |cx| {
+                                mutate_config(&st_dw_i, cx, |c| {
+                                    c.disk_warn_pct = (c.disk_warn_pct + 1).min(95);
+                                });
+                            },
+                        ),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Disk critical",
+                        "Red drive usage threshold (70% to 99%, at least warn + 3%).",
+                        stepper_control(
+                            "settings-disk-crit",
+                            &format!("{disk_crit}%"),
+                            pal,
+                            move |cx| {
+                                mutate_config(&st_dc_d, cx, |c| {
+                                    c.disk_crit_pct = c.disk_crit_pct.saturating_sub(1);
+                                });
+                            },
+                            move |cx| {
+                                mutate_config(&st_dc_i, cx, |c| {
+                                    c.disk_crit_pct = (c.disk_crit_pct + 1).min(99);
+                                });
+                            },
+                        ),
+                    )),
+            )
     }
 
     fn render_network_dns(&self, pal: SettingsPalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let (scale_mode, net_hist, ping_on, ping_host, dns_mode, dns_servers, custom_dns, adapter, dns_note) = {
+        let (
+            privacy,
+            scale_mode,
+            net_hist,
+            ping_on,
+            ping_host,
+            dns_mode,
+            dns_servers,
+            custom_dns,
+            adapter,
+            dns_note,
+        ) = {
             let st = self.state.borrow();
             (
+                st.cfg.privacy_mode,
                 st.cfg.net_traffic_scale,
                 st.cfg.net_history,
                 st.cfg.net_ping_enabled,
@@ -1217,6 +1650,7 @@ impl SettingsView {
             )
         };
 
+        let st_pv = Rc::clone(&self.state);
         let st_sc = Rc::clone(&self.state);
         let st_nh = Rc::clone(&self.state);
         let st_po = Rc::clone(&self.state);
@@ -1462,6 +1896,15 @@ impl SettingsView {
                 section_card(pal, "Traffic & Ping")
                     .child(setting_row(
                         pal,
+                        "Privacy Mode",
+                        "Masks WAN/LAN IPs, DNS details, and Notes tasks for screen-sharing or streaming.",
+                        toggle_switch("settings-net-privacy", privacy, pal, move |cx| {
+                            mutate_config(&st_pv, cx, |c| c.privacy_mode = !c.privacy_mode);
+                        }),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
                         "Traffic scale",
                         "Auto-scales bars to recent peak or locks to configured max.",
                         scale_seg,
@@ -1500,17 +1943,59 @@ impl SettingsView {
         pal: SettingsPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (compact_idle, cover_accent, vis_saver) = {
+        let (compact_idle, cover_accent, vis_saver, vis_style, bar_count, sensitivity, decay) = {
             let st = self.state.borrow();
             (
                 st.cfg.media_compact_idle,
                 st.cfg.media_cover_accent,
                 st.cfg.visualizer_battery_saver,
+                st.cfg.visualizer_style,
+                st.cfg.visualizer_bar_count,
+                st.cfg.visualizer_sensitivity,
+                st.cfg.visualizer_decay,
             )
         };
         let st_ci = Rc::clone(&self.state);
         let st_ca = Rc::clone(&self.state);
         let st_vs = Rc::clone(&self.state);
+        let st_vst = Rc::clone(&self.state);
+        let st_vbc = Rc::clone(&self.state);
+        let st_vsd = Rc::clone(&self.state);
+        let st_vsi = Rc::clone(&self.state);
+        let st_vdc = Rc::clone(&self.state);
+
+        let style_seg = segmented_control(
+            "settings-vis-style",
+            &[
+                ("Classic", vis_style == VisualizerStyle::ClassicBars, VisualizerStyle::ClassicBars),
+                ("Peak Caps", vis_style == VisualizerStyle::PeakCaps, VisualizerStyle::PeakCaps),
+                ("Mirrored", vis_style == VisualizerStyle::Mirrored, VisualizerStyle::Mirrored),
+                ("Dots", vis_style == VisualizerStyle::MinimalDots, VisualizerStyle::MinimalDots),
+            ],
+            pal,
+            move |val, cx| mutate_config(&st_vst, cx, |c| c.visualizer_style = val),
+        );
+        let count_seg = segmented_control(
+            "settings-vis-bars",
+            &[
+                ("24", bar_count == 24, 24usize),
+                ("36", bar_count == 36, 36usize),
+                ("48", bar_count == 48, 48usize),
+            ],
+            pal,
+            move |val, cx| mutate_config(&st_vbc, cx, |c| c.visualizer_bar_count = val),
+        );
+        let decay_seg = segmented_control(
+            "settings-vis-decay",
+            &[
+                ("Fast", decay == VisualizerDecay::Fast, VisualizerDecay::Fast),
+                ("Balanced", decay == VisualizerDecay::Balanced, VisualizerDecay::Balanced),
+                ("Smooth", decay == VisualizerDecay::Smooth, VisualizerDecay::Smooth),
+            ],
+            pal,
+            move |val, cx| mutate_config(&st_vdc, cx, |c| c.visualizer_decay = val),
+        );
+        let sens_label = format!("{sensitivity:.2}x");
 
         let save_btn = action_button(
             "settings-media-save",
@@ -1597,6 +2082,50 @@ impl SettingsView {
                                 c.visualizer_battery_saver = !c.visualizer_battery_saver;
                             });
                         }),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Visualizer style",
+                        "Bar geometry; Peak Caps settle cleanly to 0 FPS on silence.",
+                        style_seg,
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Bar count",
+                        "Resamples the 36-band FFT spectrum without hot-path allocations.",
+                        count_seg,
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Sensitivity",
+                        "Gain multiplier applied to spectrum levels (0.50x to 2.00x).",
+                        stepper_control(
+                            "settings-vis-sens",
+                            &sens_label,
+                            pal,
+                            move |cx| {
+                                mutate_config(&st_vsd, cx, |c| {
+                                    c.visualizer_sensitivity =
+                                        (c.visualizer_sensitivity - 0.25).max(0.5);
+                                });
+                            },
+                            move |cx| {
+                                mutate_config(&st_vsi, cx, |c| {
+                                    c.visualizer_sensitivity =
+                                        (c.visualizer_sensitivity + 0.25).min(2.0);
+                                });
+                            },
+                        ),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Decay speed",
+                        "Falloff rate for FFT bars and floating peak caps.",
+                        decay_seg,
                     )),
             )
             .child(player_card)
@@ -1880,7 +2409,11 @@ impl SettingsView {
     }
 
     fn render_app_startup(&self, pal: SettingsPalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let cfg_path = self.state.borrow().cfg_path.clone();
+        let (cfg_path, privacy) = {
+            let st = self.state.borrow();
+            (st.cfg_path.clone(), st.cfg.privacy_mode)
+        };
+        let st_pv = Rc::clone(&self.state);
         let cfg_folder = cfg_path
             .parent()
             .map(PathBuf::from)
@@ -1903,6 +2436,15 @@ impl SettingsView {
 
         let weak_auto = cx.entity().downgrade();
         let mut integration_card = section_card(pal, "Windows Integration")
+            .child(setting_row(
+                pal,
+                "Privacy Mode",
+                "Also available from the system tray menu. Masks IPs, DNS details, and Notes tasks.",
+                toggle_switch("settings-startup-privacy", privacy, pal, move |cx| {
+                    mutate_config(&st_pv, cx, |c| c.privacy_mode = !c.privacy_mode);
+                }),
+            ))
+            .child(hairline(pal))
             .child(setting_row(
                 pal,
                 "Start with Windows",
@@ -1932,6 +2474,64 @@ impl SettingsView {
                     .child(msg.clone()),
             );
         }
+
+        let factory_reset_control = if self.reset_confirm_pending {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id("settings-reset-all-confirm")
+                        .px(px(12.0))
+                        .h(px(28.0))
+                        .rounded(px(6.0))
+                        .bg(pal.crit)
+                        .border_1()
+                        .border_color(pal.crit)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.crit_fg)
+                        .cursor_pointer()
+                        .whitespace_nowrap()
+                        .hover(move |s| s.bg(with_alpha(pal.crit, 0.86)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.confirm_reset_all(cx);
+                            }),
+                        )
+                        .child("Confirm Reset"),
+                )
+                .child(action_button(
+                    "settings-reset-all-cancel",
+                    "Cancel",
+                    false,
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        this.reset_confirm_pending = false;
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element()
+        } else {
+            action_button(
+                "settings-reset-all-trigger",
+                "Reset All to Defaults",
+                false,
+                pal,
+                cx.listener(|this, _, _, cx| {
+                    this.reset_confirm_pending = true;
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+        };
 
         div()
             .flex()
@@ -1968,6 +2568,13 @@ impl SettingsView {
                                 st_open_cfg.borrow().open_config_file();
                             },
                         ),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Factory Reset",
+                        "Resets config.toml to defaults. Keeps your Tasks, pinned Apps/Games, and icon caches.",
+                        factory_reset_control,
                     )),
             )
             .child(
@@ -2030,6 +2637,7 @@ impl Render for SettingsView {
                         cx.listener(move |this, _, _, cx| {
                             if this.section != sec {
                                 this.section = sec;
+                                this.reset_confirm_pending = false;
                                 this.scroll_handle.set_offset(point(px(0.0), px(0.0)));
                                 if sec == SettingsSection::AppStartup {
                                     this.autostart_cached = is_autostart_enabled();
@@ -2148,6 +2756,40 @@ impl Render for SettingsView {
             SettingsSection::AppStartup => self.render_app_startup(pal, cx).into_any_element(),
         };
 
+        let current_sec = self.section;
+        let reset_section_btn = current_sec.has_section_reset().then(|| {
+            div()
+                .id("settings-reset-section")
+                .flex_shrink_0()
+                .px(px(10.0))
+                .h(px(26.0))
+                .rounded(px(6.0))
+                .bg(Hsla::transparent_black())
+                .border_1()
+                .border_color(pal.border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.text_muted)
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .tooltip(TextTooltip::factory(
+                    "Restore only this tab's settings to defaults.",
+                    pal.colors,
+                ))
+                .hover(move |s| s.bg(pal.control_hover).text_color(pal.text_body))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.reset_section(current_sec, cx);
+                    }),
+                )
+                .child("Reset section")
+        });
+
         let content_pane = div()
             .flex_1()
             .min_w_0()
@@ -2164,21 +2806,32 @@ impl Render for SettingsView {
                     .border_b_1()
                     .border_color(pal.border)
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
                     .child(
                         div()
-                            .text_size(px(18.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.text_primary)
-                            .child(self.section.label()),
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(18.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .child(self.section.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.text_muted)
+                                    .child(self.section.subtitle()),
+                            ),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(pal.text_muted)
-                            .child(self.section.subtitle()),
-                    ),
+                    .when_some(reset_section_btn, |d, btn| d.child(btn)),
             )
             .child(
                 div()
@@ -2192,7 +2845,6 @@ impl Render for SettingsView {
                     .child(div().w_full().pb(px(12.0)).child(body)),
             );
 
-        let st_esc = Rc::clone(&self.state);
         div()
             .id("slate-settings-root")
             .track_focus(&self.root_focus_handle)
@@ -2203,12 +2855,18 @@ impl Render for SettingsView {
             .flex()
             .flex_row()
             .overflow_hidden()
-            .on_key_down(move |ev: &KeyDownEvent, _window, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                 if ev.keystroke.key.eq_ignore_ascii_case("escape") {
-                    let st = Rc::clone(&st_esc);
+                    if this.reset_confirm_pending {
+                        this.reset_confirm_pending = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    let st = Rc::clone(&this.state);
                     cx.defer(move |cx| close_settings_window(&st, cx));
                 }
-            })
+            }))
             .child(sidebar)
             .child(content_pane)
     }

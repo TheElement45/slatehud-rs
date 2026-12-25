@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{AsyncApp, Context, FontWeight, MouseButton, Render, Window, div, prelude::*, px};
-use slate_core::{DiskDisplayMode, DiskIoScale, StatCardStyle, UsageResetKind, UsageScope};
+use slate_core::{CardId, DiskDisplayMode, DiskIoScale, StatCardStyle, UsageResetKind, UsageScope};
 use slate_win32::launch_app_or_uri;
 
 use crate::menu::MenuItem;
@@ -13,8 +13,9 @@ use crate::state::{
     AppState, WorkerCommand, dismiss_menu, mutate_config, open_suite_menu, open_usage_menu,
 };
 use crate::theme::{
-    FONT_ICON, SmoothBarState, TextTooltip, card_container, disk_io_bar_pct, format_disk_size,
-    format_rate_bps, format_usage_bytes, pill_badge, progress_bar,
+    FONT_ICON, SmoothBarState, TextTooltip, ThemeColors, card_container, disk_io_bar_pct,
+    format_disk_size, format_rate_bps, format_usage_bytes, pill_badge, progress_bar,
+    tabular_features,
 };
 
 pub struct DisksCardView {
@@ -35,6 +36,9 @@ impl DisksCardView {
     pub fn on_telemetry_tick(&mut self, cx: &mut Context<Self>) {
         let (animate, log_scale, max_bps, read_rate, write_rate, drive_targets) = {
             let st = self.state.borrow();
+            if !st.is_card_visible(CardId::Disks) {
+                return;
+            }
             let animate = st.cfg.ui_animations && !st.visualizer_hidden;
             let log_scale = st.cfg.disk_io_scale == DiskIoScale::Log;
             let max_bps = st.cfg.disk_activity_max_bps;
@@ -188,11 +192,32 @@ impl DisksCardView {
 
 impl Render for DisksCardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (colors, scale, modern, configured_drives, display_mode, binary, io_scale, max_bps, disks, usage) = {
+        let (
+            colors,
+            scale,
+            text_scale,
+            tabular,
+            warn_enabled,
+            disk_warn_pct,
+            disk_crit_pct,
+            modern,
+            configured_drives,
+            display_mode,
+            binary,
+            io_scale,
+            max_bps,
+            disks,
+            usage,
+        ) = {
             let st = self.state.borrow();
             (
                 st.colors(),
                 st.ui_scale(),
+                st.text_scale(),
+                st.cfg.tabular_numbers,
+                st.cfg.warning_colors_enabled,
+                f64::from(st.cfg.disk_warn_pct),
+                f64::from(st.cfg.disk_crit_pct),
                 st.cfg.stat_card_style == StatCardStyle::Modern,
                 st.cfg.disk_drives.clone(),
                 st.cfg.disk_display_mode,
@@ -203,6 +228,8 @@ impl Render for DisksCardView {
                 st.usage.clone(),
             )
         };
+        let t_scale = scale * text_scale;
+        let lh_scale = scale * text_scale.clamp(0.90, 1.15);
 
         let log_scale = io_scale == DiskIoScale::Log;
         let read_pct = disk_io_bar_pct(disks.total_read_rate_bps, log_scale, max_bps);
@@ -247,8 +274,16 @@ impl Render for DisksCardView {
                     let free_str = format_disk_size(d.free_bytes, binary);
                     let used_str = format_disk_size(used, binary);
                     let total_str = format_disk_size(d.total_bytes, binary);
-                    let p_color = colors.severity_disk(used_pct, d.free_bytes, binary);
-                    let b_color = colors.bar_color_for(p_color);
+                    let (p_color, b_color) = match ThemeColors::threshold_level(
+                        used_pct,
+                        warn_enabled,
+                        disk_warn_pct,
+                        disk_crit_pct,
+                    ) {
+                        Some(true) => (colors.alert_crit_text(), colors.alert_crit_bar()),
+                        Some(false) => (colors.alert_warn_text(), colors.alert_warn_bar()),
+                        None => (colors.text, colors.accent),
+                    };
                     let (p, s) = match display_mode {
                         DiskDisplayMode::FreeOnly => (format!("{free_str} free"), String::new()),
                         DiskDisplayMode::PercentAndFree if modern => {
@@ -304,8 +339,8 @@ impl Render for DisksCardView {
                         .items_center()
                         .justify_between()
                         .gap(px(4.0 * scale))
-                        .text_size(px(10.6 * scale))
-                        .line_height(px(13.5 * scale))
+                        .text_size(px(10.6 * t_scale))
+                        .line_height(px(13.0 * lh_scale))
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -328,10 +363,11 @@ impl Render for DisksCardView {
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(if modern { 11.5 } else { 10.5 } * scale))
+                                        .text_size(px(if modern { 11.5 } else { 10.5 } * t_scale))
                                         .text_color(primary_color)
                                         .font_weight(FontWeight::BOLD)
                                         .whitespace_nowrap()
+                                        .when(tabular, |d| d.font_features(tabular_features()))
                                         .child(primary),
                                 )
                                 .when(!sub.is_empty(), |d| {
@@ -341,8 +377,9 @@ impl Render for DisksCardView {
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
-                                            .text_size(px(10.7 * scale))
+                                            .text_size(px(10.7 * t_scale))
                                             .text_color(colors.muted)
+                                            .when(tabular, |d2| d2.font_features(tabular_features()))
                                             .child(sub),
                                     )
                                 }),
@@ -403,7 +440,7 @@ impl Render for DisksCardView {
                             .child(
                                 div()
                                     .id("disks-title")
-                                    .text_size(px(11.4 * scale))
+                                    .text_size(px(11.4 * t_scale))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(colors.primary)
                                     .cursor_pointer()
@@ -456,8 +493,8 @@ impl Render for DisksCardView {
                                 .mt(px(-1.0 * scale))
                                 .child(
                                     div()
-                                        .text_size(px(10.7 * scale))
-                                        .line_height(px(13.0 * scale))
+                                        .text_size(px(10.7 * t_scale))
+                                        .line_height(px(12.5 * lh_scale))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(colors.muted)
                                         .child("Throughput"),
@@ -512,8 +549,8 @@ impl Render for DisksCardView {
                                             .flex_row()
                                             .items_center()
                                             .justify_between()
-                                            .text_size(px(10.6 * scale))
-                                            .line_height(px(13.5 * scale))
+                                            .text_size(px(10.6 * t_scale))
+                                            .line_height(px(13.0 * lh_scale))
                                             .child(
                                                 div()
                                                     .flex()
@@ -540,9 +577,12 @@ impl Render for DisksCardView {
                                             .child(
                                                 div()
                                                     .flex_shrink_0()
-                                                    .text_size(px(11.5 * scale))
+                                                    .text_size(px(11.5 * t_scale))
                                                     .text_color(colors.text)
                                                     .font_weight(FontWeight::BOLD)
+                                                    .when(tabular, |d| {
+                                                        d.font_features(tabular_features())
+                                                    })
                                                     .child(read_str),
                                             ),
                                     )
@@ -569,8 +609,8 @@ impl Render for DisksCardView {
                                             .flex_row()
                                             .items_center()
                                             .justify_between()
-                                            .text_size(px(10.6 * scale))
-                                            .line_height(px(13.5 * scale))
+                                            .text_size(px(10.6 * t_scale))
+                                            .line_height(px(13.0 * lh_scale))
                                             .child(
                                                 div()
                                                     .text_color(colors.secondary)
@@ -580,9 +620,12 @@ impl Render for DisksCardView {
                                             .child(
                                                 div()
                                                     .flex_shrink_0()
-                                                    .text_size(px(11.5 * scale))
+                                                    .text_size(px(11.5 * t_scale))
                                                     .text_color(colors.text)
                                                     .font_weight(FontWeight::BOLD)
+                                                    .when(tabular, |d| {
+                                                        d.font_features(tabular_features())
+                                                    })
                                                     .child(write_str),
                                             ),
                                     )
@@ -606,8 +649,8 @@ impl Render for DisksCardView {
                     .items_center()
                     .justify_between()
                     .gap(px(4.0 * scale))
-                    .text_size(px(10.6 * scale))
-                    .line_height(px(14.0 * scale))
+                    .text_size(px(10.6 * t_scale))
+                    .line_height(px(13.5 * lh_scale))
                     .cursor_pointer()
                     .tooltip(TextTooltip::factory(written_tip, colors))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -629,7 +672,7 @@ impl Render for DisksCardView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.0 * scale))
+                                    .text_size(px(10.0 * t_scale))
                                     .text_color(colors.muted)
                                     .child("S/D"),
                             ),
@@ -645,10 +688,11 @@ impl Render for DisksCardView {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(px(if modern { 11.0 } else { 10.5 } * scale))
+                                    .text_size(px(if modern { 11.0 } else { 10.5 } * t_scale))
                                     .text_color(colors.text)
                                     .font_weight(FontWeight::BOLD)
                                     .whitespace_nowrap()
+                                    .when(tabular, |d| d.font_features(tabular_features()))
                                     .child(if modern {
                                         sess_w
                                     } else {
@@ -662,8 +706,9 @@ impl Render for DisksCardView {
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
-                                        .text_size(px(10.5 * scale))
+                                        .text_size(px(10.5 * t_scale))
                                         .text_color(colors.muted)
+                                        .when(tabular, |d2| d2.font_features(tabular_features()))
                                         .child(format!("/ {day_w}")),
                                 )
                             }),

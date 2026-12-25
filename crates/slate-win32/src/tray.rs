@@ -32,6 +32,7 @@ const CMD_OPEN_SETTINGS: usize = 1001;
 const CMD_RELOAD_LAYOUT: usize = 1002;
 const CMD_TOGGLE_AUTOSTART: usize = 1003;
 const CMD_QUIT: usize = 1004;
+const CMD_TOGGLE_PRIVACY: usize = 1005;
 const TRAY_ICON_ID: u32 = 1;
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
@@ -41,6 +42,7 @@ static OPEN_SETTINGS_MSG: AtomicU32 = AtomicU32::new(0);
 pub enum TrayEvent {
     OpenSettings,
     ReloadLayout,
+    TogglePrivacyMode,
     ToggleAutostart,
     Quit,
 }
@@ -138,6 +140,7 @@ impl Drop for NotifyIconGuard {
 struct TrayContext {
     tx: Sender<TrayEvent>,
     tooltip: String,
+    privacy_enabled: Arc<AtomicBool>,
     autostart_enabled: Arc<AtomicBool>,
     icon_guard: NotifyIconGuard,
 }
@@ -145,6 +148,7 @@ struct TrayContext {
 /// System tray handle running a dedicated message-only Win32 thread.
 pub struct SystemTray {
     hwnd_raw: Arc<AtomicIsize>,
+    privacy_enabled: Arc<AtomicBool>,
     autostart_enabled: Arc<AtomicBool>,
     events_rx: Receiver<TrayEvent>,
     thread: Option<JoinHandle<()>>,
@@ -156,14 +160,16 @@ impl SystemTray {
         let (tx, events_rx) = bounded::<TrayEvent>(16);
         let (ready_tx, ready_rx) = bounded::<isize>(1);
         let hwnd_raw = Arc::new(AtomicIsize::new(0));
+        let privacy_enabled = Arc::new(AtomicBool::new(false));
         let autostart_enabled = Arc::new(AtomicBool::new(false));
         let thread_hwnd = Arc::clone(&hwnd_raw);
+        let thread_privacy = Arc::clone(&privacy_enabled);
         let thread_autostart = Arc::clone(&autostart_enabled);
 
         let thread = thread::Builder::new()
             .name("slate-tray".to_string())
             .spawn(move || {
-                tray_thread_main(tx, tooltip, thread_autostart, ready_tx);
+                tray_thread_main(tx, tooltip, thread_privacy, thread_autostart, ready_tx);
             })
             .expect("failed to spawn slate-tray thread");
 
@@ -173,10 +179,16 @@ impl SystemTray {
 
         Self {
             hwnd_raw,
+            privacy_enabled,
             autostart_enabled,
             events_rx,
             thread: Some(thread),
         }
+    }
+
+    /// Updates the checkmark state for the `Privacy Mode` tray menu item.
+    pub fn set_privacy_mode(&self, enabled: bool) {
+        self.privacy_enabled.store(enabled, Ordering::Release);
     }
 
     /// Updates the checkmark state for the `Start with Windows` tray menu item.
@@ -209,6 +221,7 @@ impl Drop for SystemTray {
 fn tray_thread_main(
     tx: Sender<TrayEvent>,
     tooltip: String,
+    privacy_enabled: Arc<AtomicBool>,
     autostart_enabled: Arc<AtomicBool>,
     ready_tx: Sender<isize>,
 ) {
@@ -275,6 +288,7 @@ fn tray_thread_main(
     let mut ctx = Box::new(TrayContext {
         tx,
         tooltip,
+        privacy_enabled,
         autostart_enabled,
         icon_guard: NotifyIconGuard {
             hwnd,
@@ -313,12 +327,23 @@ fn tray_thread_main(
     }
 }
 
-fn show_tray_menu(hwnd: HWND, tx: &Sender<TrayEvent>, autostart_enabled: &Arc<AtomicBool>) {
+fn show_tray_menu(
+    hwnd: HWND,
+    tx: &Sender<TrayEvent>,
+    privacy_enabled: &Arc<AtomicBool>,
+    autostart_enabled: &Arc<AtomicBool>,
+) {
     // SAFETY: creating popup menu owned by `OwnedMenu`.
     let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
     let menu = OwnedMenu(hmenu);
+    let privacy_flags = MF_STRING
+        | if privacy_enabled.load(Ordering::Acquire) {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
     let autostart_flags = MF_STRING
         | if autostart_enabled.load(Ordering::Acquire) {
             MF_CHECKED
@@ -331,6 +356,7 @@ fn show_tray_menu(hwnd: HWND, tx: &Sender<TrayEvent>, autostart_enabled: &Arc<At
         let _ = AppendMenuW(menu.0, MF_STRING, CMD_OPEN_SETTINGS, w!("Open Settings"));
         let _ = SetMenuDefaultItem(menu.0, CMD_OPEN_SETTINGS as u32, 0);
         let _ = AppendMenuW(menu.0, MF_STRING, CMD_RELOAD_LAYOUT, w!("Reload Layout"));
+        let _ = AppendMenuW(menu.0, privacy_flags, CMD_TOGGLE_PRIVACY, w!("Privacy Mode"));
         let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             menu.0,
@@ -367,6 +393,9 @@ fn show_tray_menu(hwnd: HWND, tx: &Sender<TrayEvent>, autostart_enabled: &Arc<At
         CMD_RELOAD_LAYOUT => {
             let _ = tx.try_send(TrayEvent::ReloadLayout);
         }
+        CMD_TOGGLE_PRIVACY => {
+            let _ = tx.try_send(TrayEvent::TogglePrivacyMode);
+        }
         CMD_TOGGLE_AUTOSTART => {
             let _ = tx.try_send(TrayEvent::ToggleAutostart);
         }
@@ -392,7 +421,7 @@ unsafe extern "system" fn tray_wnd_proc(
         if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
             let _ = ctx.tx.try_send(TrayEvent::OpenSettings);
         } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
-            show_tray_menu(hwnd, &ctx.tx, &ctx.autostart_enabled);
+            show_tray_menu(hwnd, &ctx.tx, &ctx.privacy_enabled, &ctx.autostart_enabled);
         }
         return LRESULT(0);
     }

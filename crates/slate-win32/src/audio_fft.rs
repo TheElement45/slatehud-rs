@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use slate_core::{
-    SpectrumAnalyzer, VIS_BAND_COUNT, VIS_PEAK_THRESHOLD, VisualizerMode, VisualizerStateMachine,
+    SpectrumAnalyzer, VIS_BAND_COUNT, VIS_PEAK_THRESHOLD, VisualizerDecay, VisualizerMode,
+    VisualizerStateMachine,
 };
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
@@ -317,6 +318,7 @@ enum VisCmd {
         battery_saver: bool,
     },
     FullscreenHidden(bool),
+    Decay(VisualizerDecay),
     Shutdown,
 }
 
@@ -365,6 +367,10 @@ impl VisualizerEngine {
 
     pub fn set_fullscreen_hidden(&self, hidden: bool) {
         let _ = self.cmd_tx.try_send(VisCmd::FullscreenHidden(hidden));
+    }
+
+    pub fn set_decay(&self, decay: VisualizerDecay) {
+        let _ = self.cmd_tx.try_send(VisCmd::Decay(decay));
     }
 
     pub fn snapshot(&self) -> VisualizerSnapshot {
@@ -560,6 +566,9 @@ fn visualizer_worker(
             }
             Ok(VisCmd::FullscreenHidden(hidden)) => {
                 fullscreen_hidden = hidden;
+            }
+            Ok(VisCmd::Decay(decay)) => {
+                analyzer.set_decay(decay);
             }
             Ok(VisCmd::Shutdown) => break,
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}

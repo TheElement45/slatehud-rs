@@ -25,18 +25,18 @@ pub use apps::{
 };
 pub use config::{
     Config, ConfigLoader, CustomDnsEntry, DiskDisplayMode, DiskIoScale, GradientStop, HistoryRing,
-    LayoutPlacement, OpacityPreset, Rgba, SensorProvider, StatCardStyle, ThemeId, ThemePalette,
-    TrafficScale, UiScale, default_cache_dir, default_config_path, parse_custom_dns_input,
-    write_bytes_atomic,
+    LayoutPlacement, OpacityPreset, QuickPreset, Rgba, SecondaryContrast, SensorProvider,
+    StatCardStyle, ThemeId, ThemePalette, TrafficScale, UiScale, VisualizerDecay, VisualizerStyle,
+    default_cache_dir, default_config_path, parse_custom_dns_input, write_bytes_atomic,
 };
 pub use layout::{
-    BATTERY_CARD_H, CARD_GAP, CardId, DEFAULT_LAPTOP_SCALE, DISK_EXTRA_H, HISTORY_STRIP_H,
-    ICON_RAIL_W, LayoutInput, LayoutPlan, LogicalRect, MEDIA_CARD_H, MEDIA_COMPACT_IDLE_H,
-    NET_BASE_EXTRA_H, NET_PING_EXTRA_H, NOTES_GAP, RESERVED_APPS_CARD_H, RESERVED_GAMES_CARD_H,
-    RESERVED_NOTES_CARD_H, STAT_CARD_H, STAT_CARD_W, VISUALIZER_CARD_H, WIDE_CARD_W, WorkArea,
-    card_base_height, classify_monitor_roles, fit_scale, match_monitor_areas, monitor_dpi_scale,
-    plan_layout, resolve_monitor_layout, select_target_monitor, should_relocate_for_fullscreen,
-    suite_row_width,
+    BATTERY_CARD_H, CARD_GAP, CardId, CardVisibility, DEFAULT_LAPTOP_SCALE, DISK_EXTRA_H,
+    HISTORY_STRIP_H, ICON_RAIL_W, LayoutInput, LayoutPlan, LogicalRect, MEDIA_CARD_H,
+    MEDIA_COMPACT_IDLE_H, NET_BASE_EXTRA_H, NET_PING_EXTRA_H, NOTES_GAP, RESERVED_APPS_CARD_H,
+    RESERVED_GAMES_CARD_H, RESERVED_NOTES_CARD_H, STAT_CARD_H, STAT_CARD_W, VISUALIZER_CARD_H,
+    WIDE_CARD_W, WorkArea, card_base_height, classify_monitor_roles, fit_scale,
+    match_monitor_areas, monitor_dpi_scale, plan_layout, resolve_monitor_layout,
+    select_target_monitor, should_relocate_for_fullscreen, suite_row_width,
 };
 pub use display::{
     CaptureOverlayInfo, DisplayEvent, DisplaySnapshot, FullscreenDebouncer, FullscreenReason,
@@ -106,7 +106,8 @@ pub use usage::{
 };
 pub use visualizer::{
     FrequencyBand, SpectrumAnalyzer, VIS_ACTIVE_FPS, VIS_BAND_COUNT, VIS_ECONOMY_FPS, VIS_FFT_SIZE,
-    VIS_HOP_SIZE, VIS_MAX_FREQ_HZ, VIS_MIN_FREQ_HZ, VIS_PEAK_THRESHOLD, VIS_SILENCE_TIMEOUT_SECS,
-    VisualizerMode, VisualizerStateMachine, compute_band_bin_ranges, fft_radix2_in_place,
-    render_ascii_bars,
+    VIS_HOP_SIZE, VIS_MAX_BAR_COUNT, VIS_MAX_FREQ_HZ, VIS_MIN_FREQ_HZ, VIS_PEAK_THRESHOLD,
+    VIS_SILENCE_TIMEOUT_SECS, VIS_VALID_BAR_COUNTS, VisualizerMode, VisualizerPeakState,
+    VisualizerStateMachine, compute_band_bin_ranges, fft_radix2_in_place, render_ascii_bars,
+    resample_spectrum,
 };

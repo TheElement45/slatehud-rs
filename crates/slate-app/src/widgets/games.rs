@@ -533,11 +533,24 @@ fn platform_button(
 
 impl Render for GamesCardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (colors, scale, card_height, games, platforms, favorite_ids, recent_ids, fav_limit, games_root, scanning) = {
+        let (
+            colors,
+            scale,
+            text_scale,
+            card_height,
+            games,
+            platforms,
+            favorite_ids,
+            recent_ids,
+            fav_limit,
+            games_root,
+            scanning,
+        ) = {
             let st = self.state.borrow();
             (
                 st.colors(),
                 st.ui_scale(),
+                st.text_scale(),
                 st.layout_plan.rect(CardId::Games).height,
                 st.games_catalog.games.clone(),
                 st.games_catalog.platforms.clone(),
@@ -548,9 +561,12 @@ impl Render for GamesCardView {
                 st.games_scanning,
             )
         };
+        let t_scale = scale * text_scale;
+        let lh_scale = scale * text_scale.clamp(0.90, 1.15);
 
         self.search_input.update(cx, |inp, _| {
             inp.set_theme(colors, scale);
+            inp.set_text_scale(text_scale);
         });
 
         let query_lower = self.search_query.trim().to_lowercase();
@@ -823,7 +839,7 @@ impl Render for GamesCardView {
                     .items_center()
                     .justify_center()
                     .whitespace_nowrap()
-                    .text_size(px(10.7 * scale))
+                    .text_size(px(10.7 * scale * text_scale.clamp(0.90, 1.10)))
                     .font_weight(if active {
                         FontWeight::BOLD
                     } else {
@@ -975,7 +991,7 @@ impl Render for GamesCardView {
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
-                                            .text_size(px(11.0 * scale))
+                                            .text_size(px(11.0 * t_scale))
                                             .text_color(if dim {
                                                 colors.muted
                                             } else {
@@ -1030,8 +1046,8 @@ impl Render for GamesCardView {
                                             .whitespace_normal()
                                             .text_ellipsis()
                                             .line_clamp(2)
-                                            .text_size(px(10.5 * scale))
-                                            .line_height(px(13.5 * scale))
+                                            .text_size(px(10.5 * t_scale))
+                                            .line_height(px(13.0 * lh_scale))
                                             .text_color(if dim {
                                                 colors.muted
                                             } else {
@@ -1132,7 +1148,7 @@ impl Render for GamesCardView {
                             .child(
                                 div()
                                     .id("games-title")
-                                    .text_size(px(11.0 * scale))
+                                    .text_size(px(11.0 * t_scale))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(colors.primary)
                                     .cursor_pointer()
@@ -1268,7 +1284,7 @@ impl Render for GamesCardView {
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .text_size(px(9.9 * scale))
+                                .text_size(px(9.9 * t_scale))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(colors.muted)
                                 .child("PINNED")
@@ -1299,7 +1315,7 @@ impl Render for GamesCardView {
                             .gap(px(5.0 * scale))
                             .child(
                                 div()
-                                    .text_size(px(11.1 * scale))
+                                    .text_size(px(11.1 * t_scale))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(colors.secondary)
                                     .child(section_label),

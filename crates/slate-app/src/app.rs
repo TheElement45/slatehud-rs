@@ -22,11 +22,11 @@ use gpui::{
 use jiff::Zoned;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slate_core::{
-    APP_CATALOG_VERSION, AppCatalog, AudioEndpointState, CardId, Config, ConfigLoader,
-    DisplayEvent, GAME_CATALOG_VERSION, GameCatalog, LayoutInput, MEDIA_COMPACT_IDLE_H,
-    MediaSnapshot, NotesStore, PlaybackState, ThemeId, UsageTracker, VIS_BAND_COUNT,
-    VisualizerMode, default_cache_dir, default_config_path, default_data_dir, default_notes_path,
-    load_app_catalog, load_game_catalog, plan_layout,
+    APP_CATALOG_VERSION, AppCatalog, AudioEndpointState, CardId, CardVisibility, Config,
+    ConfigLoader, DisplayEvent, GAME_CATALOG_VERSION, GameCatalog, LayoutInput,
+    MEDIA_COMPACT_IDLE_H, MediaSnapshot, NotesStore, PlaybackState, ThemeId, UsageTracker,
+    VIS_BAND_COUNT, VisualizerMode, default_cache_dir, default_config_path, default_data_dir,
+    default_notes_path, load_app_catalog, load_game_catalog, plan_layout,
 };
 use slate_win32::{
     AccentWatcher, AppScanReport, AudioController, BatteryMonitor, DesktopWidgetPin, DisplayProbe,
@@ -347,6 +347,7 @@ pub fn run_shell(debug_desktop: bool) {
     let probe = Rc::new(DisplayProbe::start(debug_desktop));
     let tray = Rc::new(SystemTray::start("SlateHUD"));
     tray.set_autostart_enabled(is_autostart_enabled());
+    tray.set_privacy_mode(cfg.privacy_mode);
     let accent_watcher = Rc::new(AccentWatcher::start());
 
     let mut initial_batt_mon = BatteryMonitor::new();
@@ -357,6 +358,7 @@ pub fn run_shell(debug_desktop: bool) {
         initial_on_battery,
         cfg.visualizer_battery_saver,
     ));
+    vis_engine.set_decay(cfg.visualizer_decay);
     let media_engine = Rc::new(MediaEngine::start(cache_dir.clone()));
     let audio_ctrl = AudioController::start()
         .map_err(|err| eprintln!("[audio] Core Audio unavailable: {err:#}"))
@@ -502,6 +504,11 @@ pub fn run_shell(debug_desktop: bool) {
         stat_card_style: cfg.stat_card_style,
         media_height_override: (cfg.media_compact_idle && init_media_idle)
             .then_some(MEDIA_COMPACT_IDLE_H),
+        card_visibility: CardVisibility::from_config(
+            &cfg,
+            initial_batt.has_battery,
+            cfg.show_visualizer && !cfg.visualizer_auto_hide,
+        ),
         ..Default::default()
     });
 
@@ -518,6 +525,7 @@ pub fn run_shell(debug_desktop: bool) {
                 fullscreen: initial_display.fullscreen,
                 layout_plan: initial_plan,
                 visualizer_hidden: false,
+                vis_caps_active: false,
                 target_dpi_scale: 1.0,
                 cpu: Default::default(),
                 gpu: None,
@@ -861,6 +869,13 @@ pub fn run_shell(debug_desktop: bool) {
                                         notify_settings(&st, cx);
                                     });
                                 }
+                                TrayEvent::TogglePrivacyMode => {
+                                    cx.update(|cx| {
+                                        crate::state::mutate_config(&st, cx, |c| {
+                                            c.privacy_mode = !c.privacy_mode;
+                                        });
+                                    });
+                                }
                                 TrayEvent::ToggleAutostart => {
                                     let next = !is_autostart_enabled();
                                     match set_autostart_enabled(next) {
@@ -896,8 +911,36 @@ pub fn run_shell(debug_desktop: bool) {
                         ShellEvent::Visualizer(snap) => {
                             let st = Rc::clone(&state_ev);
                             cx.update(|cx| {
-                                st.borrow_mut().visualizer = snap;
-                                notify_card(&st, CardId::Visualizer, cx);
+                                let (vis_v, relayout, should_process) = {
+                                    let mut s = st.borrow_mut();
+                                    if !s.cfg.show_visualizer || s.visualizer_hidden {
+                                        s.visualizer = snap;
+                                        (None, false, false)
+                                    } else {
+                                        let prev_vis = s.visualizer_effective_visible();
+                                        s.visualizer = snap;
+                                        let next_vis = s.visualizer_effective_visible();
+                                        // If PeakCaps is still decaying when auto-hide would hide,
+                                        // VisualizerCardView handles hiding after caps hit 0.
+                                        let r = s.cfg.visualizer_auto_hide
+                                            && prev_vis != next_vis
+                                            && !s.vis_caps_active;
+                                        if r {
+                                            s.apply_layout();
+                                        }
+                                        (s.visualizer_view.clone(), r, true)
+                                    }
+                                };
+                                if should_process {
+                                    if let Some(v) = vis_v {
+                                        v.update(cx, |view, cx| view.on_visualizer_snapshot(cx));
+                                    }
+                                    if relayout {
+                                        sync_all_viewports(&st, cx);
+                                        notify_card(&st, CardId::Apps, cx);
+                                        notify_card(&st, CardId::Visualizer, cx);
+                                    }
+                                }
                             });
                         }
                         ShellEvent::Media(snap) => {
@@ -910,7 +953,9 @@ pub fn run_shell(debug_desktop: bool) {
                                     s.media = *snap;
                                     let next_idle = s.media_is_idle();
                                     let next_accent = s.effective_media_accent();
-                                    let r = s.cfg.media_compact_idle && prev_idle != next_idle;
+                                    let r = s.cfg.show_now_playing
+                                        && s.cfg.media_compact_idle
+                                        && prev_idle != next_idle;
                                     if r {
                                         s.apply_layout();
                                     }
@@ -1043,19 +1088,19 @@ pub fn run_shell(debug_desktop: bool) {
                                         s.battery.rate_mw.map(|m| m / 100),
                                         s.battery.power_mode,
                                     );
-                                    if prev_has_batt != s.battery.has_battery {
+                                    if prev_has_batt != s.battery.has_battery && s.cfg.show_battery {
                                         s.apply_layout();
                                     }
                                     (
-                                        prev_has_batt != s.battery.has_battery,
+                                        prev_has_batt != s.battery.has_battery && s.cfg.show_battery,
                                         prev_batt_sig != next_batt_sig,
                                         prev_on_ac != s.battery.on_ac,
                                         s.battery.has_battery && !s.battery.on_ac,
                                         s.cfg.visualizer_battery_saver,
-                                        s.system_view.clone(),
-                                        s.disks_view.clone(),
-                                        s.network_view.clone(),
-                                        s.battery_view.clone(),
+                                        s.is_card_visible(CardId::System).then(|| s.system_view.clone()).flatten(),
+                                        s.is_card_visible(CardId::Disks).then(|| s.disks_view.clone()).flatten(),
+                                        s.is_card_visible(CardId::Network).then(|| s.network_view.clone()).flatten(),
+                                        s.is_card_visible(CardId::Battery).then(|| s.battery_view.clone()).flatten(),
                                     )
                                 };
 
@@ -1088,6 +1133,8 @@ pub fn run_shell(debug_desktop: bool) {
                                 {
                                     let mut s = st.borrow_mut();
                                     s.notes_store.set_reset_hour(next_cfg.daily_reset_hour);
+                                    s.tray.set_privacy_mode(next_cfg.privacy_mode);
+                                    s.vis_engine.set_decay(next_cfg.visualizer_decay);
                                     s.cfg = next_cfg;
                                     s.apply_layout();
                                     s.update_net_peaks();

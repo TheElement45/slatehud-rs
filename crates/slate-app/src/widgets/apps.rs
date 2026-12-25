@@ -346,20 +346,24 @@ fn app_icon(
 
 impl Render for AppsCardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (colors, scale, card_height, apps, apps_folder, scanning) = {
+        let (colors, scale, text_scale, card_height, apps, apps_folder, scanning) = {
             let st = self.state.borrow();
             (
                 st.colors(),
                 st.ui_scale(),
+                st.text_scale(),
                 st.layout_plan.rect(CardId::Apps).height,
                 st.apps_catalog.apps.clone(),
                 st.apps_catalog.shortcut_folder.clone(),
                 st.apps_scanning,
             )
         };
+        let t_scale = scale * text_scale;
+        let lh_scale = scale * text_scale.clamp(0.90, 1.15);
 
         self.search_input.update(cx, |inp, _| {
             inp.set_theme(colors, scale);
+            inp.set_text_scale(text_scale);
         });
 
         let query_lower = self.search_query.trim().to_lowercase();
@@ -544,7 +548,7 @@ impl Render for AppsCardView {
                     .items_center()
                     .justify_center()
                     .whitespace_nowrap()
-                    .text_size(px(10.7 * scale))
+                    .text_size(px(10.7 * scale * text_scale.clamp(0.90, 1.10)))
                     .font_weight(if active {
                         FontWeight::BOLD
                     } else {
@@ -696,7 +700,7 @@ impl Render for AppsCardView {
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
-                                            .text_size(px(11.0 * scale))
+                                            .text_size(px(11.0 * t_scale))
                                             .text_color(colors.text)
                                             .child(entry.label.clone()),
                                     )
@@ -781,8 +785,8 @@ impl Render for AppsCardView {
                                             .whitespace_normal()
                                             .text_ellipsis()
                                             .line_clamp(2)
-                                            .text_size(px(10.5 * scale))
-                                            .line_height(px(13.5 * scale))
+                                            .text_size(px(10.5 * t_scale))
+                                            .line_height(px(13.0 * lh_scale))
                                             .text_color(colors.text)
                                             .child(entry.label.clone()),
                                     )
@@ -871,7 +875,7 @@ impl Render for AppsCardView {
                             .gap(px(5.0 * scale))
                             .child(
                                 div()
-                                    .text_size(px(11.0 * scale))
+                                    .text_size(px(11.0 * t_scale))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(colors.primary)
                                     .child("APPS"),
@@ -999,7 +1003,7 @@ impl Render for AppsCardView {
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .text_size(px(9.9 * scale))
+                                .text_size(px(9.9 * t_scale))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(colors.muted)
                                 .child("PINNED")
@@ -1030,7 +1034,7 @@ impl Render for AppsCardView {
                             .gap(px(5.0 * scale))
                             .child(
                                 div()
-                                    .text_size(px(11.1 * scale))
+                                    .text_size(px(11.1 * t_scale))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(colors.secondary)
                                     .child(section_label),
@@ -1125,7 +1129,7 @@ impl Render for AppsCardView {
                     .child(
                         div()
                             .id("apps-open-folder")
-                            .text_size(px(10.3 * scale))
+                            .text_size(px(10.3 * t_scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(colors.secondary)
                             .cursor_pointer()

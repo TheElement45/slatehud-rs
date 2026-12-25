@@ -1,14 +1,15 @@
 //! Active theme palette conversion, formatting utilities, and shared `gpui` card primitives.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyView, App, Background, Bounds, Context, FontWeight, Hsla, PathBuilder, Render, Styled,
-    Window, canvas, div, fill, linear_color_stop, linear_gradient, prelude::*, px,
+    AnyView, App, Background, Bounds, Context, FontFeatures, FontWeight, Hsla, PathBuilder,
+    Render, Styled, Window, canvas, div, fill, linear_color_stop, linear_gradient, prelude::*, px,
 };
-use slate_core::{GradientStop, Rgba as CoreRgba, ThemePalette};
+use slate_core::{GradientStop, Rgba as CoreRgba, SecondaryContrast, ThemePalette};
 
 /// Duration for smooth ease-out cubic progress bar tweening when `ui_animations` is enabled.
 pub const BAR_TWEEN_DURATION: Duration = Duration::from_millis(240);
@@ -132,16 +133,20 @@ impl SmoothBarState {
 pub const FONT_TEXT: &str = "Segoe UI";
 pub const FONT_ICON: &str = "Segoe Fluent Icons";
 
+/// Returns OpenType `tnum` (tabular lining figures) so live numeric readouts stay width-aligned.
+pub fn tabular_features() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".to_string(), 1)]))
+}
+
+pub const ALERT_WARN_COLOR: CoreRgba = CoreRgba::new(245, 158, 11, 255); // #F59E0B warm amber
+pub const ALERT_CRIT_COLOR: CoreRgba = CoreRgba::new(239, 68, 68, 255); // #EF4444 crisp red
+const ALERT_WARN_LIGHT_TEXT: CoreRgba = CoreRgba::new(180, 83, 9, 255); // #B45309 accessible amber on light cards
+const ALERT_CRIT_LIGHT_TEXT: CoreRgba = CoreRgba::new(220, 38, 38, 255); // #DC2626 accessible red on light cards
+
 pub const WARN_USAGE_PCT: f64 = 80.0;
 pub const CRIT_USAGE_PCT: f64 = 95.0;
-pub const WARN_TEMP_C: f64 = 75.0;
-pub const CRIT_TEMP_C: f64 = 85.0;
 pub const WARN_MEM_PCT: f64 = 80.0;
 pub const CRIT_MEM_PCT: f64 = 92.0;
-pub const WARN_DISK_PCT: f64 = 85.0;
-pub const CRIT_DISK_PCT: f64 = 95.0;
-pub const WARN_DISK_FREE_GB: f64 = 20.0;
-pub const CRIT_DISK_FREE_GB: f64 = 5.0;
 pub const WARN_PING_MS: u32 = 80;
 pub const CRIT_PING_MS: u32 = 150;
 pub const WARN_BATT_PCT: u8 = 30;
@@ -169,6 +174,7 @@ pub fn with_alpha(c: Hsla, alpha: f32) -> Hsla {
 /// Pre-converted `gpui::Hsla` theme colors matching `slate_core::ThemePalette`.
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeColors {
+    pub is_light: bool,
     pub accent: Hsla,
     pub warn: Hsla,
     pub crit: Hsla,
@@ -187,47 +193,160 @@ pub struct ThemeColors {
 }
 
 impl ThemeColors {
+    #[allow(dead_code)]
     pub fn from_palette(p: ThemePalette) -> Self {
-        let is_dark = (0.2126 * f32::from(p.card_fill.r)
+        Self::from_palette_with_contrast(p, SecondaryContrast::Standard)
+    }
+
+    pub fn from_palette_with_contrast(p: ThemePalette, contrast: SecondaryContrast) -> Self {
+        let luma = 0.2126 * f32::from(p.card_fill.r)
             + 0.7152 * f32::from(p.card_fill.g)
-            + 0.0722 * f32::from(p.card_fill.b))
-            < 128.0;
-        let raw_secondary = to_hsla(p.secondary);
-        let raw_muted = to_hsla(p.muted);
-        let (secondary, muted) = if is_dark {
-            // Gently lift secondary/muted readability on dark surfaces while preserving
-            // hierarchy below `primary` (1.0) and `text` (~0.92-0.96).
-            let sec_a = raw_secondary.a.max(0.86).min(0.92);
-            let mut_a = (raw_muted.a + 0.10).clamp(0.76, 0.82);
-            (
-                Hsla {
-                    a: sec_a,
-                    ..raw_secondary
-                },
-                Hsla {
-                    a: mut_a,
-                    ..raw_muted
-                },
-            )
+            + 0.0722 * f32::from(p.card_fill.b);
+        let is_light = luma >= 128.0;
+
+        if is_light {
+            // Light-theme opacity floor keeps Daylight crisp & bright even over pure black wallpapers.
+            let raw_a = f32::from(p.card_fill.a) / 255.0;
+            let floor_a = if p.card_fill.a >= 160 {
+                0.96
+            } else if p.card_fill.a >= 100 {
+                0.86
+            } else {
+                0.76
+            };
+            let card_fill = Hsla {
+                a: raw_a.max(floor_a),
+                ..to_hsla(p.card_fill)
+            };
+            let (secondary, muted) = match contrast {
+                SecondaryContrast::Standard => (
+                    with_alpha(to_hsla(CoreRgba::new(30, 41, 59, 255)), 0.90), // #1E293B
+                    with_alpha(to_hsla(CoreRgba::new(51, 65, 85, 255)), 0.80), // #334155
+                ),
+                SecondaryContrast::High => (
+                    with_alpha(to_hsla(CoreRgba::new(15, 23, 42, 255)), 0.95), // #0F172A
+                    with_alpha(to_hsla(CoreRgba::new(30, 41, 59, 255)), 0.90), // #1E293B
+                ),
+                SecondaryContrast::Max => (
+                    to_hsla(CoreRgba::new(15, 23, 42, 255)),                   // #0F172A @ 1.0
+                    with_alpha(to_hsla(CoreRgba::new(15, 23, 42, 255)), 0.95), // #0F172A @ 0.95
+                ),
+            };
+            let dark_ink = CoreRgba::new(15, 23, 42, 255); // #0F172A
+            Self {
+                is_light: true,
+                accent: to_hsla(p.accent),
+                warn: to_hsla(p.warn),
+                crit: to_hsla(p.crit),
+                primary: to_hsla(dark_ink),
+                secondary,
+                muted,
+                text: with_alpha(to_hsla(dark_ink), 0.96),
+                card_fill,
+                card_stroke: with_alpha(to_hsla(dark_ink), 0.14),
+                bar_back: with_alpha(to_hsla(dark_ink), 0.14),
+                history2: to_hsla(p.history2),
+                divider: with_alpha(to_hsla(dark_ink), 0.12),
+                pill: with_alpha(to_hsla(dark_ink), 0.06),
+                // Soft cool-tinted light surface avoids glaring solid white boxes.
+                input_fill: to_hsla(CoreRgba::new(233, 238, 246, 255)),
+                visualizer_gradient: p.visualizer_gradient,
+            }
         } else {
-            (raw_secondary, raw_muted)
-        };
-        Self {
-            accent: to_hsla(p.accent),
-            warn: to_hsla(p.warn),
-            crit: to_hsla(p.crit),
-            primary: to_hsla(p.primary),
-            secondary,
-            muted,
-            text: to_hsla(p.text),
-            card_fill: to_hsla(p.card_fill),
-            card_stroke: to_hsla(p.card_stroke),
-            bar_back: to_hsla(p.bar_back),
-            history2: to_hsla(p.history2),
-            divider: to_hsla(p.divider),
-            pill: to_hsla(p.pill),
-            input_fill: to_hsla(p.input_fill),
-            visualizer_gradient: p.visualizer_gradient,
+            let raw_secondary = to_hsla(p.secondary);
+            let raw_muted = to_hsla(p.muted);
+            let (secondary, muted) = match contrast {
+                SecondaryContrast::Standard => (
+                    Hsla {
+                        a: raw_secondary.a.clamp(0.86, 0.92),
+                        ..raw_secondary
+                    },
+                    Hsla {
+                        a: (raw_muted.a + 0.10).clamp(0.76, 0.82),
+                        ..raw_muted
+                    },
+                ),
+                SecondaryContrast::High => (
+                    Hsla {
+                        l: (raw_secondary.l + 0.02).min(0.96),
+                        a: raw_secondary.a.max(0.95),
+                        ..raw_secondary
+                    },
+                    Hsla {
+                        l: (raw_muted.l + 0.05).min(0.88),
+                        a: (raw_muted.a + 0.18).clamp(0.88, 0.92),
+                        ..raw_muted
+                    },
+                ),
+                SecondaryContrast::Max => (
+                    Hsla {
+                        l: (raw_secondary.l + 0.05).min(0.98),
+                        a: 1.0,
+                        ..raw_secondary
+                    },
+                    Hsla {
+                        l: (raw_muted.l + 0.09).min(0.92),
+                        a: 0.96,
+                        ..raw_muted
+                    },
+                ),
+            };
+            Self {
+                is_light: false,
+                accent: to_hsla(p.accent),
+                warn: to_hsla(p.warn),
+                crit: to_hsla(p.crit),
+                primary: to_hsla(p.primary),
+                secondary,
+                muted,
+                text: to_hsla(p.text),
+                card_fill: to_hsla(p.card_fill),
+                card_stroke: to_hsla(p.card_stroke),
+                bar_back: to_hsla(p.bar_back),
+                history2: to_hsla(p.history2),
+                divider: to_hsla(p.divider),
+                pill: to_hsla(p.pill),
+                input_fill: to_hsla(p.input_fill),
+                visualizer_gradient: p.visualizer_gradient,
+            }
+        }
+    }
+
+    pub fn alert_warn_bar(&self) -> Hsla {
+        to_hsla(ALERT_WARN_COLOR)
+    }
+
+    pub fn alert_crit_bar(&self) -> Hsla {
+        to_hsla(ALERT_CRIT_COLOR)
+    }
+
+    pub fn alert_warn_text(&self) -> Hsla {
+        if self.is_light {
+            to_hsla(ALERT_WARN_LIGHT_TEXT)
+        } else {
+            to_hsla(ALERT_WARN_COLOR)
+        }
+    }
+
+    pub fn alert_crit_text(&self) -> Hsla {
+        if self.is_light {
+            to_hsla(ALERT_CRIT_LIGHT_TEXT)
+        } else {
+            to_hsla(ALERT_CRIT_COLOR)
+        }
+    }
+
+    /// Returns `Some(true)` for critical, `Some(false)` for warning, `None` for normal.
+    pub fn threshold_level(value: f64, enabled: bool, warn: f64, crit: f64) -> Option<bool> {
+        if !enabled {
+            return None;
+        }
+        if value >= crit {
+            Some(true)
+        } else if value >= warn {
+            Some(false)
+        } else {
+            None
         }
     }
 
@@ -245,28 +364,6 @@ impl ThemeColors {
         if pct >= CRIT_MEM_PCT {
             self.crit
         } else if pct >= WARN_MEM_PCT {
-            self.warn
-        } else {
-            self.text
-        }
-    }
-
-    pub fn severity_temp(&self, temp_c: f64) -> Hsla {
-        if temp_c >= CRIT_TEMP_C {
-            self.crit
-        } else if temp_c >= WARN_TEMP_C {
-            self.warn
-        } else {
-            self.muted
-        }
-    }
-
-    pub fn severity_disk(&self, used_pct: f64, free_bytes: u64, binary: bool) -> Hsla {
-        let div = if binary { 1_073_741_824.0 } else { 1_000_000_000.0 };
-        let free_gb = free_bytes as f64 / div;
-        if used_pct >= CRIT_DISK_PCT || free_gb <= CRIT_DISK_FREE_GB {
-            self.crit
-        } else if used_pct >= WARN_DISK_PCT || free_gb <= WARN_DISK_FREE_GB {
             self.warn
         } else {
             self.text
@@ -665,5 +762,46 @@ mod tests {
         // Disabled animations snap immediately.
         assert!(!bars.set_target("cpu", 10.0, false, t0));
         assert!((bars.value_pct("cpu", 0.0) - 10.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn daylight_theme_applies_opacity_floors_and_contrast_hierarchy() {
+        use slate_core::{OpacityPreset, ThemeId};
+
+        let dark_preset = ThemeColors::from_palette_with_contrast(
+            ThemeId::Daylight.palette(OpacityPreset::Dark, None),
+            SecondaryContrast::Standard,
+        );
+        let trans_preset = ThemeColors::from_palette_with_contrast(
+            ThemeId::Daylight.palette(OpacityPreset::Translucent, None),
+            SecondaryContrast::Standard,
+        );
+        let glass_preset = ThemeColors::from_palette_with_contrast(
+            ThemeId::Daylight.palette(OpacityPreset::Glass, None),
+            SecondaryContrast::Standard,
+        );
+        assert!(dark_preset.is_light);
+        assert!((dark_preset.card_fill.a - 0.96).abs() < 0.01);
+        assert!((trans_preset.card_fill.a - 0.86).abs() < 0.01);
+        assert!((glass_preset.card_fill.a - 0.76).abs() < 0.01);
+        assert!((trans_preset.card_stroke.a - 0.14).abs() < 0.01);
+        assert!((trans_preset.primary.a - 1.0).abs() < 0.01);
+        assert!((trans_preset.secondary.a - 0.90).abs() < 0.01);
+        assert!((trans_preset.muted.a - 0.80).abs() < 0.01);
+
+        let high = ThemeColors::from_palette_with_contrast(
+            ThemeId::Daylight.palette(OpacityPreset::Glass, None),
+            SecondaryContrast::High,
+        );
+        let max = ThemeColors::from_palette_with_contrast(
+            ThemeId::Daylight.palette(OpacityPreset::Glass, None),
+            SecondaryContrast::Max,
+        );
+        assert!(high.secondary.a >= glass_preset.secondary.a);
+        assert!(max.secondary.a >= high.secondary.a);
+        assert!(high.muted.a >= glass_preset.muted.a);
+        assert!(max.muted.a >= high.muted.a);
+        // Daylight input surface is soft cool tint, not solid pure white (1.0, 1.0, 1.0).
+        assert!(glass_preset.input_fill.l < 0.96);
     }
 }

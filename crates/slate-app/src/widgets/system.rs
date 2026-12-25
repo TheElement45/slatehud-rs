@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{AsyncApp, Context, FontWeight, MouseButton, Render, Window, div, prelude::*, px};
-use slate_core::{Config, StatCardStyle};
+use slate_core::{CardId, Config, StatCardStyle};
 use slate_win32::launch_app_or_uri;
 
 use crate::menu::MenuItem;
@@ -15,7 +15,7 @@ use crate::state::{
 };
 use crate::theme::{
     FONT_ICON, SmoothBarState, TextTooltip, ThemeColors, card_container, dual_sparkline,
-    progress_bar,
+    progress_bar, tabular_features,
 };
 
 pub struct SystemCardView {
@@ -34,8 +34,12 @@ impl SystemCardView {
     }
 
     pub fn on_telemetry_tick(&mut self, cx: &mut Context<Self>) {
-        let (animate, cpu_pct, gpu_pct, vram_pct, ram_pct, pf_pct) = {
+        let (visible, animate, cpu_pct, gpu_pct, vram_pct, ram_pct, pf_pct) = {
             let st = self.state.borrow();
+            let visible = st.is_card_visible(CardId::System);
+            if !visible {
+                return;
+            }
             let animate = st.cfg.ui_animations && !st.visualizer_hidden;
             let gpu_pct = st
                 .gpu
@@ -54,6 +58,7 @@ impl SystemCardView {
                 .unwrap_or(0.0);
             let pf_pct = st.pagefile.as_ref().map(|p| p.pct as f32).unwrap_or(0.0);
             (
+                visible,
                 animate,
                 st.cpu.usage_pct as f32,
                 gpu_pct,
@@ -62,6 +67,9 @@ impl SystemCardView {
                 pf_pct,
             )
         };
+        if !visible {
+            return;
+        }
         let now = Instant::now();
         let mut started = false;
         started |= self.bars.set_target("cpu", cpu_pct, animate, now);
@@ -170,6 +178,7 @@ fn format_temp_power(temp_c: Option<f64>, power_w: Option<f64>) -> String {
     parts.join(" \u{00B7} ")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn metric_row(
     label: &str,
     primary: String,
@@ -181,6 +190,8 @@ fn metric_row(
     modern: bool,
     colors: ThemeColors,
     scale: f32,
+    text_scale: f32,
+    tabular: bool,
     tooltip: Option<String>,
 ) -> gpui::Stateful<gpui::Div> {
     let id = gpui::SharedString::from(format!("sys-row-{label}"));
@@ -190,6 +201,8 @@ fn metric_row(
         primary
     };
     let show_sub = modern && !sub.is_empty();
+    let t_scale = scale * text_scale;
+    let lh_scale = scale * text_scale.clamp(0.90, 1.15);
 
     let mut row = div()
         .id(id)
@@ -207,8 +220,8 @@ fn metric_row(
                 .items_center()
                 .justify_between()
                 .gap(px(4.0 * scale))
-                .text_size(px(10.6 * scale))
-                .line_height(px(13.5 * scale))
+                .text_size(px(10.6 * t_scale))
+                .line_height(px(13.0 * lh_scale))
                 .child(
                     div()
                         .flex_shrink_0()
@@ -227,10 +240,11 @@ fn metric_row(
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(if modern { 11.5 } else { 10.8 } * scale))
+                                .text_size(px(if modern { 11.5 } else { 10.8 } * t_scale))
                                 .text_color(primary_color)
                                 .font_weight(FontWeight::BOLD)
                                 .whitespace_nowrap()
+                                .when(tabular, |d| d.font_features(tabular_features()))
                                 .child(combined),
                         )
                         .when(show_sub, |d| {
@@ -240,9 +254,10 @@ fn metric_row(
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .text_size(px(10.7 * scale))
+                                    .text_size(px(10.7 * t_scale))
                                     .text_color(sub_color)
                                     .font_weight(FontWeight::NORMAL)
+                                    .when(tabular, |d2| d2.font_features(tabular_features()))
                                     .child(sub),
                             )
                         }),
@@ -260,11 +275,32 @@ fn metric_row(
 
 impl Render for SystemCardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (colors, scale, modern, sys_history, cpu, gpu, ram, pagefile, cpu_hist, gpu_hist) = {
+        let (
+            colors,
+            scale,
+            text_scale,
+            tabular,
+            warn_enabled,
+            temp_warn_c,
+            temp_crit_c,
+            modern,
+            sys_history,
+            cpu,
+            gpu,
+            ram,
+            pagefile,
+            cpu_hist,
+            gpu_hist,
+        ) = {
             let st = self.state.borrow();
             (
                 st.colors(),
                 st.ui_scale(),
+                st.text_scale(),
+                st.cfg.tabular_numbers,
+                st.cfg.warning_colors_enabled,
+                f64::from(st.cfg.temp_warn_c),
+                f64::from(st.cfg.temp_crit_c),
                 st.cfg.stat_card_style == StatCardStyle::Modern,
                 st.cfg.sys_history,
                 st.cpu.clone(),
@@ -275,14 +311,29 @@ impl Render for SystemCardView {
                 st.gpu_history.iter().collect::<Vec<_>>(),
             )
         };
+        let t_scale = scale * text_scale;
 
-        let cpu_color = colors.severity_usage(cpu.usage_pct);
-        let cpu_bar_color = colors.bar_color_for(cpu_color);
-        let cpu_sub = format_temp_power(cpu.temp_c, cpu.power_w);
-        let cpu_sub_color = cpu
+        let cpu_temp_level = cpu
             .temp_c
-            .map(|t| colors.severity_temp(t))
-            .unwrap_or(colors.muted);
+            .and_then(|t| ThemeColors::threshold_level(t, warn_enabled, temp_warn_c, temp_crit_c));
+        let cpu_color = if warn_enabled {
+            colors.severity_usage(cpu.usage_pct)
+        } else {
+            colors.text
+        };
+        let cpu_sub = format_temp_power(cpu.temp_c, cpu.power_w);
+        let (cpu_sub_color, cpu_bar_color) = match cpu_temp_level {
+            Some(true) => (colors.alert_crit_text(), colors.alert_crit_bar()),
+            Some(false) => (
+                colors.alert_warn_text(),
+                if cpu_color == colors.crit {
+                    colors.crit
+                } else {
+                    colors.alert_warn_bar()
+                },
+            ),
+            None => (colors.muted, colors.bar_color_for(cpu_color)),
+        };
         let mut cpu_tip_lines = Vec::new();
         if let Some(t) = cpu.temp_c {
             cpu_tip_lines.push(format!(
@@ -314,10 +365,14 @@ impl Render for SystemCardView {
                 ),
                 Some(g) => {
                     let sub = format_temp_power(g.temp_c, g.power_w);
-                    let sc = g
-                        .temp_c
-                        .map(|t| colors.severity_temp(t))
-                        .unwrap_or(colors.muted);
+                    let lvl = g.temp_c.and_then(|t| {
+                        ThemeColors::threshold_level(t, warn_enabled, temp_warn_c, temp_crit_c)
+                    });
+                    let (sc, bc) = match lvl {
+                        Some(true) => (colors.alert_crit_text(), colors.alert_crit_bar()),
+                        Some(false) => (colors.alert_warn_text(), colors.alert_warn_bar()),
+                        None => (colors.muted, colors.accent),
+                    };
                     let src = g.source.map(|s| s.as_str()).unwrap_or("GPU");
                     let pwr = g
                         .power_w
@@ -333,7 +388,7 @@ impl Render for SystemCardView {
                         g.usage_pct as f32,
                         colors.text,
                         sc,
-                        colors.accent,
+                        bc,
                         Some(format!("Source: {src}\nPower: {pwr}\nFan: {fan}")),
                     )
                 }
@@ -360,7 +415,11 @@ impl Render for SystemCardView {
             Some(g) => match (g.vram_used_mib, g.vram_total_mib) {
                 (Some(used), Some(total)) if total > 0 => {
                     let pct = (used as f64 / total as f64) * 100.0;
-                    let c = colors.severity_mem(pct);
+                    let c = if warn_enabled {
+                        colors.severity_mem(pct)
+                    } else {
+                        colors.text
+                    };
                     (
                         format!("{pct:.0}%"),
                         format!("{:.1} / {:.1} GB", used as f64 / 1024.0, total as f64 / 1024.0),
@@ -389,7 +448,11 @@ impl Render for SystemCardView {
             ),
         };
 
-        let ram_color = colors.severity_mem(ram.pct);
+        let ram_color = if warn_enabled {
+            colors.severity_mem(ram.pct)
+        } else {
+            colors.text
+        };
         let ram_bar_color = colors.bar_color_for(ram_color);
         let ram_sub = format!(
             "{:.1} / {:.1} GB",
@@ -459,7 +522,7 @@ impl Render for SystemCardView {
                             .child(
                                 div()
                                     .id("sys-title")
-                                    .text_size(px(11.4 * scale))
+                                    .text_size(px(11.4 * t_scale))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(colors.primary)
                                     .cursor_pointer()
@@ -543,6 +606,8 @@ impl Render for SystemCardView {
                                 modern,
                                 colors,
                                 scale,
+                                text_scale,
+                                tabular,
                                 cpu_tip,
                             ))
                             .child(metric_row(
@@ -556,14 +621,16 @@ impl Render for SystemCardView {
                                 modern,
                                 colors,
                                 scale,
+                                text_scale,
+                                tabular,
                                 gpu_tip,
                             ))
                             .child(div().w_full().my(px(0.5 * scale)).h(px(1.0)).bg(colors.divider))
                             .when(modern, |d| {
                                 d.child(
                                     div()
-                                        .text_size(px(10.4 * scale))
-                                        .line_height(px(12.0 * scale))
+                                        .text_size(px(10.4 * t_scale))
+                                        .line_height(px(12.0 * scale * text_scale.clamp(0.90, 1.15)))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(colors.muted)
                                         .mt(px(-1.0 * scale))
@@ -581,6 +648,8 @@ impl Render for SystemCardView {
                                 modern,
                                 colors,
                                 scale,
+                                text_scale,
+                                tabular,
                                 vram_tip,
                             ))
                             .child(metric_row(
@@ -594,10 +663,16 @@ impl Render for SystemCardView {
                                 modern,
                                 colors,
                                 scale,
+                                text_scale,
+                                tabular,
                                 Some(format!("{:.1}% physical memory in use", ram.pct)),
                             ))
                             .when_some(pagefile, |d, pf| {
-                                let pf_color = colors.severity_mem(pf.pct);
+                                let pf_color = if warn_enabled {
+                                    colors.severity_mem(pf.pct)
+                                } else {
+                                    colors.text
+                                };
                                 let pf_bar = colors.bar_color_for(pf_color);
                                 let pf_sub = format!(
                                     "{:.1} / {:.1} GB",
@@ -615,6 +690,8 @@ impl Render for SystemCardView {
                                     modern,
                                     colors,
                                     scale,
+                                    text_scale,
+                                    tabular,
                                     Some("Pagefile usage only (excludes physical RAM)".to_string()),
                                 ))
                             }),
@@ -630,8 +707,8 @@ impl Render for SystemCardView {
                         .gap(px(2.0 * scale))
                         .child(
                             div()
-                                .text_size(px(10.0 * scale))
-                                .line_height(px(12.5 * scale))
+                                .text_size(px(10.0 * t_scale))
+                                .line_height(px(12.5 * scale * text_scale.clamp(0.90, 1.15)))
                                 .text_color(colors.secondary)
                                 .child("Recent load (CPU / GPU)"),
                         )

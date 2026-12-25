@@ -16,7 +16,9 @@ use crate::menu::MenuItem;
 use crate::state::{
     AppState, dismiss_menu, mutate_config, notify_all_cards, open_player_picker, open_suite_menu,
 };
-use crate::theme::{FONT_ICON, FONT_TEXT, TextTooltip, card_container, with_alpha};
+use crate::theme::{
+    FONT_ICON, FONT_TEXT, TextTooltip, card_container, tabular_features, with_alpha,
+};
 
 pub struct NowPlayingCardView {
     state: Rc<RefCell<AppState>>,
@@ -210,17 +212,21 @@ fn volume_icon_glyph(muted: bool, pct: u8) -> &'static str {
 
 impl Render for NowPlayingCardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (colors, scale, media, audio, compact_idle, cover_accent_rgb) = {
+        let (colors, scale, text_scale, tabular, media, audio, compact_idle, cover_accent_rgb) = {
             let st = self.state.borrow();
             (
                 st.colors(),
                 st.ui_scale(),
+                st.text_scale(),
+                st.cfg.tabular_numbers,
                 st.media.clone(),
                 st.audio.clone(),
                 st.cfg.media_compact_idle,
                 st.effective_media_accent(),
             )
         };
+        let t_scale = scale * text_scale;
+        let lh_scale = scale * text_scale.clamp(0.90, 1.15);
 
         let active_accent: Hsla = match cover_accent_rgb {
             Some([r, g, b]) => gpui::Rgba {
@@ -316,7 +322,7 @@ impl Render for NowPlayingCardView {
                             .gap(px(2.0 * scale))
                             .child(
                                 div()
-                                    .text_size(px(11.0 * scale))
+                                    .text_size(px(11.0 * t_scale))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(colors.primary)
                                     .overflow_hidden()
@@ -326,7 +332,7 @@ impl Render for NowPlayingCardView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.6 * scale))
+                                    .text_size(px(10.6 * t_scale))
                                     .text_color(colors.muted)
                                     .overflow_hidden()
                                     .whitespace_nowrap()
@@ -364,8 +370,9 @@ impl Render for NowPlayingCardView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5 * scale))
+                                    .text_size(px(10.5 * t_scale))
                                     .text_color(vol_color)
+                                    .when(tabular, |d| d.font_features(tabular_features()))
                                     .child(vol_text),
                             ),
                     )
@@ -543,7 +550,7 @@ impl Render for NowPlayingCardView {
                                                 .overflow_hidden()
                                                 .whitespace_nowrap()
                                                 .text_ellipsis()
-                                                .text_size(px(10.6 * scale))
+                                                .text_size(px(10.6 * t_scale))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(active_accent)
                                                 .cursor_pointer()
@@ -661,9 +668,12 @@ impl Render for NowPlayingCardView {
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(10.4 * scale))
+                                                .text_size(px(10.4 * t_scale))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(vol_color)
+                                                .when(tabular, |d| {
+                                                    d.font_features(tabular_features())
+                                                })
                                                 .child(vol_text),
                                         ),
                                 ),
@@ -676,8 +686,8 @@ impl Render for NowPlayingCardView {
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .text_size(px(12.0 * scale))
-                                .line_height(px(15.0 * scale))
+                                .text_size(px(12.0 * t_scale))
+                                .line_height(px(14.5 * lh_scale))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(colors.primary)
                                 .cursor_pointer()
@@ -709,8 +719,8 @@ impl Render for NowPlayingCardView {
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .text_size(px(11.2 * scale))
-                                .line_height(px(14.0 * scale))
+                                .text_size(px(11.2 * t_scale))
+                                .line_height(px(13.5 * lh_scale))
                                 .text_color(colors.secondary)
                                 .cursor_pointer()
                                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -733,8 +743,9 @@ impl Render for NowPlayingCardView {
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(10.4 * scale))
+                        .text_size(px(10.4 * t_scale))
                         .text_color(colors.muted)
+                        .when(tabular, |d| d.font_features(tabular_features()))
                         .child(elapsed_str),
                 )
                 .child(
@@ -828,8 +839,9 @@ impl Render for NowPlayingCardView {
                     div()
                         .id("np-total-time")
                         .flex_shrink_0()
-                        .text_size(px(10.4 * scale))
+                        .text_size(px(10.4 * t_scale))
                         .text_color(colors.muted)
+                        .when(tabular, |d| d.font_features(tabular_features()))
                         .cursor_pointer()
                         .tooltip(TextTooltip::factory("Click: toggle remaining time", colors))
                         .on_mouse_down(
@@ -1003,7 +1015,7 @@ impl Render for NowPlayingCardView {
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .text_size(px(10.2 * scale))
+                                .text_size(px(10.2 * t_scale))
                                 .text_color(colors.secondary)
                                 .child(dev_name),
                         ),

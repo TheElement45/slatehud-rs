@@ -8,14 +8,14 @@ use gpui::{
     AsyncApp, Bounds, Context, FontWeight, Hsla, MouseButton, Render, Window, canvas, div, fill,
     point, prelude::*, px, size,
 };
-use slate_core::{PowerMode, StatCardStyle};
+use slate_core::{CardId, PowerMode, StatCardStyle};
 use slate_win32::launch_app_or_uri;
 
 use crate::state::{AppState, WorkerCommand, dismiss_menu, open_suite_menu};
 use crate::theme::{
     CRIT_BATT_PCT, CRIT_BATT_WEAR_PCT, SmoothBarState, TextTooltip, WARN_BATT_PCT,
     WARN_BATT_WEAR_PCT, card_container, format_duration_hm, format_watts_signed, pill_badge,
-    progress_bar,
+    progress_bar, tabular_features,
 };
 
 pub struct BatteryCardView {
@@ -36,7 +36,10 @@ impl BatteryCardView {
     pub fn on_telemetry_tick(&mut self, cx: &mut Context<Self>) {
         let (animate, pct) = {
             let st = self.state.borrow();
-            let animate = st.cfg.ui_animations && !st.visualizer_hidden && st.battery.has_battery;
+            if !st.is_card_visible(CardId::Battery) {
+                return;
+            }
+            let animate = st.cfg.ui_animations && !st.visualizer_hidden;
             (animate, f32::from(st.battery.percent.unwrap_or(0)))
         };
         let started = self.bars.set_target("batt", pct, animate, Instant::now());
@@ -146,15 +149,19 @@ fn battery_badge_icon(
 
 impl Render for BatteryCardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (colors, scale, modern, batt) = {
+        let (colors, scale, text_scale, tabular, modern, batt) = {
             let st = self.state.borrow();
             (
                 st.colors(),
                 st.ui_scale(),
+                st.text_scale(),
+                st.cfg.tabular_numbers,
                 st.cfg.stat_card_style == StatCardStyle::Modern,
                 st.battery.clone(),
             )
         };
+        let t_scale = scale * text_scale;
+        let lh_scale = scale * text_scale.clamp(0.90, 1.15);
 
         let (power_str, life_label, life_value) =
             describe_battery(batt.percent, batt.on_ac, batt.charging, batt.remaining_secs);
@@ -248,7 +255,7 @@ impl Render for BatteryCardView {
                             .child(
                                 div()
                                     .id("batt-title")
-                                    .text_size(px(11.4 * scale))
+                                    .text_size(px(11.4 * t_scale))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(colors.primary)
                                     .cursor_pointer()
@@ -297,18 +304,24 @@ impl Render for BatteryCardView {
                                         .gap(px(6.0 * scale))
                                         .child(
                                             div()
-                                                .text_size(px(18.0 * scale))
-                                                .line_height(px(20.0 * scale))
+                                                .text_size(px(18.0 * t_scale))
+                                                .line_height(px(20.0 * lh_scale))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(pct_color)
+                                                .when(tabular, |d| {
+                                                    d.font_features(tabular_features())
+                                                })
                                                 .child(pct_str.clone()),
                                         )
                                         .when_some(watts.clone(), |d, w| {
                                             d.child(
                                                 div()
-                                                    .text_size(px(11.2 * scale))
+                                                    .text_size(px(11.2 * t_scale))
                                                     .text_color(colors.muted)
                                                     .pb(px(1.5 * scale))
+                                                    .when(tabular, |d2| {
+                                                        d2.font_features(tabular_features())
+                                                    })
                                                     .child(w),
                                             )
                                         }),
@@ -345,7 +358,7 @@ impl Render for BatteryCardView {
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .text_size(px(10.8 * scale))
+                                .text_size(px(10.8 * t_scale))
                                 .child(
                                     div()
                                         .text_color(colors.secondary)
@@ -356,6 +369,7 @@ impl Render for BatteryCardView {
                                     div()
                                         .text_color(pct_color)
                                         .font_weight(FontWeight::BOLD)
+                                        .when(tabular, |d| d.font_features(tabular_features()))
                                         .child(classic_pct),
                                 ),
                         )
@@ -429,8 +443,8 @@ impl Render for BatteryCardView {
                             .items_center()
                             .justify_between()
                             .gap(px(4.0 * scale))
-                            .text_size(px(11.3 * scale))
-                            .line_height(px(14.5 * scale))
+                            .text_size(px(11.3 * t_scale))
+                            .line_height(px(14.0 * lh_scale))
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -444,9 +458,10 @@ impl Render for BatteryCardView {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .text_size(px(11.0 * scale))
+                                    .text_size(px(11.0 * t_scale))
                                     .text_color(colors.text)
                                     .font_weight(FontWeight::BOLD)
+                                    .when(tabular, |d| d.font_features(tabular_features()))
                                     .child(if modern {
                                         format!("{power_str} \u{00B7} {life_value}")
                                     } else {
@@ -464,8 +479,8 @@ impl Render for BatteryCardView {
                             .items_center()
                             .justify_between()
                             .gap(px(4.0 * scale))
-                            .text_size(px(11.3 * scale))
-                            .line_height(px(14.5 * scale))
+                            .text_size(px(11.3 * t_scale))
+                            .line_height(px(14.0 * lh_scale))
                             .tooltip(TextTooltip::factory(health_tip, colors))
                             .child(
                                 div()
@@ -485,10 +500,11 @@ impl Render for BatteryCardView {
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_size(px(if modern { 11.4 } else { 10.8 } * scale))
+                                            .text_size(px(if modern { 11.4 } else { 10.8 } * t_scale))
                                             .text_color(health_color)
                                             .font_weight(FontWeight::BOLD)
                                             .whitespace_nowrap()
+                                            .when(tabular, |d| d.font_features(tabular_features()))
                                             .child(if !modern && !health_sub.is_empty() {
                                                 format!("{health_primary} ({health_sub})")
                                             } else {
@@ -502,8 +518,11 @@ impl Render for BatteryCardView {
                                                 .overflow_hidden()
                                                 .whitespace_nowrap()
                                                 .text_ellipsis()
-                                                .text_size(px(10.6 * scale))
+                                                .text_size(px(10.6 * t_scale))
                                                 .text_color(colors.muted)
+                                                .when(tabular, |d2| {
+                                                    d2.font_features(tabular_features())
+                                                })
                                                 .child(health_sub),
                                         )
                                     }),

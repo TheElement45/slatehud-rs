@@ -19,7 +19,7 @@ use crate::state::{
 use crate::text_input::{InlineTextInput, TextInputOptions};
 use crate::theme::{
     SmoothBarState, TextTooltip, card_container, dual_sparkline, format_rate_bps,
-    format_usage_bytes, pill_badge, progress_bar,
+    format_usage_bytes, pill_badge, progress_bar, tabular_features,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +133,9 @@ impl NetworkCardView {
     pub fn on_telemetry_tick(&mut self, cx: &mut Context<Self>) {
         let (animate, up_pct, down_pct) = {
             let st = self.state.borrow();
+            if !st.is_card_visible(CardId::Network) {
+                return;
+            }
             let animate = st.cfg.ui_animations && !st.visualizer_hidden;
             let up = ((st.network.up_rate_bps / st.net_up_peak.max(1.0)) * 100.0)
                 .clamp(0.0, 100.0) as f32;
@@ -280,6 +283,9 @@ impl Render for NetworkCardView {
         let (
             colors,
             scale,
+            text_scale,
+            tabular,
+            privacy,
             modern,
             binary,
             net_history,
@@ -300,6 +306,9 @@ impl Render for NetworkCardView {
             (
                 st.colors(),
                 st.ui_scale(),
+                st.text_scale(),
+                st.cfg.tabular_numbers,
+                st.cfg.privacy_mode,
                 st.cfg.stat_card_style == StatCardStyle::Modern,
                 st.cfg.disk_binary_units,
                 st.cfg.net_history,
@@ -317,6 +326,8 @@ impl Render for NetworkCardView {
                 st.dns_status_note.clone(),
             )
         };
+        let t_scale = scale * text_scale;
+        let lh_scale = scale * text_scale.clamp(0.90, 1.15);
 
         let up_pct = ((net.up_rate_bps / up_peak) * 100.0).clamp(0.0, 100.0) as f32;
         let down_pct = ((net.down_rate_bps / down_peak) * 100.0).clamp(0.0, 100.0) as f32;
@@ -332,9 +343,15 @@ impl Render for NetworkCardView {
             format_rate_bps(up_peak, binary)
         );
 
-        // WAN IPv4 masked `•••.•••.•••.<last_octet>`; hover unmasks live.
-        let wan_v4_full = net.wan.ipv4.clone().unwrap_or_default();
-        let wan_v4_display = if wan_v4_full.is_empty() {
+        // WAN IPv4 masked `•••.•••.•••.<last_octet>`; hover unmasks live (unless Privacy Mode is on).
+        let wan_v4_full = if privacy {
+            String::new()
+        } else {
+            net.wan.ipv4.clone().unwrap_or_default()
+        };
+        let wan_v4_display = if privacy {
+            "\u{2022}\u{2022}\u{2022}.\u{2022}\u{2022}\u{2022}.\u{2022}\u{2022}\u{2022}.\u{2022}\u{2022}\u{2022}".to_string()
+        } else if wan_v4_full.is_empty() {
             "Checking...".to_string()
         } else if self.wan_hovered {
             wan_v4_full.clone()
@@ -343,7 +360,7 @@ impl Render for NetworkCardView {
         };
         let wan_v4_color = if self.flash_target == Some(CopyTarget::WanV4) {
             colors.accent
-        } else if wan_v4_full.is_empty() {
+        } else if privacy || wan_v4_full.is_empty() {
             colors.muted
         } else {
             colors.text
@@ -354,27 +371,38 @@ impl Render for NetworkCardView {
         } else {
             net.adapter_alias.clone()
         };
-        let lan_v4_full = net.lan_ipv4.clone().unwrap_or_default();
-        let lan_v4_display = if lan_v4_full.is_empty() {
+        let lan_v4_full = if privacy {
+            String::new()
+        } else {
+            net.lan_ipv4.clone().unwrap_or_default()
+        };
+        let lan_v4_display = if privacy {
+            "\u{2022}\u{2022}\u{2022}.\u{2022}\u{2022}\u{2022}.\u{2022}\u{2022}\u{2022}.\u{2022}\u{2022}\u{2022}".to_string()
+        } else if lan_v4_full.is_empty() {
             "N/A".to_string()
         } else {
             lan_v4_full.clone()
         };
         let lan_v4_color = if self.flash_target == Some(CopyTarget::LanV4) {
             colors.accent
-        } else if lan_v4_full.is_empty() {
+        } else if privacy || lan_v4_full.is_empty() {
             colors.muted
         } else {
             colors.text
         };
 
-        let ipv6_copy_val = net
-            .wan
-            .ipv6
-            .clone()
-            .or_else(|| net.lan_ipv6.clone())
-            .unwrap_or_default();
-        let ipv6_state = if net.wan.ipv6.is_some() {
+        let ipv6_copy_val = if privacy {
+            String::new()
+        } else {
+            net.wan
+                .ipv6
+                .clone()
+                .or_else(|| net.lan_ipv6.clone())
+                .unwrap_or_default()
+        };
+        let ipv6_state = if privacy {
+            "Hidden"
+        } else if net.wan.ipv6.is_some() {
             "Available"
         } else if net.lan_ipv6.is_some() {
             "LAN only"
@@ -383,18 +411,22 @@ impl Render for NetworkCardView {
         };
         let ipv6_color = if self.flash_target == Some(CopyTarget::Ipv6) {
             colors.accent
-        } else if ipv6_copy_val.is_empty() {
+        } else if privacy || ipv6_copy_val.is_empty() {
             colors.muted
         } else {
             colors.text
         };
 
-        let dns_label = if let Some(ref vpn) = net.vpn_label {
+        let dns_label = if privacy {
+            "DNS".to_string()
+        } else if let Some(ref vpn) = net.vpn_label {
             format!("DNS ({vpn})")
         } else {
             "DNS".to_string()
         };
-        let dns_text = if let Some(ref note) = dns_note {
+        let dns_text = if privacy {
+            "Hidden (Privacy Mode)".to_string()
+        } else if let Some(ref note) = dns_note {
             note.clone()
         } else if !net.dns.friendly_label.is_empty() {
             if net.dns.mode == slate_core::DnsMode::Dhcp {
@@ -407,7 +439,9 @@ impl Render for NetworkCardView {
         } else {
             "Checking...".to_string()
         };
-        let dns_tip = if net.dns.servers.is_empty() {
+        let dns_tip = if privacy {
+            "Hidden (Privacy Mode)".to_string()
+        } else if net.dns.servers.is_empty() {
             format!(
                 "Active DNS: none\nMode: {}\nClick to switch DNS server",
                 net.dns.mode.as_str()
@@ -430,6 +464,35 @@ impl Render for NetworkCardView {
                 net.dns.servers.join(", "),
                 net.dns.mode.as_str()
             )
+        };
+        let wan_tip = if privacy {
+            "Hidden (Privacy Mode)".to_string()
+        } else {
+            format!(
+                "Hover to reveal | Click: refresh | Middle-click: copy\nLast IPv4 lookup: {last_v4_at}"
+            )
+        };
+        let lan_tip = if privacy {
+            "Hidden (Privacy Mode)".to_string()
+        } else {
+            format!("Adapter: {adapter_name}\nLAN IP: {lan_v4_display}\nMiddle-click: copy")
+        };
+        let ipv6_tip = if privacy {
+            "Hidden (Privacy Mode)".to_string()
+        } else {
+            format!(
+                "{}\nClick: refresh | Middle-click: copy\nLast IPv6 lookup: {last_v6_at}",
+                if ipv6_copy_val.is_empty() {
+                    "No IPv6 address"
+                } else {
+                    &ipv6_copy_val
+                }
+            )
+        };
+        let lan_row_label = if privacy {
+            "LAN IP".to_string()
+        } else {
+            format!("LAN ({adapter_name})")
         };
 
         let sess_total = usage.session_net_rx.saturating_add(usage.session_net_tx);
@@ -490,8 +553,8 @@ impl Render for NetworkCardView {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .text_size(px(10.6 * scale))
-                            .line_height(px(13.5 * scale))
+                            .text_size(px(10.6 * t_scale))
+                            .line_height(px(13.0 * lh_scale))
                             .child(
                                 div()
                                     .text_color(colors.secondary)
@@ -501,9 +564,10 @@ impl Render for NetworkCardView {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(px(11.5 * scale))
+                                    .text_size(px(11.5 * t_scale))
                                     .text_color(colors.text)
                                     .font_weight(FontWeight::BOLD)
+                                    .when(tabular, |d| d.font_features(tabular_features()))
                                     .child(up_str),
                             ),
                     )
@@ -542,8 +606,8 @@ impl Render for NetworkCardView {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .text_size(px(10.6 * scale))
-                            .line_height(px(13.5 * scale))
+                            .text_size(px(10.6 * t_scale))
+                            .line_height(px(13.0 * lh_scale))
                             .child(
                                 div()
                                     .text_color(colors.secondary)
@@ -553,9 +617,10 @@ impl Render for NetworkCardView {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(px(11.5 * scale))
+                                    .text_size(px(11.5 * t_scale))
                                     .text_color(colors.text)
                                     .font_weight(FontWeight::BOLD)
+                                    .when(tabular, |d| d.font_features(tabular_features()))
                                     .child(down_str),
                             ),
                     )
@@ -581,8 +646,8 @@ impl Render for NetworkCardView {
             .when(modern, |d| {
                 d.child(
                     div()
-                        .text_size(px(10.4 * scale))
-                        .line_height(px(12.5 * scale))
+                        .text_size(px(10.4 * t_scale))
+                        .line_height(px(12.0 * lh_scale))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(colors.muted)
                         .child("Connection"),
@@ -594,20 +659,16 @@ impl Render for NetworkCardView {
                     .id("net-wan-row")
                     .w_full()
                     .min_w_0()
-                    .h(px(14.5 * scale))
+                    .min_h(px(14.5 * scale))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap(px(4.0 * scale))
-                    .text_size(px(11.3 * scale))
+                    .text_size(px(11.3 * t_scale))
+                    .line_height(px(13.5 * lh_scale))
                     .cursor_pointer()
-                    .tooltip(TextTooltip::factory(
-                        format!(
-                            "Hover to reveal | Click: refresh | Middle-click: copy\nLast IPv4 lookup: {last_v4_at}"
-                        ),
-                        colors,
-                    ))
+                    .tooltip(TextTooltip::factory(wan_tip, colors))
                     .on_hover(cx.listener(|this, hovered, _, cx| {
                         if this.wan_hovered != *hovered {
                             this.wan_hovered = *hovered;
@@ -640,6 +701,7 @@ impl Render for NetworkCardView {
                             .text_ellipsis()
                             .text_color(wan_v4_color)
                             .font_weight(FontWeight::BOLD)
+                            .when(tabular, |d| d.font_features(tabular_features()))
                             .child(wan_v4_display),
                     ),
             )
@@ -649,18 +711,16 @@ impl Render for NetworkCardView {
                     .id("net-lan-row")
                     .w_full()
                     .min_w_0()
-                    .h(px(14.5 * scale))
+                    .min_h(px(14.5 * scale))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap(px(4.0 * scale))
-                    .text_size(px(11.3 * scale))
+                    .text_size(px(11.3 * t_scale))
+                    .line_height(px(13.5 * lh_scale))
                     .cursor_pointer()
-                    .tooltip(TextTooltip::factory(
-                        format!("Adapter: {adapter_name}\nLAN IP: {lan_v4_display}\nMiddle-click: copy"),
-                        colors,
-                    ))
+                    .tooltip(TextTooltip::factory(lan_tip, colors))
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |this, _, _, cx| {
@@ -677,13 +737,14 @@ impl Render for NetworkCardView {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(format!("LAN ({adapter_name})")),
+                            .child(lan_row_label),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
                             .text_color(lan_v4_color)
                             .font_weight(FontWeight::BOLD)
+                            .when(tabular, |d| d.font_features(tabular_features()))
                             .child(lan_v4_display),
                     ),
             )
@@ -693,25 +754,16 @@ impl Render for NetworkCardView {
                     .id("net-ipv6-row")
                     .w_full()
                     .min_w_0()
-                    .h(px(14.5 * scale))
+                    .min_h(px(14.5 * scale))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap(px(4.0 * scale))
-                    .text_size(px(11.3 * scale))
+                    .text_size(px(11.3 * t_scale))
+                    .line_height(px(13.5 * lh_scale))
                     .cursor_pointer()
-                    .tooltip(TextTooltip::factory(
-                        format!(
-                            "{}\nClick: refresh | Middle-click: copy\nLast IPv6 lookup: {last_v6_at}",
-                            if ipv6_copy_val.is_empty() {
-                                "No IPv6 address"
-                            } else {
-                                &ipv6_copy_val
-                            }
-                        ),
-                        colors,
-                    ))
+                    .tooltip(TextTooltip::factory(ipv6_tip, colors))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         cx.stop_propagation();
                         let _ = st_refresh_v6.borrow_mut().request_manual_wan_refresh();
@@ -744,13 +796,14 @@ impl Render for NetworkCardView {
                     .id("net-dns-row")
                     .w_full()
                     .min_w_0()
-                    .h(px(14.5 * scale))
+                    .min_h(px(14.5 * scale))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap(px(4.0 * scale))
-                    .text_size(px(11.3 * scale))
+                    .text_size(px(11.3 * t_scale))
+                    .line_height(px(13.5 * lh_scale))
                     .cursor_pointer()
                     .tooltip(TextTooltip::factory(dns_tip, colors))
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -767,7 +820,7 @@ impl Render for NetworkCardView {
                     .child(
                         div()
                             .min_w_0()
-                            .text_color(colors.text)
+                            .text_color(if privacy { colors.muted } else { colors.text })
                             .font_weight(FontWeight::BOLD)
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -787,13 +840,14 @@ impl Render for NetworkCardView {
                         .id("net-ping-row")
                         .w_full()
                         .min_w_0()
-                        .h(px(15.0 * scale))
+                        .min_h(px(15.0 * scale))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap(px(4.0 * scale))
-                        .text_size(px(11.3 * scale))
+                        .text_size(px(11.3 * t_scale))
+                        .line_height(px(13.5 * lh_scale))
                         .cursor_pointer()
                         .tooltip(TextTooltip::factory(
                             format!("Latency to {ping_host}\nClick to cycle target"),
@@ -817,6 +871,7 @@ impl Render for NetworkCardView {
                             div()
                                 .text_color(ping_color)
                                 .font_weight(FontWeight::BOLD)
+                                .when(tabular, |d| d.font_features(tabular_features()))
                                 .child(ping_text),
                         ),
                 )
@@ -841,7 +896,7 @@ impl Render for NetworkCardView {
                     .child(
                         div()
                             .id("net-title")
-                            .text_size(px(11.4 * scale))
+                            .text_size(px(11.4 * t_scale))
                             .font_weight(FontWeight::BOLD)
                             .text_color(colors.primary)
                             .cursor_pointer()
@@ -903,6 +958,7 @@ impl Render for NetworkCardView {
             .when(self.custom_dns_open, |d| {
                 self.dns_input.update(cx, |inp, _| {
                     inp.set_theme(colors, scale);
+                    inp.set_text_scale(text_scale);
                 });
                 let view_weak = cx.entity().downgrade();
                 d.child(
@@ -958,8 +1014,8 @@ impl Render for NetworkCardView {
                             .items_center()
                             .justify_between()
                             .gap(px(4.0 * scale))
-                            .text_size(px(10.6 * scale))
-                            .line_height(px(14.0 * scale))
+                            .text_size(px(10.6 * t_scale))
+                            .line_height(px(13.5 * lh_scale))
                             .cursor_pointer()
                             .tooltip(TextTooltip::factory(data_tip, colors))
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -981,7 +1037,7 @@ impl Render for NetworkCardView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.0 * scale))
+                                            .text_size(px(10.0 * t_scale))
                                             .text_color(colors.muted)
                                             .child("S/D"),
                                     ),
@@ -997,10 +1053,11 @@ impl Render for NetworkCardView {
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_size(px(if modern { 11.0 } else { 10.5 } * scale))
+                                            .text_size(px(if modern { 11.0 } else { 10.5 } * t_scale))
                                             .text_color(colors.text)
                                             .font_weight(FontWeight::BOLD)
                                             .whitespace_nowrap()
+                                            .when(tabular, |d| d.font_features(tabular_features()))
                                             .child(if modern {
                                                 sess_str
                                             } else {
@@ -1014,8 +1071,11 @@ impl Render for NetworkCardView {
                                                 .overflow_hidden()
                                                 .whitespace_nowrap()
                                                 .text_ellipsis()
-                                                .text_size(px(10.5 * scale))
+                                                .text_size(px(10.5 * t_scale))
                                                 .text_color(colors.muted)
+                                                .when(tabular, |d2| {
+                                                    d2.font_features(tabular_features())
+                                                })
                                                 .child(format!("/ {day_str}")),
                                         )
                                     }),
@@ -1030,8 +1090,8 @@ impl Render for NetworkCardView {
                                 .gap(px(2.0 * scale))
                                 .child(
                                     div()
-                                        .text_size(px(10.0 * scale))
-                                        .line_height(px(12.5 * scale))
+                                        .text_size(px(10.0 * t_scale))
+                                        .line_height(px(12.5 * lh_scale))
                                         .text_color(colors.secondary)
                                         .child("Recent traffic (down / up)"),
                                 )

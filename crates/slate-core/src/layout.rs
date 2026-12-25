@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::config::{LayoutPlacement, StatCardStyle, UiScale};
+use crate::config::{Config, LayoutPlacement, StatCardStyle, UiScale};
 use crate::display::{FullscreenReason, FullscreenState, MonitorInfo, MonitorKind, PixelRect};
 
 // Exact logical card dimensions (no 16/24 BlurTightFrame padding).
@@ -490,6 +490,80 @@ pub fn fit_scale(
     scale.min(fitted.max(MIN_UI_SCALE))
 }
 
+/// Per-card visibility flags driving layout reflow in `plan_layout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardVisibility {
+    pub now_playing: bool,
+    pub visualizer: bool,
+    pub apps: bool,
+    pub disks: bool,
+    pub network: bool,
+    pub system: bool,
+    pub battery: bool,
+    pub games: bool,
+    pub notes: bool,
+}
+
+impl Default for CardVisibility {
+    fn default() -> Self {
+        Self {
+            now_playing: true,
+            visualizer: true,
+            apps: true,
+            disks: true,
+            network: true,
+            system: true,
+            battery: true,
+            games: true,
+            notes: true,
+        }
+    }
+}
+
+impl CardVisibility {
+    pub fn from_config(cfg: &Config, has_battery: bool, vis_effective_visible: bool) -> Self {
+        Self {
+            now_playing: cfg.show_now_playing,
+            visualizer: vis_effective_visible,
+            apps: cfg.show_apps,
+            disks: cfg.show_disks,
+            network: cfg.show_network,
+            system: cfg.show_system,
+            battery: cfg.show_battery && has_battery,
+            games: cfg.show_games,
+            notes: cfg.show_notes,
+        }
+    }
+
+    pub const fn get(self, id: CardId) -> bool {
+        match id {
+            CardId::NowPlaying => self.now_playing,
+            CardId::Visualizer => self.visualizer,
+            CardId::Apps => self.apps,
+            CardId::Disks => self.disks,
+            CardId::Network => self.network,
+            CardId::System => self.system,
+            CardId::Battery => self.battery,
+            CardId::Games => self.games,
+            CardId::Notes => self.notes,
+        }
+    }
+
+    pub fn set(&mut self, id: CardId, visible: bool) {
+        match id {
+            CardId::NowPlaying => self.now_playing = visible,
+            CardId::Visualizer => self.visualizer = visible,
+            CardId::Apps => self.apps = visible,
+            CardId::Disks => self.disks = visible,
+            CardId::Network => self.network = visible,
+            CardId::System => self.system = visible,
+            CardId::Battery => self.battery = visible,
+            CardId::Games => self.games = visible,
+            CardId::Notes => self.notes = visible,
+        }
+    }
+}
+
 /// Inputs to `plan_layout`.
 #[derive(Debug, Clone)]
 pub struct LayoutInput {
@@ -505,6 +579,7 @@ pub struct LayoutInput {
     pub disk_count: usize,
     pub stat_card_style: StatCardStyle,
     pub media_height_override: Option<f32>,
+    pub card_visibility: CardVisibility,
 }
 
 impl Default for LayoutInput {
@@ -522,6 +597,7 @@ impl Default for LayoutInput {
             disk_count: 3,
             stat_card_style: StatCardStyle::Modern,
             media_height_override: None,
+            card_visibility: CardVisibility::default(),
         }
     }
 }
@@ -586,6 +662,8 @@ pub fn card_base_height(id: CardId, input: &LayoutInput) -> f32 {
 }
 
 /// Computes exact logical rects for all 9 cards with zero frame-offset hacks.
+/// Hidden cards (per `input.card_visibility`) are reflowed cleanly out of the layout so
+/// adjacent cards close gaps without leaving holes.
 pub fn plan_layout(input: &LayoutInput) -> LayoutPlan {
     let scale = fit_scale(
         input.work_width_logical,
@@ -594,34 +672,95 @@ pub fn plan_layout(input: &LayoutInput) -> LayoutPlan {
         input.laptop_scale,
         input.is_laptop,
     );
+    let vis = input.card_visibility;
     let margin = CARD_GAP * scale;
     let gap = CARD_GAP * scale;
     let right = input.work_width_logical - margin;
     let games_w = WIDE_CARD_W * scale;
-    let shelf_right = right - games_w - gap;
+    let stat_w = STAT_CARD_W * scale;
+    let wide_w = WIDE_CARD_W * scale;
+
+    let show_np = vis.now_playing;
+    let show_vis = vis.visualizer;
+    let show_apps = vis.apps;
+    let show_disks = vis.disks;
+    let show_net = vis.network;
+    let show_sys = vis.system;
+    let show_batt = vis.battery;
+    let show_games = vis.games;
+    let show_notes = vis.notes;
 
     let media_h = card_base_height(CardId::NowPlaying, input);
     let vis_h = VISUALIZER_CARD_H;
-    let media_cluster_h = media_h + CARD_GAP + vis_h;
+    let media_cluster_h = if show_np && show_vis {
+        media_h + CARD_GAP + vis_h
+    } else if show_np {
+        media_h
+    } else if show_vis {
+        vis_h
+    } else {
+        0.0
+    };
     let disks_h = card_base_height(CardId::Disks, input);
     let net_h = card_base_height(CardId::Network, input);
     let sys_h = card_base_height(CardId::System, input);
     let batt_h = BATTERY_CARD_H;
-    let sys_cluster_h = sys_h + CARD_GAP + batt_h;
+    let sys_cluster_h = if show_sys && show_batt {
+        sys_h + CARD_GAP + batt_h
+    } else if show_sys {
+        sys_h
+    } else if show_batt {
+        batt_h
+    } else {
+        0.0
+    };
     let notes_h = card_base_height(CardId::Notes, input);
     let work_bottom = input.work_height_logical;
     let apps_min_h = MIN_APPS_CARD_H * scale;
     let games_min_h = MIN_GAMES_CARD_H * scale;
     let notes_h_scaled = notes_h * scale;
 
-    let row_cards: [(CardId, f32, f32); 4] = [
-        (CardId::NowPlaying, WIDE_CARD_W, media_cluster_h),
-        (CardId::Disks, STAT_CARD_W, disks_h),
-        (CardId::Network, STAT_CARD_W, net_h),
-        (CardId::System, STAT_CARD_W, sys_cluster_h),
-    ];
+    let left_col_present = show_np || show_vis || show_apps;
+    let right_col_w = if show_games {
+        games_w
+    } else if show_notes {
+        stat_w
+    } else {
+        0.0
+    };
+    let shelf_right = if right_col_w > 0.0 {
+        right - right_col_w - gap
+    } else {
+        right
+    };
 
-    let mut total = games_w + gap;
+    #[derive(Clone, Copy)]
+    enum RowCluster {
+        Left,
+        Disks,
+        Network,
+        System,
+    }
+
+    let mut row_cards: Vec<(RowCluster, f32, f32)> = Vec::with_capacity(4);
+    if show_np || show_vis {
+        row_cards.push((RowCluster::Left, WIDE_CARD_W, media_cluster_h));
+    }
+    if show_disks {
+        row_cards.push((RowCluster::Disks, STAT_CARD_W, disks_h));
+    }
+    if show_net {
+        row_cards.push((RowCluster::Network, STAT_CARD_W, net_h));
+    }
+    if show_sys || show_batt {
+        row_cards.push((RowCluster::System, STAT_CARD_W, sys_cluster_h));
+    }
+
+    let mut total = if right_col_w > 0.0 {
+        right_col_w + if !row_cards.is_empty() { gap } else { 0.0 }
+    } else {
+        0.0
+    };
     for (idx, (_, cw, _)) in row_cards.iter().enumerate() {
         total += cw * scale + if idx > 0 { gap } else { 0.0 };
     }
@@ -632,17 +771,46 @@ pub fn plan_layout(input: &LayoutInput) -> LayoutPlan {
     let games_y = margin;
     pos.insert(CardId::Games, (games_x, games_y));
 
+    let notes_x = right - stat_w;
+    let (games_h_scaled, notes_y) = if show_games && show_notes {
+        let games_target_h = RESERVED_GAMES_CARD_H * scale;
+        let max_games_h_above_notes = (work_bottom - margin) - notes_h_scaled - gap - games_y;
+        let gh = games_target_h.min(max_games_h_above_notes.max(games_min_h));
+        (gh, games_y + gh + gap)
+    } else if show_games {
+        let games_target_h = RESERVED_GAMES_CARD_H * scale;
+        let max_games_h = (work_bottom - margin) - games_y;
+        let gh = games_target_h.min(max_games_h.max(games_min_h));
+        (gh, games_y + gh + gap)
+    } else {
+        // Games hidden -> Notes docks cleanly at top-right.
+        (RESERVED_GAMES_CARD_H * scale, margin)
+    };
+    pos.insert(CardId::Notes, (notes_x, notes_y));
+
+    let mut left_anchor = (margin, margin);
+    let mut sys_anchor = (margin, margin);
+
     let mut x = if wrap { margin } else { right - total };
     let mut y = margin;
     let mut row_height = 0.0f32;
-    for (id, cw, ch) in row_cards {
+    for (cluster, cw, ch) in &row_cards {
         let scaled_w = cw * scale;
         if x + scaled_w > shelf_right + 0.5 && x > margin + 1.0 {
             x = margin;
             y += row_height + gap;
             row_height = 0.0;
         }
-        pos.insert(id, (x, y));
+        match cluster {
+            RowCluster::Left => left_anchor = (x, y),
+            RowCluster::Disks => {
+                pos.insert(CardId::Disks, (x, y));
+            }
+            RowCluster::Network => {
+                pos.insert(CardId::Network, (x, y));
+            }
+            RowCluster::System => sys_anchor = (x, y),
+        }
         row_height = row_height.max(ch * scale);
         x += scaled_w + gap;
     }
@@ -650,53 +818,94 @@ pub fn plan_layout(input: &LayoutInput) -> LayoutPlan {
     if !wrap {
         let spare = (input.work_width_logical - total - 2.0 * margin).max(0.0);
         let media_x = margin + (ICON_RAIL_W * scale).min(spare);
-        pos.insert(CardId::NowPlaying, (media_x, margin));
+        left_anchor = (media_x, margin);
 
-        let cluster_w = (STAT_CARD_W * 3.0 + CARD_GAP * 2.0) * scale;
-        let corridor_left = media_x + WIDE_CARD_W * scale;
-        let cluster_x = corridor_left + (games_x - corridor_left - cluster_w) * 0.5;
-        for (i, id) in [CardId::Disks, CardId::Network, CardId::System]
-            .into_iter()
-            .enumerate()
-        {
-            let cx = cluster_x + i as f32 * (STAT_CARD_W + CARD_GAP) * scale;
-            pos.insert(id, (cx, margin));
+        // Re-center visible stat cards within the corridor between left and right columns.
+        let mut stat_cols: Vec<RowCluster> = Vec::with_capacity(3);
+        if show_disks {
+            stat_cols.push(RowCluster::Disks);
+        }
+        if show_net {
+            stat_cols.push(RowCluster::Network);
+        }
+        if show_sys || show_batt {
+            stat_cols.push(RowCluster::System);
+        }
+
+        if !stat_cols.is_empty() {
+            let k = stat_cols.len() as f32;
+            let cluster_w = (k * STAT_CARD_W + (k - 1.0) * CARD_GAP) * scale;
+            let corridor_left = if left_col_present {
+                media_x + wide_w
+            } else {
+                margin
+            };
+            let corridor_right = if show_games {
+                games_x
+            } else if show_notes {
+                notes_x
+            } else {
+                right
+            };
+            let min_offset = if left_col_present { gap } else { 0.0 };
+            let cluster_x =
+                corridor_left + ((corridor_right - corridor_left - cluster_w) * 0.5).max(min_offset);
+            for (i, col) in stat_cols.into_iter().enumerate() {
+                let cx = cluster_x + i as f32 * (STAT_CARD_W + CARD_GAP) * scale;
+                match col {
+                    RowCluster::Disks => {
+                        pos.insert(CardId::Disks, (cx, margin));
+                    }
+                    RowCluster::Network => {
+                        pos.insert(CardId::Network, (cx, margin));
+                    }
+                    RowCluster::System => sys_anchor = (cx, margin),
+                    RowCluster::Left => {}
+                }
+            }
         }
     }
 
-    let (media_x, media_y) = pos[&CardId::NowPlaying];
-    let (sys_x, sys_y) = pos[&CardId::System];
-
-    let vis_y = media_y + (media_h + CARD_GAP) * scale;
-    pos.insert(CardId::Visualizer, (media_x, vis_y));
-
-    let mut apps_y = vis_y + (vis_h + CARD_GAP) * scale;
-    if wrap {
+    // Stack left column (NowPlaying -> Visualizer -> Apps) closing any hidden gap.
+    let (media_x, media_y) = left_anchor;
+    let mut left_cur_y = media_y;
+    pos.insert(CardId::NowPlaying, (media_x, left_cur_y));
+    if show_np {
+        left_cur_y += (media_h + CARD_GAP) * scale;
+    }
+    pos.insert(CardId::Visualizer, (media_x, left_cur_y));
+    if show_vis {
+        left_cur_y += (vis_h + CARD_GAP) * scale;
+    }
+    let mut apps_y = left_cur_y;
+    if wrap && !row_cards.is_empty() {
         apps_y = apps_y.max(y + row_height + gap);
     }
     let apps_target_h = RESERVED_APPS_CARD_H * scale;
     let apps_h_scaled = apps_target_h.min(((work_bottom - margin) - apps_y).max(apps_min_h));
     pos.insert(CardId::Apps, (media_x, apps_y));
 
-    let batt_y = sys_y + (sys_h + CARD_GAP) * scale;
+    // Stack System -> Battery (if System hidden, Battery docks at top of System's slot).
+    let (sys_x, sys_y) = sys_anchor;
+    pos.insert(CardId::System, (sys_x, sys_y));
+    let batt_y = if show_sys {
+        sys_y + (sys_h + CARD_GAP) * scale
+    } else {
+        sys_y
+    };
     pos.insert(CardId::Battery, (sys_x, batt_y));
 
-    let notes_x = games_x + (WIDE_CARD_W - STAT_CARD_W) * scale;
-    let games_target_h = RESERVED_GAMES_CARD_H * scale;
-    let max_games_h_above_notes = (work_bottom - margin) - notes_h_scaled - gap - games_y;
-    let games_h_scaled = games_target_h.min(max_games_h_above_notes.max(games_min_h));
-    let notes_y = games_y + games_h_scaled + gap;
-    pos.insert(CardId::Notes, (notes_x, notes_y));
+    // Ensure every CardId has an entry even when hidden.
+    pos.entry(CardId::Disks).or_insert((margin, margin));
+    pos.entry(CardId::Network).or_insert((margin, margin));
 
     let mut rects = BTreeMap::new();
     for id in CardId::ALL {
         let (px, py) = pos[&id];
         let w = match id {
-            CardId::NowPlaying | CardId::Visualizer | CardId::Apps | CardId::Games => {
-                WIDE_CARD_W * scale
-            }
+            CardId::NowPlaying | CardId::Visualizer | CardId::Apps | CardId::Games => wide_w,
             CardId::Disks | CardId::Network | CardId::System | CardId::Battery | CardId::Notes => {
-                STAT_CARD_W * scale
+                stat_w
             }
         };
         let h = match id {
@@ -1193,5 +1402,145 @@ mod tests {
                 >= tiny.rect(CardId::Games).bottom() + CARD_GAP * tiny.scale - 1e-3
         );
         assert_no_overlaps(&tiny, "tiny-420");
+    }
+
+    fn assert_no_visible_overlaps(plan: &LayoutPlan, vis: CardVisibility, label: &str) {
+        let visible_cards: Vec<CardId> = CardId::ALL
+            .into_iter()
+            .filter(|id| vis.get(*id))
+            .collect();
+        for (i, &a) in visible_cards.iter().enumerate() {
+            for &b in &visible_cards[i + 1..] {
+                assert!(
+                    !plan.rect(a).intersects(&plan.rect(b)),
+                    "{label} overlap: {a:?} {:?} vs {b:?} {:?}",
+                    plan.rect(a),
+                    plan.rect(b)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_card_visibility_reflows_columns_and_recenters_stats() {
+        let base = plan_layout(&LayoutInput {
+            preferred_scale: UiScale::Compact,
+            ..Default::default()
+        });
+
+        // 1. Hide Visualizer -> APPS shifts up cleanly to sit directly below NowPlaying.
+        let vis_no_vis = CardVisibility {
+            visualizer: false,
+            ..Default::default()
+        };
+        let p_no_vis = plan_layout(&LayoutInput {
+            preferred_scale: UiScale::Compact,
+            card_visibility: vis_no_vis,
+            ..Default::default()
+        });
+        assert!(
+            (p_no_vis.rect(CardId::Apps).y - (p_no_vis.rect(CardId::NowPlaying).bottom() + CARD_GAP))
+                .abs()
+                < 1e-3
+        );
+        assert!(p_no_vis.rect(CardId::Apps).y < base.rect(CardId::Apps).y);
+        assert_no_visible_overlaps(&p_no_vis, vis_no_vis, "no-vis");
+
+        // 2. Hide NowPlaying -> Visualizer shifts up to top-left, APPS follows below it.
+        let vis_no_np = CardVisibility {
+            now_playing: false,
+            ..Default::default()
+        };
+        let p_no_np = plan_layout(&LayoutInput {
+            preferred_scale: UiScale::Compact,
+            card_visibility: vis_no_np,
+            ..Default::default()
+        });
+        assert!((p_no_np.rect(CardId::Visualizer).y - CARD_GAP).abs() < 1e-3);
+        assert!(
+            (p_no_np.rect(CardId::Apps).y - (p_no_np.rect(CardId::Visualizer).bottom() + CARD_GAP))
+                .abs()
+                < 1e-3
+        );
+        assert_no_visible_overlaps(&p_no_np, vis_no_np, "no-np");
+
+        // 3. Hide Games -> NOTES docks cleanly at top-right flush with margin.
+        let vis_no_games = CardVisibility {
+            games: false,
+            ..Default::default()
+        };
+        let p_no_games = plan_layout(&LayoutInput {
+            preferred_scale: UiScale::Compact,
+            card_visibility: vis_no_games,
+            ..Default::default()
+        });
+        assert!((p_no_games.rect(CardId::Notes).y - CARD_GAP).abs() < 1e-3);
+        assert!((p_no_games.rect(CardId::Notes).right() - (1920.0 - CARD_GAP)).abs() < 1e-3);
+        assert_no_visible_overlaps(&p_no_games, vis_no_games, "no-games");
+
+        // 4. Hide Network -> Disks and System re-center symmetrically in the corridor.
+        let vis_no_net = CardVisibility {
+            network: false,
+            ..Default::default()
+        };
+        let p_no_net = plan_layout(&LayoutInput {
+            preferred_scale: UiScale::Compact,
+            card_visibility: vis_no_net,
+            ..Default::default()
+        });
+        let left_gap = p_no_net.rect(CardId::Disks).x - p_no_net.rect(CardId::NowPlaying).right();
+        let right_gap = p_no_net.rect(CardId::Games).x - p_no_net.rect(CardId::System).right();
+        assert!((left_gap - right_gap).abs() < 1e-2, "left={left_gap} right={right_gap}");
+        assert_no_visible_overlaps(&p_no_net, vis_no_net, "no-net");
+
+        // 5. Hide System -> Battery docks cleanly at the top of the System slot.
+        let vis_no_sys = CardVisibility {
+            system: false,
+            ..Default::default()
+        };
+        let p_no_sys = plan_layout(&LayoutInput {
+            preferred_scale: UiScale::Compact,
+            card_visibility: vis_no_sys,
+            ..Default::default()
+        });
+        assert!((p_no_sys.rect(CardId::Battery).y - CARD_GAP).abs() < 1e-3);
+        assert_no_visible_overlaps(&p_no_sys, vis_no_sys, "no-sys");
+
+        // 6. Hide everything except Network -> Network centers across the full screen width.
+        let vis_only_net = CardVisibility {
+            now_playing: false,
+            visualizer: false,
+            apps: false,
+            disks: false,
+            network: true,
+            system: false,
+            battery: false,
+            games: false,
+            notes: false,
+        };
+        let p_only_net = plan_layout(&LayoutInput {
+            preferred_scale: UiScale::Compact,
+            card_visibility: vis_only_net,
+            ..Default::default()
+        });
+        let net_center = p_only_net.rect(CardId::Network).x + STAT_CARD_W * 0.5;
+        assert!((net_center - 960.0).abs() < 1e-2, "net_center={net_center}");
+        assert_no_visible_overlaps(&p_only_net, vis_only_net, "only-net");
+
+        // 7. Wrapped layout with Visualizer and Games hidden still has zero visible overlaps.
+        let vis_wrap = CardVisibility {
+            visualizer: false,
+            games: false,
+            ..Default::default()
+        };
+        let p_wrap = plan_layout(&LayoutInput {
+            work_width_logical: 1200.0,
+            preferred_scale: UiScale::Compact,
+            force_wrap: true,
+            card_visibility: vis_wrap,
+            ..Default::default()
+        });
+        assert!((p_wrap.rect(CardId::Notes).y - CARD_GAP).abs() < 1e-3);
+        assert_no_visible_overlaps(&p_wrap, vis_wrap, "wrap-partial");
     }
 }

@@ -47,6 +47,7 @@ pub struct InlineTextInput {
     options: TextInputOptions,
     colors: ThemeColors,
     scale: f32,
+    text_scale: f32,
     is_focused: bool,
     pending_focus: bool,
     focus_handle: FocusHandle,
@@ -75,6 +76,7 @@ impl InlineTextInput {
             options,
             colors,
             scale,
+            text_scale: 1.0,
             is_focused: false,
             pending_focus: false,
             focus_handle: cx.focus_handle(),
@@ -106,6 +108,10 @@ impl InlineTextInput {
     pub fn set_theme(&mut self, colors: ThemeColors, scale: f32) {
         self.colors = colors;
         self.scale = scale;
+    }
+
+    pub fn set_text_scale(&mut self, text_scale: f32) {
+        self.text_scale = text_scale.clamp(0.90, 1.20);
     }
 
     pub fn set_text(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
@@ -432,6 +438,7 @@ impl Render for InlineTextInput {
         let focused = self.is_focused && self.focus_handle.is_focused(window);
         let colors = self.colors;
         let scale = self.scale;
+        let font_scale = scale * self.text_scale.clamp(0.90, 1.15);
         let opts = self.options;
         let cur = clamp_char_boundary(&self.text, self.cursor);
         let sel = if focused {
@@ -442,8 +449,20 @@ impl Render for InlineTextInput {
 
         let border_color = if focused {
             colors.accent
+        } else if colors.is_light {
+            colors.card_stroke
         } else {
             colors.divider
+        };
+        let input_bg = if colors.is_light {
+            with_alpha(colors.input_fill, 0.94)
+        } else {
+            with_alpha(colors.input_fill, 0.92)
+        };
+        let sel_bg = if colors.is_light {
+            with_alpha(colors.accent, 0.22)
+        } else {
+            with_alpha(colors.accent, 0.35)
         };
 
         let text_content = if self.text.is_empty() && !focused {
@@ -470,7 +489,7 @@ impl Render for InlineTextInput {
                 .child(before)
                 .child(
                     div()
-                        .bg(with_alpha(colors.accent, 0.35))
+                        .bg(sel_bg)
                         .text_color(colors.primary)
                         .child(selected),
                 )
@@ -530,11 +549,11 @@ impl Render for InlineTextInput {
             .h(px(opts.height_px * scale))
             .px(px(6.0 * scale))
             .rounded(px(5.0 * scale))
-            .bg(with_alpha(colors.input_fill, 0.92))
+            .bg(input_bg)
             .border_1()
             .border_color(border_color)
             .font_family(FONT_TEXT)
-            .text_size(px(opts.font_px * scale))
+            .text_size(px(opts.font_px * font_scale))
             .text_color(colors.text)
             .flex()
             .flex_row()

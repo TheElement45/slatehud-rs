@@ -203,6 +203,134 @@ pub enum DiskDisplayMode {
     FreeOnly,
 }
 
+/// Secondary/muted text contrast boost level for widget cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondaryContrast {
+    #[default]
+    Standard,
+    High,
+    Max,
+}
+
+impl SecondaryContrast {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::High => "High",
+            Self::Max => "Max",
+        }
+    }
+}
+
+/// Visualizer bar rendering style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualizerStyle {
+    #[default]
+    ClassicBars,
+    PeakCaps,
+    Mirrored,
+    MinimalDots,
+}
+
+impl VisualizerStyle {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClassicBars => "Classic",
+            Self::PeakCaps => "Peak Caps",
+            Self::Mirrored => "Mirrored",
+            Self::MinimalDots => "Dots",
+        }
+    }
+}
+
+/// Visualizer spectrum and peak-cap decay speed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualizerDecay {
+    Fast,
+    #[default]
+    Balanced,
+    Smooth,
+}
+
+impl VisualizerDecay {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "Fast",
+            Self::Balanced => "Balanced",
+            Self::Smooth => "Smooth",
+        }
+    }
+
+    /// Smoothing factor used per FFT hop in `SpectrumAnalyzer`.
+    pub const fn analyzer_decay(self) -> f32 {
+        match self {
+            Self::Fast => 0.38,
+            Self::Balanced => 0.24,
+            Self::Smooth => 0.14,
+        }
+    }
+
+    /// Normalized height/sec falloff rate for floating peak caps.
+    pub const fn peak_fall_per_sec(self) -> f32 {
+        match self {
+            Self::Fast => 1.35,
+            Self::Balanced => 0.72,
+            Self::Smooth => 0.38,
+        }
+    }
+
+    /// Brief hold duration (seconds) before a peak cap begins falling.
+    pub const fn peak_hold_secs(self) -> f32 {
+        match self {
+            Self::Fast => 0.08,
+            Self::Balanced => 0.16,
+            Self::Smooth => 0.26,
+        }
+    }
+}
+
+/// One-click starter presets offered at the top of Settings -> Appearance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickPreset {
+    SlateDefault,
+    Minimal,
+    HighReadability,
+}
+
+impl QuickPreset {
+    pub const ALL: &[Self] = &[
+        Self::SlateDefault,
+        Self::Minimal,
+        Self::HighReadability,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SlateDefault => "Slate Default",
+            Self::Minimal => "Minimal",
+            Self::HighReadability => "High Readability",
+        }
+    }
+
+    pub const fn tooltip(self) -> &'static str {
+        match self {
+            Self::SlateDefault => {
+                "Amber theme, Translucent surface, Readable scale, Modern style, 100% text, Standard contrast, animations & tabular numbers on, Classic visualizer."
+            }
+            Self::Minimal => {
+                "Monochrome Stealth theme, Glass surface, Compact scale, Modern style, 95% text, Standard contrast, Dots visualizer, auto-hide on silence."
+            }
+            Self::HighReadability => {
+                "Keeps your current theme. Dark surface, Readable scale, Modern style, 115% text, Max secondary contrast, tabular numbers & warning colors on."
+            }
+        }
+    }
+}
+
 /// Disk throughput bar scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -562,6 +690,34 @@ fn default_game_favorite_limit() -> usize {
     8
 }
 
+fn default_text_scale() -> f32 {
+    1.0
+}
+
+fn default_temp_warn_c() -> u32 {
+    75
+}
+
+fn default_temp_crit_c() -> u32 {
+    85
+}
+
+fn default_disk_warn_pct() -> u32 {
+    85
+}
+
+fn default_disk_crit_pct() -> u32 {
+    92
+}
+
+fn default_visualizer_bar_count() -> usize {
+    36
+}
+
+fn default_visualizer_sensitivity() -> f32 {
+    1.0
+}
+
 /// User-defined custom DNS entry persisted in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomDnsEntry {
@@ -621,7 +777,7 @@ pub fn parse_custom_dns_input(raw: &str) -> std::result::Result<CustomDnsEntry, 
 }
 
 /// Root `config.toml` configuration for SlateHUD.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     // --- Suite settings ---
@@ -640,6 +796,62 @@ pub struct Config {
     pub visualizer_battery_saver: bool,
     #[serde(default = "default_daily_reset_hour")]
     pub daily_reset_hour: u8,
+
+    // --- Typography & contrast (v1.1) ---
+    #[serde(default = "default_text_scale")]
+    pub text_scale: f32,
+    #[serde(default)]
+    pub secondary_contrast: SecondaryContrast,
+    #[serde(default = "default_true")]
+    pub tabular_numbers: bool,
+
+    // --- Per-card visibility & auto-hide (v1.1) ---
+    #[serde(default = "default_true")]
+    pub show_system: bool,
+    #[serde(default = "default_true")]
+    pub show_disks: bool,
+    #[serde(default = "default_true")]
+    pub show_network: bool,
+    #[serde(default = "default_true")]
+    pub show_battery: bool,
+    #[serde(default = "default_true")]
+    pub show_now_playing: bool,
+    #[serde(default = "default_true")]
+    pub show_visualizer: bool,
+    #[serde(default = "default_true")]
+    pub show_apps: bool,
+    #[serde(default = "default_true")]
+    pub show_games: bool,
+    #[serde(default = "default_true")]
+    pub show_notes: bool,
+    #[serde(default)]
+    pub visualizer_auto_hide: bool,
+
+    // --- Thermal & storage warning colors (v1.1) ---
+    #[serde(default = "default_true")]
+    pub warning_colors_enabled: bool,
+    #[serde(default = "default_temp_warn_c")]
+    pub temp_warn_c: u32,
+    #[serde(default = "default_temp_crit_c")]
+    pub temp_crit_c: u32,
+    #[serde(default = "default_disk_warn_pct")]
+    pub disk_warn_pct: u32,
+    #[serde(default = "default_disk_crit_pct")]
+    pub disk_crit_pct: u32,
+
+    // --- Streamer / privacy mode (v1.1) ---
+    #[serde(default)]
+    pub privacy_mode: bool,
+
+    // --- Visualizer styles & tuning (v1.1) ---
+    #[serde(default)]
+    pub visualizer_style: VisualizerStyle,
+    #[serde(default = "default_visualizer_bar_count")]
+    pub visualizer_bar_count: usize,
+    #[serde(default = "default_visualizer_sensitivity")]
+    pub visualizer_sensitivity: f32,
+    #[serde(default)]
+    pub visualizer_decay: VisualizerDecay,
 
     // --- Interactive cards (Phase 5) ---
     pub media_compact_idle: bool,
@@ -701,6 +913,29 @@ impl Default for Config {
             desktop_tidy: false,
             visualizer_battery_saver: true,
             daily_reset_hour: 4,
+            text_scale: default_text_scale(),
+            secondary_contrast: SecondaryContrast::Standard,
+            tabular_numbers: true,
+            show_system: true,
+            show_disks: true,
+            show_network: true,
+            show_battery: true,
+            show_now_playing: true,
+            show_visualizer: true,
+            show_apps: true,
+            show_games: true,
+            show_notes: true,
+            visualizer_auto_hide: false,
+            warning_colors_enabled: true,
+            temp_warn_c: default_temp_warn_c(),
+            temp_crit_c: default_temp_crit_c(),
+            disk_warn_pct: default_disk_warn_pct(),
+            disk_crit_pct: default_disk_crit_pct(),
+            privacy_mode: false,
+            visualizer_style: VisualizerStyle::ClassicBars,
+            visualizer_bar_count: default_visualizer_bar_count(),
+            visualizer_sensitivity: default_visualizer_sensitivity(),
+            visualizer_decay: VisualizerDecay::Balanced,
             media_compact_idle: false,
             media_cover_accent: false,
             media_launch_target: String::new(),
@@ -738,6 +973,27 @@ impl Config {
     pub fn normalized(mut self) -> Self {
         self.daily_reset_hour = self.daily_reset_hour.min(23);
         self.game_favorite_limit = self.game_favorite_limit.clamp(1, 12);
+        let ts = if self.text_scale.is_finite() {
+            self.text_scale
+        } else {
+            default_text_scale()
+        };
+        self.text_scale = ((ts.clamp(0.90, 1.20) * 20.0).round() / 20.0).clamp(0.90, 1.20);
+        self.temp_warn_c = self.temp_warn_c.clamp(50, 95);
+        self.temp_crit_c = self.temp_crit_c.clamp((self.temp_warn_c + 5).max(60), 105);
+        self.disk_warn_pct = self.disk_warn_pct.clamp(60, 95);
+        self.disk_crit_pct = self.disk_crit_pct.clamp((self.disk_warn_pct + 3).max(70), 99);
+        self.visualizer_bar_count = match self.visualizer_bar_count {
+            0..=30 => 24,
+            31..=42 => 36,
+            _ => 48,
+        };
+        let sens = if self.visualizer_sensitivity.is_finite() {
+            self.visualizer_sensitivity
+        } else {
+            default_visualizer_sensitivity()
+        };
+        self.visualizer_sensitivity = ((sens.clamp(0.5, 2.0) * 4.0).round() / 4.0).clamp(0.5, 2.0);
         self.media_launch_target = self.media_launch_target.trim().to_string();
         self.games_folder = self.games_folder.trim().to_string();
         self.xxmi_launcher = self.xxmi_launcher.trim().to_string();
@@ -776,6 +1032,167 @@ impl Config {
             normalized_drives
         };
         self
+    }
+
+    /// Restores only Appearance fields to `Config::default()`.
+    pub fn reset_appearance(&mut self) {
+        let d = Self::default();
+        self.theme = d.theme;
+        self.opacity_preset = d.opacity_preset;
+        self.ui_scale = d.ui_scale;
+        self.stat_card_style = d.stat_card_style;
+        self.ui_animations = d.ui_animations;
+        self.text_scale = d.text_scale;
+        self.secondary_contrast = d.secondary_contrast;
+        self.tabular_numbers = d.tabular_numbers;
+    }
+
+    /// Restores only Layout & Display fields to `Config::default()`.
+    pub fn reset_layout(&mut self) {
+        let d = Self::default();
+        self.layout_placement = d.layout_placement;
+        self.layout_wrap = d.layout_wrap;
+        self.layout_move_on_maximized = d.layout_move_on_maximized;
+        self.show_system = d.show_system;
+        self.show_disks = d.show_disks;
+        self.show_network = d.show_network;
+        self.show_battery = d.show_battery;
+        self.show_now_playing = d.show_now_playing;
+        self.show_visualizer = d.show_visualizer;
+        self.show_apps = d.show_apps;
+        self.show_games = d.show_games;
+        self.show_notes = d.show_notes;
+        self.visualizer_auto_hide = d.visualizer_auto_hide;
+    }
+
+    /// Restores only System & Disks fields to `Config::default()`.
+    pub fn reset_system_disks(&mut self) {
+        let d = Self::default();
+        self.sys_sensor_provider = d.sys_sensor_provider;
+        self.sys_external_sensors_enabled = d.sys_external_sensors_enabled;
+        self.sys_lhm_enabled = d.sys_lhm_enabled;
+        self.sys_history = d.sys_history;
+        self.disk_drives = d.disk_drives;
+        self.disk_binary_units = d.disk_binary_units;
+        self.disk_display_mode = d.disk_display_mode;
+        self.disk_io_scale = d.disk_io_scale;
+        self.warning_colors_enabled = d.warning_colors_enabled;
+        self.temp_warn_c = d.temp_warn_c;
+        self.temp_crit_c = d.temp_crit_c;
+        self.disk_warn_pct = d.disk_warn_pct;
+        self.disk_crit_pct = d.disk_crit_pct;
+    }
+
+    /// Restores only Network & DNS fields to `Config::default()`.
+    pub fn reset_network(&mut self) {
+        let d = Self::default();
+        self.net_traffic_scale = d.net_traffic_scale;
+        self.net_history = d.net_history;
+        self.net_ping_enabled = d.net_ping_enabled;
+        self.net_ping_host = d.net_ping_host;
+        self.net_ping_custom_host = d.net_ping_custom_host;
+        self.net_custom_dns = d.net_custom_dns;
+        self.privacy_mode = d.privacy_mode;
+    }
+
+    /// Restores only Media & Visualizer fields to `Config::default()`.
+    pub fn reset_media_visualizer(&mut self) {
+        let d = Self::default();
+        self.media_compact_idle = d.media_compact_idle;
+        self.media_cover_accent = d.media_cover_accent;
+        self.media_launch_target = d.media_launch_target;
+        self.visualizer_battery_saver = d.visualizer_battery_saver;
+        self.visualizer_style = d.visualizer_style;
+        self.visualizer_bar_count = d.visualizer_bar_count;
+        self.visualizer_sensitivity = d.visualizer_sensitivity;
+        self.visualizer_decay = d.visualizer_decay;
+    }
+
+    /// Restores only Apps, Games & Notes fields to `Config::default()`.
+    pub fn reset_apps_games_notes(&mut self) {
+        let d = Self::default();
+        self.desktop_tidy = d.desktop_tidy;
+        self.apps_auto_import = d.apps_auto_import;
+        self.game_favorite_limit = d.game_favorite_limit;
+        self.games_folder = d.games_folder;
+        self.extra_games_folders = d.extra_games_folders;
+        self.games_excluded_drives = d.games_excluded_drives;
+        self.daily_reset_hour = d.daily_reset_hour;
+    }
+
+    /// Applies one of the quick starter presets without resetting unrelated preferences.
+    pub fn apply_preset(&mut self, preset: QuickPreset) {
+        match preset {
+            QuickPreset::SlateDefault => {
+                self.theme = ThemeId::Default;
+                self.opacity_preset = OpacityPreset::Translucent;
+                self.ui_scale = UiScale::Readable;
+                self.stat_card_style = StatCardStyle::Modern;
+                self.text_scale = 1.00;
+                self.secondary_contrast = SecondaryContrast::Standard;
+                self.ui_animations = true;
+                self.tabular_numbers = true;
+                self.visualizer_style = VisualizerStyle::ClassicBars;
+                self.visualizer_auto_hide = false;
+            }
+            QuickPreset::Minimal => {
+                self.theme = ThemeId::Monochrome;
+                self.opacity_preset = OpacityPreset::Glass;
+                self.ui_scale = UiScale::Compact;
+                self.stat_card_style = StatCardStyle::Modern;
+                self.text_scale = 0.95;
+                self.secondary_contrast = SecondaryContrast::Standard;
+                self.visualizer_style = VisualizerStyle::MinimalDots;
+                self.visualizer_auto_hide = true;
+            }
+            QuickPreset::HighReadability => {
+                // Intentionally preserves `self.theme`.
+                self.opacity_preset = OpacityPreset::Dark;
+                self.ui_scale = UiScale::Readable;
+                self.stat_card_style = StatCardStyle::Modern;
+                self.text_scale = 1.15;
+                self.secondary_contrast = SecondaryContrast::Max;
+                self.tabular_numbers = true;
+                self.warning_colors_enabled = true;
+            }
+        }
+    }
+
+    /// Returns whether the current config matches all fields controlled by `preset`.
+    pub fn matches_preset(&self, preset: QuickPreset) -> bool {
+        match preset {
+            QuickPreset::SlateDefault => {
+                self.theme == ThemeId::Default
+                    && self.opacity_preset == OpacityPreset::Translucent
+                    && self.ui_scale == UiScale::Readable
+                    && self.stat_card_style == StatCardStyle::Modern
+                    && (self.text_scale - 1.00).abs() < 1e-4
+                    && self.secondary_contrast == SecondaryContrast::Standard
+                    && self.ui_animations
+                    && self.tabular_numbers
+                    && self.visualizer_style == VisualizerStyle::ClassicBars
+                    && !self.visualizer_auto_hide
+            }
+            QuickPreset::Minimal => {
+                self.theme == ThemeId::Monochrome
+                    && self.opacity_preset == OpacityPreset::Glass
+                    && self.ui_scale == UiScale::Compact
+                    && self.stat_card_style == StatCardStyle::Modern
+                    && (self.text_scale - 0.95).abs() < 1e-4
+                    && self.secondary_contrast == SecondaryContrast::Standard
+                    && self.visualizer_style == VisualizerStyle::MinimalDots
+                    && self.visualizer_auto_hide
+            }
+            QuickPreset::HighReadability => {
+                self.opacity_preset == OpacityPreset::Dark
+                    && self.ui_scale == UiScale::Readable
+                    && self.stat_card_style == StatCardStyle::Modern
+                    && (self.text_scale - 1.15).abs() < 1e-4
+                    && self.secondary_contrast == SecondaryContrast::Max
+                    && self.tabular_numbers
+                    && self.warning_colors_enabled
+            }
+        }
     }
 
     /// Returns the next theme in `ThemeId::ALL` cycle order.
@@ -1043,5 +1460,277 @@ net_ping_host = ""
         assert!(parse_custom_dns_input("mix=1.1.1.1,2606:4700:4700::1111").is_err());
         assert!(parse_custom_dns_input("extra=1.1.1.1,1.0.0.1,8.8.8.8").is_err());
         assert!(parse_custom_dns_input("fe80::1%12").is_err());
+    }
+
+    #[test]
+    fn v11_fields_default_cleanly_from_v10_toml_and_clamp() {
+        let v10 = r#"
+theme = "Daylight"
+opacity_preset = "translucent"
+"#;
+        let cfg = Config::from_toml_str(v10).unwrap();
+        assert_eq!(cfg.theme, ThemeId::Daylight);
+        assert!((cfg.text_scale - 1.0).abs() < 1e-4);
+        assert_eq!(cfg.secondary_contrast, SecondaryContrast::Standard);
+        assert!(cfg.tabular_numbers);
+        assert!(cfg.show_system && cfg.show_disks && cfg.show_network && cfg.show_battery);
+        assert!(cfg.show_now_playing && cfg.show_visualizer && cfg.show_apps && cfg.show_games && cfg.show_notes);
+        assert!(!cfg.visualizer_auto_hide);
+        assert!(cfg.warning_colors_enabled);
+        assert_eq!(cfg.temp_warn_c, 75);
+        assert_eq!(cfg.temp_crit_c, 85);
+        assert_eq!(cfg.disk_warn_pct, 85);
+        assert_eq!(cfg.disk_crit_pct, 92);
+        assert!(!cfg.privacy_mode);
+        assert_eq!(cfg.visualizer_style, VisualizerStyle::ClassicBars);
+        assert_eq!(cfg.visualizer_bar_count, 36);
+        assert!((cfg.visualizer_sensitivity - 1.0).abs() < 1e-4);
+        assert_eq!(cfg.visualizer_decay, VisualizerDecay::Balanced);
+
+        let clamped = Config::from_toml_str(
+            r#"
+text_scale = 1.99
+secondary_contrast = "max"
+temp_warn_c = 90
+temp_crit_c = 65
+disk_warn_pct = 94
+disk_crit_pct = 70
+visualizer_style = "peak_caps"
+visualizer_bar_count = 40
+visualizer_sensitivity = 3.5
+visualizer_decay = "smooth"
+privacy_mode = true
+"#,
+        )
+        .unwrap();
+        assert!((clamped.text_scale - 1.20).abs() < 1e-4);
+        assert_eq!(clamped.secondary_contrast, SecondaryContrast::Max);
+        assert_eq!(clamped.temp_warn_c, 90);
+        assert_eq!(clamped.temp_crit_c, 95);
+        assert_eq!(clamped.disk_warn_pct, 94);
+        assert_eq!(clamped.disk_crit_pct, 97);
+        assert_eq!(clamped.visualizer_style, VisualizerStyle::PeakCaps);
+        assert_eq!(clamped.visualizer_bar_count, 36);
+        assert!((clamped.visualizer_sensitivity - 2.0).abs() < 1e-4);
+        assert_eq!(clamped.visualizer_decay, VisualizerDecay::Smooth);
+        assert!(clamped.privacy_mode);
+
+        let round = Config::from_toml_str(&clamped.to_toml_string().unwrap()).unwrap();
+        assert_eq!(clamped, round);
+    }
+
+    fn heavily_modified_config() -> Config {
+        Config {
+            // Appearance
+            theme: ThemeId::Cyberpunk,
+            opacity_preset: OpacityPreset::Glass,
+            ui_scale: UiScale::Compact,
+            stat_card_style: StatCardStyle::Classic,
+            ui_animations: true,
+            text_scale: 1.15,
+            secondary_contrast: SecondaryContrast::Max,
+            tabular_numbers: false,
+            // Layout
+            layout_placement: LayoutPlacement::External,
+            layout_wrap: true,
+            layout_move_on_maximized: true,
+            show_system: false,
+            show_disks: false,
+            show_network: false,
+            show_battery: false,
+            show_now_playing: false,
+            show_visualizer: false,
+            show_apps: false,
+            show_games: false,
+            show_notes: false,
+            visualizer_auto_hide: true,
+            // System & Disks
+            sys_sensor_provider: SensorProvider::Lhm,
+            sys_external_sensors_enabled: false,
+            sys_lhm_enabled: true,
+            sys_history: true,
+            disk_drives: vec!["C".to_string(), "F".to_string()],
+            disk_binary_units: false,
+            disk_display_mode: DiskDisplayMode::FreeOnly,
+            disk_io_scale: DiskIoScale::Linear,
+            warning_colors_enabled: false,
+            temp_warn_c: 68,
+            temp_crit_c: 91,
+            disk_warn_pct: 77,
+            disk_crit_pct: 95,
+            // Network
+            net_traffic_scale: TrafficScale::Fixed,
+            net_history: true,
+            net_ping_enabled: true,
+            net_ping_host: "8.8.8.8".to_string(),
+            net_ping_custom_host: "9.9.9.9".to_string(),
+            net_custom_dns: vec![CustomDnsEntry {
+                name: "TestDNS".to_string(),
+                primary: "9.9.9.9".to_string(),
+                secondary: Some("149.112.112.112".to_string()),
+            }],
+            privacy_mode: true,
+            // Media & Visualizer
+            media_compact_idle: true,
+            media_cover_accent: true,
+            media_launch_target: r"C:\Music\player.exe".to_string(),
+            visualizer_battery_saver: false,
+            visualizer_style: VisualizerStyle::Mirrored,
+            visualizer_bar_count: 48,
+            visualizer_sensitivity: 1.75,
+            visualizer_decay: VisualizerDecay::Fast,
+            // Apps, Games & Notes
+            desktop_tidy: true,
+            apps_auto_import: true,
+            game_favorite_limit: 4,
+            games_folder: r"D:\Games".to_string(),
+            extra_games_folders: vec![r"E:\ExtraGames".to_string()],
+            games_excluded_drives: vec!["Z".to_string()],
+            daily_reset_hour: 6,
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn section_resets_only_restore_their_own_fields() {
+        let d = Config::default();
+
+        let mut c = heavily_modified_config();
+        c.reset_appearance();
+        assert_eq!(c.theme, d.theme);
+        assert_eq!(c.opacity_preset, d.opacity_preset);
+        assert_eq!(c.ui_scale, d.ui_scale);
+        assert_eq!(c.stat_card_style, d.stat_card_style);
+        assert_eq!(c.ui_animations, d.ui_animations);
+        assert!((c.text_scale - d.text_scale).abs() < 1e-4);
+        assert_eq!(c.secondary_contrast, d.secondary_contrast);
+        assert_eq!(c.tabular_numbers, d.tabular_numbers);
+        assert_eq!(c.layout_placement, LayoutPlacement::External);
+        assert!(c.privacy_mode);
+        assert_eq!(c.daily_reset_hour, 6);
+
+        let mut c = heavily_modified_config();
+        c.reset_layout();
+        assert_eq!(c.layout_placement, d.layout_placement);
+        assert_eq!(c.layout_wrap, d.layout_wrap);
+        assert_eq!(c.layout_move_on_maximized, d.layout_move_on_maximized);
+        assert!(c.show_system && c.show_disks && c.show_network && c.show_battery);
+        assert!(
+            c.show_now_playing
+                && c.show_visualizer
+                && c.show_apps
+                && c.show_games
+                && c.show_notes
+        );
+        assert_eq!(c.visualizer_auto_hide, d.visualizer_auto_hide);
+        assert_eq!(c.theme, ThemeId::Cyberpunk);
+        assert!(c.sys_history);
+        assert_eq!(c.visualizer_style, VisualizerStyle::Mirrored);
+
+        let mut c = heavily_modified_config();
+        c.reset_system_disks();
+        assert_eq!(c.sys_sensor_provider, d.sys_sensor_provider);
+        assert_eq!(c.sys_external_sensors_enabled, d.sys_external_sensors_enabled);
+        assert_eq!(c.sys_lhm_enabled, d.sys_lhm_enabled);
+        assert_eq!(c.sys_history, d.sys_history);
+        assert_eq!(c.disk_drives, d.disk_drives);
+        assert_eq!(c.disk_binary_units, d.disk_binary_units);
+        assert_eq!(c.disk_display_mode, d.disk_display_mode);
+        assert_eq!(c.disk_io_scale, d.disk_io_scale);
+        assert_eq!(c.warning_colors_enabled, d.warning_colors_enabled);
+        assert_eq!(c.temp_warn_c, d.temp_warn_c);
+        assert_eq!(c.temp_crit_c, d.temp_crit_c);
+        assert_eq!(c.disk_warn_pct, d.disk_warn_pct);
+        assert_eq!(c.disk_crit_pct, d.disk_crit_pct);
+        assert_eq!(c.theme, ThemeId::Cyberpunk);
+        assert!(!c.show_system);
+        assert!(c.net_ping_enabled);
+
+        let mut c = heavily_modified_config();
+        c.reset_network();
+        assert_eq!(c.net_traffic_scale, d.net_traffic_scale);
+        assert_eq!(c.net_history, d.net_history);
+        assert_eq!(c.net_ping_enabled, d.net_ping_enabled);
+        assert_eq!(c.net_ping_host, d.net_ping_host);
+        assert_eq!(c.net_ping_custom_host, d.net_ping_custom_host);
+        assert_eq!(c.net_custom_dns, d.net_custom_dns);
+        assert_eq!(c.privacy_mode, d.privacy_mode);
+        assert_eq!(c.disk_drives, vec!["C", "F"]);
+        assert!(c.media_compact_idle);
+        assert!(c.desktop_tidy);
+
+        let mut c = heavily_modified_config();
+        c.reset_media_visualizer();
+        assert_eq!(c.media_compact_idle, d.media_compact_idle);
+        assert_eq!(c.media_cover_accent, d.media_cover_accent);
+        assert_eq!(c.media_launch_target, d.media_launch_target);
+        assert_eq!(c.visualizer_battery_saver, d.visualizer_battery_saver);
+        assert_eq!(c.visualizer_style, d.visualizer_style);
+        assert_eq!(c.visualizer_bar_count, d.visualizer_bar_count);
+        assert!((c.visualizer_sensitivity - d.visualizer_sensitivity).abs() < 1e-4);
+        assert_eq!(c.visualizer_decay, d.visualizer_decay);
+        assert!(c.visualizer_auto_hide);
+        assert_eq!(c.theme, ThemeId::Cyberpunk);
+        assert_eq!(c.game_favorite_limit, 4);
+
+        let mut c = heavily_modified_config();
+        c.reset_apps_games_notes();
+        assert_eq!(c.desktop_tidy, d.desktop_tidy);
+        assert_eq!(c.apps_auto_import, d.apps_auto_import);
+        assert_eq!(c.game_favorite_limit, d.game_favorite_limit);
+        assert_eq!(c.games_folder, d.games_folder);
+        assert_eq!(c.extra_games_folders, d.extra_games_folders);
+        assert_eq!(c.games_excluded_drives, d.games_excluded_drives);
+        assert_eq!(c.daily_reset_hour, d.daily_reset_hour);
+        assert_eq!(c.theme, ThemeId::Cyberpunk);
+        assert!(c.privacy_mode);
+        assert_eq!(c.media_launch_target, r"C:\Music\player.exe");
+    }
+
+    #[test]
+    fn quick_presets_apply_expected_values_and_preserve_theme_for_high_readability() {
+        let mut c = heavily_modified_config();
+        c.apply_preset(QuickPreset::SlateDefault);
+        assert_eq!(c.theme, ThemeId::Default);
+        assert_eq!(c.opacity_preset, OpacityPreset::Translucent);
+        assert_eq!(c.ui_scale, UiScale::Readable);
+        assert_eq!(c.stat_card_style, StatCardStyle::Modern);
+        assert!((c.text_scale - 1.00).abs() < 1e-4);
+        assert_eq!(c.secondary_contrast, SecondaryContrast::Standard);
+        assert!(c.ui_animations);
+        assert!(c.tabular_numbers);
+        assert_eq!(c.visualizer_style, VisualizerStyle::ClassicBars);
+        assert!(!c.visualizer_auto_hide);
+        assert!(c.matches_preset(QuickPreset::SlateDefault));
+        assert!(!c.matches_preset(QuickPreset::Minimal));
+        assert!(!c.matches_preset(QuickPreset::HighReadability));
+        // Unrelated field stays untouched.
+        assert_eq!(c.daily_reset_hour, 6);
+
+        c.apply_preset(QuickPreset::Minimal);
+        assert_eq!(c.theme, ThemeId::Monochrome);
+        assert_eq!(c.opacity_preset, OpacityPreset::Glass);
+        assert_eq!(c.ui_scale, UiScale::Compact);
+        assert_eq!(c.stat_card_style, StatCardStyle::Modern);
+        assert!((c.text_scale - 0.95).abs() < 1e-4);
+        assert_eq!(c.secondary_contrast, SecondaryContrast::Standard);
+        assert_eq!(c.visualizer_style, VisualizerStyle::MinimalDots);
+        assert!(c.visualizer_auto_hide);
+        assert!(c.matches_preset(QuickPreset::Minimal));
+        assert_eq!(c.games_folder, r"D:\Games");
+
+        c.theme = ThemeId::NordFrost;
+        c.tabular_numbers = false;
+        c.warning_colors_enabled = false;
+        c.apply_preset(QuickPreset::HighReadability);
+        assert_eq!(c.theme, ThemeId::NordFrost);
+        assert_eq!(c.opacity_preset, OpacityPreset::Dark);
+        assert_eq!(c.ui_scale, UiScale::Readable);
+        assert_eq!(c.stat_card_style, StatCardStyle::Modern);
+        assert!((c.text_scale - 1.15).abs() < 1e-4);
+        assert_eq!(c.secondary_contrast, SecondaryContrast::Max);
+        assert!(c.tabular_numbers);
+        assert!(c.warning_colors_enabled);
+        assert!(c.matches_preset(QuickPreset::HighReadability));
     }
 }

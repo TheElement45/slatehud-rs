@@ -13,14 +13,14 @@ use crossbeam_channel::Sender;
 use gpui::{AnyWindowHandle, App, Entity};
 use slate_core::{
     APP_MAX_FAVORITES, AppCatalog, AppCategory, AppPrefEntry, AudioEndpointState, BatterySnapshot,
-    CardId, Config, CpuSnapshot, DiskIoSnapshot, FullscreenState, GameCatalog, GameCategory,
-    GameFavoriteEntry, GamePrefEntry, GameRecord, GpuSnapshot, HistoryRing, LayoutInput,
-    LayoutPlan, MEDIA_COMPACT_IDLE_H, MediaCommand, MediaSnapshot, MonitorInfo, NetworkSnapshot,
-    NotesStore, PagefileSnapshot, PlaybackState, RamSnapshot, ThemeId, UsageResetKind, UsageScope,
-    UsageSnapshot, categorize_game_by_title, clamp_favorite_limit, enforce_app_favorite_cap,
-    monitor_dpi_scale, ordered_app_favorites, push_recent_game, resolve_monitor_layout,
-    save_app_catalog, save_apps_preferences, save_game_catalog, save_game_favorites,
-    save_game_preferences, save_recent_games, write_bytes_atomic,
+    CardId, CardVisibility, Config, CpuSnapshot, DiskIoSnapshot, FullscreenState, GameCatalog,
+    GameCategory, GameFavoriteEntry, GamePrefEntry, GameRecord, GpuSnapshot, HistoryRing,
+    LayoutInput, LayoutPlan, MEDIA_COMPACT_IDLE_H, MediaCommand, MediaSnapshot, MonitorInfo,
+    NetworkSnapshot, NotesStore, PagefileSnapshot, PlaybackState, RamSnapshot, ThemeId,
+    UsageResetKind, UsageScope, UsageSnapshot, categorize_game_by_title, clamp_favorite_limit,
+    enforce_app_favorite_cap, monitor_dpi_scale, ordered_app_favorites, push_recent_game,
+    resolve_monitor_layout, save_app_catalog, save_apps_preferences, save_game_catalog,
+    save_game_favorites, save_game_preferences, save_recent_games, write_bytes_atomic,
 };
 use slate_win32::{
     AppScanOptions, AppScanReport, AudioController, DesktopWidgetPin, DisplayProbe,
@@ -142,6 +142,7 @@ pub struct AppState {
     pub fullscreen: FullscreenState,
     pub layout_plan: LayoutPlan,
     pub visualizer_hidden: bool,
+    pub vis_caps_active: bool,
     pub target_dpi_scale: f32,
 
     // Latest telemetry snapshots
@@ -204,15 +205,47 @@ pub struct AppState {
 
 impl AppState {
     pub fn colors(&self) -> ThemeColors {
-        ThemeColors::from_palette(
+        ThemeColors::from_palette_with_contrast(
             self.cfg
                 .theme
                 .palette(self.cfg.opacity_preset, Some(self.windows_accent)),
+            self.cfg.secondary_contrast,
         )
     }
 
     pub fn ui_scale(&self) -> f32 {
         self.layout_plan.scale
+    }
+
+    pub fn text_scale(&self) -> f32 {
+        self.cfg.text_scale.clamp(0.90, 1.20)
+    }
+
+    /// Returns whether the Visualizer card should currently be visible (config + fullscreen + auto-hide).
+    pub fn visualizer_effective_visible(&self) -> bool {
+        if !self.cfg.show_visualizer || self.visualizer_hidden {
+            return false;
+        }
+        if self.cfg.visualizer_auto_hide {
+            self.visualizer.mode.captures_loopback() || self.vis_caps_active
+        } else {
+            true
+        }
+    }
+
+    /// Returns whether `id` is currently shown on the desktop.
+    pub fn is_card_visible(&self, id: CardId) -> bool {
+        match id {
+            CardId::NowPlaying => self.cfg.show_now_playing,
+            CardId::Visualizer => self.visualizer_effective_visible(),
+            CardId::Apps => self.cfg.show_apps,
+            CardId::Disks => self.cfg.show_disks,
+            CardId::Network => self.cfg.show_network,
+            CardId::System => self.cfg.show_system,
+            CardId::Battery => self.cfg.show_battery && self.battery.has_battery,
+            CardId::Games => self.cfg.show_games,
+            CardId::Notes => self.cfg.show_notes,
+        }
     }
 
     pub fn disk_csv_path(&self) -> PathBuf {
@@ -280,7 +313,7 @@ impl AppState {
     /// Recomputes `layout_plan` and applies bounds + visibility to all 9 card HWNDs.
     pub fn apply_layout(&mut self) {
         let compact_idle = self.cfg.media_compact_idle && self.media_is_idle();
-        let input = LayoutInput {
+        let probe_input = LayoutInput {
             preferred_scale: self.cfg.ui_scale,
             force_wrap: self.cfg.layout_wrap,
             net_history: self.cfg.net_history,
@@ -289,17 +322,43 @@ impl AppState {
             disk_count: self.cfg.disk_drives.len(),
             stat_card_style: self.cfg.stat_card_style,
             media_height_override: compact_idle.then_some(MEDIA_COMPACT_IDLE_H),
+            card_visibility: CardVisibility::from_config(
+                &self.cfg,
+                self.battery.has_battery,
+                self.cfg.show_visualizer
+                    && (!self.cfg.visualizer_auto_hide
+                        || self.visualizer.mode.captures_loopback()
+                        || self.vis_caps_active),
+            ),
             ..Default::default()
         };
 
-        let Some((target, plan, vis_hidden)) = resolve_monitor_layout(
+        let Some((target, _, fs_vis_hidden)) = resolve_monitor_layout(
             &self.monitors,
             self.cfg.layout_placement,
             &self.fullscreen,
             self.cfg.layout_move_on_maximized,
             &self.cfg.layout_external_id,
             &self.cfg.layout_laptop_id,
-            input,
+            probe_input.clone(),
+        ) else {
+            return;
+        };
+
+        self.visualizer_hidden = fs_vis_hidden;
+        let vis_effective = self.visualizer_effective_visible();
+        let final_vis = CardVisibility::from_config(&self.cfg, self.battery.has_battery, vis_effective);
+        let mut final_input = probe_input;
+        final_input.card_visibility = final_vis;
+
+        let Some((_, plan, _)) = resolve_monitor_layout(
+            &self.monitors,
+            self.cfg.layout_placement,
+            &self.fullscreen,
+            self.cfg.layout_move_on_maximized,
+            &self.cfg.layout_external_id,
+            &self.cfg.layout_laptop_id,
+            final_input,
         ) else {
             return;
         };
@@ -308,22 +367,23 @@ impl AppState {
         let work_area = target.work_area;
         self.target_dpi_scale = dpi_scale;
         self.layout_plan = plan;
-        self.visualizer_hidden = vis_hidden;
 
         for card_id in CardId::ALL {
             if let Some(pin) = self.pins.get(&card_id) {
-                let phys = self.layout_plan.physical_rect(card_id, work_area, dpi_scale);
-                pin.set_bounds(phys);
-                let visible = match card_id {
-                    CardId::Battery => self.battery.has_battery,
-                    CardId::Visualizer => !vis_hidden,
-                    _ => true,
-                };
+                let visible = final_vis.get(card_id);
+                if visible {
+                    let phys = self.layout_plan.physical_rect(card_id, work_area, dpi_scale);
+                    pin.set_bounds(phys);
+                }
                 pin.set_visible(visible);
             }
         }
 
-        self.vis_engine.set_fullscreen_hidden(vis_hidden);
+        // Suspend WASAPI + meter polling completely when fullscreen-hidden or user-disabled.
+        // Note: `visualizer_auto_hide` keeps lightweight meter polling alive so it auto-wakes.
+        self.vis_engine
+            .set_fullscreen_hidden(fs_vis_hidden || !self.cfg.show_visualizer);
+        self.vis_engine.set_decay(self.cfg.visualizer_decay);
         let on_battery = self.battery.has_battery && !self.battery.on_ac;
         self.vis_engine
             .set_power_state(on_battery, self.cfg.visualizer_battery_saver);
@@ -1001,10 +1061,17 @@ pub fn dismiss_menu(state: &Rc<RefCell<AppState>>, cx: &mut App) {
     menu.dismiss(cx);
 }
 
-/// Syncs every card window's cached `gpui` `viewport_size` and `scale_factor` with its
+/// Syncs visible card windows' cached `gpui` `viewport_size` and `scale_factor` with their
 /// actual Win32 HWND client rect. MUST be called outside any `RefCell<AppState>` borrow.
 pub fn sync_all_viewports(state: &Rc<RefCell<AppState>>, cx: &mut App) {
-    let handles: Vec<AnyWindowHandle> = state.borrow().windows.values().copied().collect();
+    let handles: Vec<AnyWindowHandle> = {
+        let st = state.borrow();
+        st.windows
+            .iter()
+            .filter(|(id, _)| st.is_card_visible(**id))
+            .map(|(_, h)| *h)
+            .collect()
+    };
     for handle in handles {
         let _ = handle.update(cx, |_, window, cx| {
             window.bounds_changed(cx);
@@ -1012,20 +1079,21 @@ pub fn sync_all_viewports(state: &Rc<RefCell<AppState>>, cx: &mut App) {
     }
 }
 
-/// Notifies all 9 active cards without holding a `RefCell<AppState>` borrow during updates.
+/// Notifies all visible cards without holding a `RefCell<AppState>` borrow during updates.
 pub fn notify_all_cards(state: &Rc<RefCell<AppState>>, cx: &mut App) {
     let ids: Vec<_> = {
         let st = state.borrow();
+        let vis = |id: CardId, id_opt: Option<gpui::EntityId>| st.is_card_visible(id).then_some(id_opt).flatten();
         vec![
-            st.system_view.as_ref().map(|e| e.entity_id()),
-            st.disks_view.as_ref().map(|e| e.entity_id()),
-            st.network_view.as_ref().map(|e| e.entity_id()),
-            st.battery_view.as_ref().map(|e| e.entity_id()),
-            st.visualizer_view.as_ref().map(|e| e.entity_id()),
-            st.now_playing_view.as_ref().map(|e| e.entity_id()),
-            st.notes_view.as_ref().map(|e| e.entity_id()),
-            st.apps_view.as_ref().map(|e| e.entity_id()),
-            st.games_view.as_ref().map(|e| e.entity_id()),
+            vis(CardId::System, st.system_view.as_ref().map(|e| e.entity_id())),
+            vis(CardId::Disks, st.disks_view.as_ref().map(|e| e.entity_id())),
+            vis(CardId::Network, st.network_view.as_ref().map(|e| e.entity_id())),
+            vis(CardId::Battery, st.battery_view.as_ref().map(|e| e.entity_id())),
+            vis(CardId::Visualizer, st.visualizer_view.as_ref().map(|e| e.entity_id())),
+            vis(CardId::NowPlaying, st.now_playing_view.as_ref().map(|e| e.entity_id())),
+            vis(CardId::Notes, st.notes_view.as_ref().map(|e| e.entity_id())),
+            vis(CardId::Apps, st.apps_view.as_ref().map(|e| e.entity_id())),
+            vis(CardId::Games, st.games_view.as_ref().map(|e| e.entity_id())),
         ]
     };
     for id in ids.into_iter().flatten() {
@@ -1033,10 +1101,13 @@ pub fn notify_all_cards(state: &Rc<RefCell<AppState>>, cx: &mut App) {
     }
 }
 
-/// Notifies a single card without holding a `RefCell<AppState>` borrow during the update.
+/// Notifies a single visible card without holding a `RefCell<AppState>` borrow during the update.
 pub fn notify_card(state: &Rc<RefCell<AppState>>, card: CardId, cx: &mut App) {
     let entity_opt = {
         let st = state.borrow();
+        if !st.is_card_visible(card) {
+            return;
+        }
         match card {
             CardId::System => st.system_view.as_ref().map(|e| e.entity_id()),
             CardId::Disks => st.disks_view.as_ref().map(|e| e.entity_id()),
@@ -1082,7 +1153,17 @@ pub fn mutate_config(
             || before.disk_drives != st.cfg.disk_drives
             || before.stat_card_style != st.cfg.stat_card_style
             || before.visualizer_battery_saver != st.cfg.visualizer_battery_saver
-            || before.media_compact_idle != st.cfg.media_compact_idle;
+            || before.media_compact_idle != st.cfg.media_compact_idle
+            || before.show_system != st.cfg.show_system
+            || before.show_disks != st.cfg.show_disks
+            || before.show_network != st.cfg.show_network
+            || before.show_battery != st.cfg.show_battery
+            || before.show_now_playing != st.cfg.show_now_playing
+            || before.show_visualizer != st.cfg.show_visualizer
+            || before.show_apps != st.cfg.show_apps
+            || before.show_games != st.cfg.show_games
+            || before.show_notes != st.cfg.show_notes
+            || before.visualizer_auto_hide != st.cfg.visualizer_auto_hide;
 
         let c_chg = before.theme != st.cfg.theme
             || before.opacity_preset != st.cfg.opacity_preset
@@ -1101,7 +1182,27 @@ pub fn mutate_config(
             || before.media_cover_accent != st.cfg.media_cover_accent
             || before.apps_auto_import != st.cfg.apps_auto_import
             || before.desktop_tidy != st.cfg.desktop_tidy
-            || before.game_favorite_limit != st.cfg.game_favorite_limit;
+            || before.game_favorite_limit != st.cfg.game_favorite_limit
+            || (before.text_scale - st.cfg.text_scale).abs() > 1e-4
+            || before.secondary_contrast != st.cfg.secondary_contrast
+            || before.tabular_numbers != st.cfg.tabular_numbers
+            || before.warning_colors_enabled != st.cfg.warning_colors_enabled
+            || before.temp_warn_c != st.cfg.temp_warn_c
+            || before.temp_crit_c != st.cfg.temp_crit_c
+            || before.disk_warn_pct != st.cfg.disk_warn_pct
+            || before.disk_crit_pct != st.cfg.disk_crit_pct
+            || before.privacy_mode != st.cfg.privacy_mode
+            || before.visualizer_style != st.cfg.visualizer_style
+            || before.visualizer_bar_count != st.cfg.visualizer_bar_count
+            || (before.visualizer_sensitivity - st.cfg.visualizer_sensitivity).abs() > 1e-4
+            || before.visualizer_decay != st.cfg.visualizer_decay;
+
+        if before.privacy_mode != st.cfg.privacy_mode {
+            st.tray.set_privacy_mode(st.cfg.privacy_mode);
+        }
+        if before.visualizer_decay != st.cfg.visualizer_decay {
+            st.vis_engine.set_decay(st.cfg.visualizer_decay);
+        }
 
         if l_chg {
             st.apply_layout();
@@ -1122,17 +1223,52 @@ pub fn mutate_config(
     notify_settings(state, cx);
 }
 
-pub fn toggle_desktop_tidy(state: &Rc<RefCell<AppState>>, cx: &mut App) {
-    let next = !state.borrow().cfg.desktop_tidy;
-    mutate_config(state, cx, |c| c.desktop_tidy = next);
+pub fn apply_desktop_tidy_async(enabled: bool) {
     let _ = thread::Builder::new()
         .name("slate-desktop-tidy".to_string())
         .spawn(move || {
-            if let Err(err) = apply_desktop_tidy(next, default_desktop_dir().as_deref(), None, true)
+            if let Err(err) =
+                apply_desktop_tidy(enabled, default_desktop_dir().as_deref(), None, true)
             {
-                eprintln!("[desktop-tidy] toggle({next}) failed: {err:#}");
+                eprintln!("[desktop-tidy] apply({enabled}) failed: {err:#}");
             }
         });
+}
+
+/// Resets `config.toml` to `Config::default()`, syncs tray/audio/notes/layout, and repaints
+/// all 9 cards live while preserving Tasks, pinned Apps/Games, and icon caches.
+pub fn reset_config_to_defaults(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let (worker_cfg, tidy_changed, tidy_next) = {
+        let mut st = state.borrow_mut();
+        let prev_tidy = st.cfg.desktop_tidy;
+        st.cfg = Config::default();
+        let reset_hour = st.cfg.daily_reset_hour;
+        let privacy = st.cfg.privacy_mode;
+        let decay = st.cfg.visualizer_decay;
+        st.notes_store.set_reset_hour(reset_hour);
+        st.save_config();
+        st.tray.set_privacy_mode(privacy);
+        st.vis_engine.set_decay(decay);
+        st.apply_layout();
+        st.update_net_peaks();
+        (st.cfg.clone(), prev_tidy != st.cfg.desktop_tidy, st.cfg.desktop_tidy)
+    };
+
+    let worker_tx = state.borrow().worker_tx.clone();
+    let _ = worker_tx.try_send(WorkerCommand::UpdateConfig(worker_cfg));
+
+    if tidy_changed {
+        apply_desktop_tidy_async(tidy_next);
+    }
+    sync_all_viewports(state, cx);
+    notify_all_cards(state, cx);
+    notify_settings(state, cx);
+}
+
+pub fn toggle_desktop_tidy(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let next = !state.borrow().cfg.desktop_tidy;
+    mutate_config(state, cx, |c| c.desktop_tidy = next);
+    apply_desktop_tidy_async(next);
 }
 
 pub fn toggle_apps_auto_import(state: &Rc<RefCell<AppState>>, cx: &mut App) {
