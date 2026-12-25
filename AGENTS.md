@@ -1,4 +1,4 @@
-# SlateHUD (`slatehud-rs` v1.1.2) — Agent Entrypoint
+# SlateHUD (`slatehud-rs` v1.2.0) — Agent Entrypoint
 
 Native Windows Rust desktop suite (9 frameless transparent `gpui` widget cards, 1 HWND per card, plus an on-demand `780×560` Settings window and system tray). Read this file first; consult [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) before crawling source directories.
 
@@ -13,7 +13,7 @@ Native Windows Rust desktop suite (9 frameless transparent `gpui` widget cards, 
 Run inside a Visual Studio x64 Developer shell (with `vcvars64.bat` loaded so MSVC linker and Windows SDK `rc.exe` are available; `crates/slate-app/build.rs` prefers Windows Kits `10.0.26100.0\x64\rc.exe` or `PATH` / `WindowsSdkDir`):
 
 ```powershell
-# 1. Run unit tests (current baseline: 66 tests, 0 warnings)
+# 1. Run unit tests (current baseline: 70 tests, 0 warnings)
 cargo test --offline
 
 # 2. Build optimized release binary (target\release\slate-app.exe)
@@ -29,7 +29,7 @@ cargo build --workspace --release --offline
 - Installed binary: `%LOCALAPPDATA%\SlateHUD\SlateHUD.exe` (copied from `target\release\slate-app.exe`).
 - Release builds use `windows_subsystem = "windows"` and call `attach_parent_console` for CLI flags (`--dump-telemetry`, `--dump-media`, `--dump-visualizer`, `--scan-apps`, `--scan-games`, `--dump-notes`, `--dry-run-migrate`, `--install-shortcut`, `--uninstall-shortcut`, `--apply-dns`, `--debug-desktop`).
 - Key runtime paths: `%LOCALAPPDATA%\SlateHUD\config.toml`, `%LOCALAPPDATA%\SlateHUD\Data\notes.json`, `%LOCALAPPDATA%\SlateHUD\Data\{apps,games}-catalog.json`, `%LOCALAPPDATA%\SlateHUD\Cache\{usage-state.json,disk-history.csv,net-history.csv,AppIcons\,GameIcons\,Covers\}`.
-- Baseline tests: `66` total (`60` `slate-core`, `5` `slate-app`, `1` `slate-win32`), `0` warnings.
+- Baseline tests: `70` total (`64` `slate-core`, `5` `slate-app`, `1` `slate-win32`), `0` warnings.
 
 ## Non-Negotiable Engineering Guardrails
 1. **Strict `unsafe` isolation:** Keep `#![forbid(unsafe_code)]` in `slate-core` and `slate-app`. Isolate all Win32/COM/WinRT `unsafe` inside `slate-win32` with RAII `Drop` guards (`OwnedHandle`, `OwnedCoTaskMem`, `OwnedHIcon`, `OwnedBitmap`, `OwnedDc`, `OwnedPidl`, `OwnedHKey`, `ComInitGuard`, `RoInitGuard`). Never overwrite `gpui`'s `GWLP_WNDPROC`; use `SetWindowSubclass` / `DefSubclassProc`.
@@ -41,11 +41,11 @@ cargo build --workspace --release --offline
 ## Task → File Routing Table
 | Task | Open First |
 |---|---|
-| Add/edit a config field, default, or clamp | `crates/slate-core/src/config.rs` (`Config`, `normalized`), then `crates/slate-app/src/state.rs` (`mutate_config`, `reset_config_to_defaults`) |
-| Edit quick presets or per-section/factory resets | `crates/slate-core/src/config.rs` (`QuickPreset`, `apply_preset`, `reset_*`), `crates/slate-app/src/settings.rs` (`reset_section`, `confirm_reset_all`) |
+| Add/edit a config field, default, or clamp | `crates/slate-core/src/config.rs` (`Config`, `normalized`, `resolved_palette`, `effective_telemetry_poll_ms`, `parse_accent_hex`, `normalize_accent_hex`, `to_json_string`, `from_json_bytes`, `export_json_atomic`, `import_json_file`), then `crates/slate-app/src/state.rs` (`mutate_config`, `apply_config_replacement`, `reset_config_to_defaults`) |
+| Edit quick presets or per-section/factory resets | `crates/slate-core/src/config.rs` (`QuickPreset`, `apply_preset`, `reset_*`, `reset_app`), `crates/slate-app/src/settings.rs` (`reset_section`, `confirm_reset_all`, `refresh_all_settings_inputs`) |
 | Add/edit a Settings tab or live-apply control | `crates/slate-app/src/settings.rs` (`SettingsSection`, `render_*`, `toggle_switch`, `segmented_control`, `stepper_control`) |
 | Change layout, reflow, scale tiers, or monitor matching | `crates/slate-core/src/layout.rs` (`plan_layout`, `fit_scale`, `match_monitor_areas`, `CardVisibility`, `resolve_monitor_layout`) |
-| Modify theme palettes, contrast, `tnum`, tooltips, or bar tweens | `crates/slate-core/src/config.rs` (`ThemeId`, `ThemePalette`), `crates/slate-app/src/theme.rs` (`ThemeColors`, `SmoothBarState`, `TextTooltip`, `wrap_tooltip_lines`, `tabular_features`) |
+| Modify theme palettes, contrast, `tnum`, tooltips, or bar tweens | `crates/slate-core/src/config.rs` (`ThemeId`, `ThemePalette`, `with_accent_rgb`), `crates/slate-app/src/theme.rs` (`ThemeColors`, `from_palette_with_options`, `inner_radius`, `SmoothBarState`, `TextTooltip`, `wrap_tooltip_lines`, `tabular_features`) |
 | Edit `System` card | `crates/slate-app/src/widgets/system.rs` (`SystemCardView`) |
 | Edit `Disks` card | `crates/slate-app/src/widgets/disks.rs` (`DisksCardView`) |
 | Edit `Network` card, DNS picker, or privacy masking | `crates/slate-app/src/widgets/network.rs` (`NetworkCardView`), `crates/slate-app/src/state.rs` (`open_dns_picker`, `DNS_PRESETS`), `crates/slate-win32/src/elevated.rs` |
@@ -56,14 +56,14 @@ cargo build --workspace --release --offline
 | Edit `Apps` card, scanner, auto-import, or `DesktopTidy` | `crates/slate-app/src/widgets/apps.rs` (`AppsCardView`), `crates/slate-win32/src/scanners/apps.rs` (`scan_apps`, `apply_desktop_tidy`), `crates/slate-core/src/apps.rs` |
 | Edit `Games` card, scanner, overrides, or Discord icon | `crates/slate-app/src/widgets/games.rs` (`GamesCardView`), `crates/slate-win32/src/scanners/games.rs` (`scan_games`), `crates/slate-core/src/games.rs` |
 | Change shared popup menu or inline text input | `crates/slate-app/src/menu.rs` (`ContextMenuController`, `open_context_menu`), `crates/slate-app/src/text_input.rs` (`InlineTextInput`) |
-| Change app bootstrap, event bridge, or idle wake/sleep | `crates/slate-app/src/app.rs` (`run_shell`, `run_telemetry_worker`, `ShellEvent`), `crates/slate-app/src/state.rs` (`AppState`) |
+| Change app bootstrap, event bridge, or idle wake/sleep | `crates/slate-app/src/app.rs` (`run_shell`, `run_telemetry_worker`, `ShellEvent`), `crates/slate-app/src/state.rs` (`AppState`, `ConfigDialogKind`, `ConfigDialogResult`) |
 | Change telemetry sensors (CPU/RAM/Disk/NVML/SHM/LHM) | `crates/slate-win32/src/telemetry/{mod,nvml,shm,lhm}.rs`, `crates/slate-core/src/telemetry.rs`, `crates/slate-core/src/usage.rs` |
 | Change SMTC media, artwork, or Core Audio volume/device | `crates/slate-win32/src/media.rs` (`MediaEngine`), `crates/slate-win32/src/audio.rs` (`AudioController`), `crates/slate-core/src/media.rs` |
 | Change WASAPI loopback capture or FFT engine | `crates/slate-win32/src/audio_fft.rs` (`VisualizerEngine`, `ActiveLoopback`), `crates/slate-core/src/visualizer.rs` (`SpectrumAnalyzer`, `VisualizerStateMachine`) |
 | Change desktop pinning, `Win + D`, or popup outside-click | `crates/slate-win32/src/desktop.rs` (`DesktopWidgetPin`, `repin_all_widgets`, `PopupDismissGuard`, `PopupOutsideClickGuard`) |
 | Change tray icon, single-instance IPC, or autostart/shortcut | `crates/slate-win32/src/tray.rs` (`SystemTray`), `crates/slate-win32/src/instance.rs` (`SingleInstanceGuard`, `notify_running_instance_open_settings`, `set_autostart_enabled`) |
-| Change display/fullscreen probe or capture-overlay filter | `crates/slate-win32/src/display.rs` (`DisplayProbe`), `crates/slate-core/src/display.rs` (`FullscreenDebouncer`, `is_ignored_capture_overlay`) |
-| Change app launcher, Explorer reveal, or EXE picker | `crates/slate-win32/src/launcher.rs` (`launch_app_or_uri`, `open_folder`, `reveal_in_explorer`, `pick_game_target_exe`) |
+| Change display/fullscreen probe or capture-overlay filter | `crates/slate-win32/src/display.rs` (`DisplayProbe`, `scan_monitor_coverage`), `crates/slate-core/src/display.rs` (`FullscreenDebouncer`, `FullscreenState`, `window_covers_monitor`, `frame_coverage_ratio`, `is_ignored_capture_overlay`) |
+| Change app launcher, Explorer reveal, or file pickers | `crates/slate-win32/src/launcher.rs` (`launch_app_or_uri`, `open_folder`, `reveal_in_explorer`, `pick_game_target_exe`, `pick_config_export_json`, `pick_config_import_json`) |
 | Change icon extraction, window icon, or embedded `.ico`/`.rc` | `crates/slate-win32/src/icons.rs`, `crates/slate-app/build.rs`, `assets/slatehud.rc` |
 | Change CLI flags or diagnostic dump commands | `crates/slate-app/src/main.rs`, `crates/slate-app/src/cli.rs` (`CliAction`, `parse_cli`, `run_*`) |
 | Change Rainmeter read-only data migrator | `crates/slate-core/src/migrate.rs` (`inspect_rainmeter_dir`) |
@@ -90,7 +90,11 @@ cargo build --workspace --release --offline
 
 ## Known Non-Obvious Defaults & Quirks
 - `net_ping_enabled` defaults to `false`; `sys_lhm_enabled` defaults to `false`; `sys_external_sensors_enabled` defaults to `true` (HWiNFO/Afterburner SHM run out of the box in `Auto`).
-- `Config::default()` sets `opacity_preset = OpacityPreset::Dark` and `ui_animations = false`; `QuickPreset::SlateDefault` sets `Translucent` and `ui_animations = true`.
+- `Config::default()` sets `opacity_preset = OpacityPreset::Dark`, `card_opacity_override = None`, `card_corner_radius = 10`, `custom_accent_hex = None`, and `ui_animations = false`; `QuickPreset::SlateDefault` sets `Translucent`, `10 px` corners, and `ui_animations = true` (all presets clear `custom_accent_hex` and `card_opacity_override`; `Minimal` sets `8 px` corners).
+- `custom_accent_hex` (`#RRGGBB`) overrides both the base theme accent and `WindowsAccent` sync via `Config::resolved_palette`; `card_opacity_override` (`40..=100`) overrides `OpacityPreset` until a preset pill is clicked (with a smooth `0.72..=1.00` readability floor on `Daylight`).
+- `DisplayProbe` uses `EnumWindows` (excluding invisible, minimized, `DWMWA_CLOAKED != 0`, own-PID, `WS_EX_TOOLWINDOW`, shell classes, and capture overlays) with `is_zoomed` checked first in `window_covers_monitor` (so auto-hide taskbar maximized windows stay `MaximizedAutoHideTaskbar` rather than `CoversMonitor`) and per-monitor 2 s debouncing in `FullscreenState::covered_monitors`.
+- `telemetry_poll_ms` (`500..=5000`, default `1000`) and `slow_poll_on_battery` (default `false`; doubles and clamps to `3000..=5000` ms when unplugged via `Config::effective_telemetry_poll_ms`) sync live via lock-free atomics; disk/net/`UsageTracker` rates divide by actual elapsed `Instant` `dt`. Visual `QuickPreset`s preserve both fields.
+- Off-thread JSON backup uses `IFileSaveDialog` / `IFileOpenDialog` (`FOS_NOCHANGEDIR`, null owner) on background STA threads guarded by `config_dialog_open: Arc<AtomicBool>` (`DialogOpenGuard`) delivering `ConfigDialogResult` over `slate-event-bridge`.
 - `privacy_mode` masks IPs/DNS on `NetworkCardView`, masks task text/menus on `NotesCardView`, and syncs checkmarks across `SettingsView` and `SystemTray`.
 - `media_cover_accent` extracts a 12-bin HSL accent from sniffed JPEG/PNG/WebP artwork (magic bytes, never trusting extension) and drives `VisualizerCardView` colors when enabled.
 - `crates/slate-win32/src/scanners/games.rs` includes `Discord` in the platform rail icon extraction pass; `overrides` support exact `id:` / full-ID rules ahead of substring matching.

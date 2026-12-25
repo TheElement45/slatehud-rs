@@ -426,18 +426,24 @@ pub fn should_relocate_for_fullscreen(
     if !fs.stable_fullscreen {
         return false;
     }
-    let reason_matches = match fs.reason {
-        Some(FullscreenReason::CoversMonitor) => true,
-        Some(FullscreenReason::MaximizedAutoHideTaskbar) => move_on_maximized,
-        None => true,
-    };
-    if !reason_matches {
+    let Some(ext) = external else {
         return false;
-    }
-    match (external, fs.monitor_device.as_deref()) {
-        (Some(ext), Some(dev)) => ext.device_name.eq_ignore_ascii_case(dev),
-        (Some(_), None) => true,
-        (None, _) => false,
+    };
+    let reason = if !fs.covered_monitors.is_empty() {
+        match fs.reason_for_monitor(&ext.device_name) {
+            Some(r) => Some(r),
+            None => return false,
+        }
+    } else {
+        match fs.monitor_device.as_deref() {
+            Some(dev) if ext.device_name.eq_ignore_ascii_case(dev) => fs.reason,
+            Some(_) => return false,
+            None => fs.reason,
+        }
+    };
+    match reason {
+        Some(FullscreenReason::CoversMonitor) | None => true,
+        Some(FullscreenReason::MaximizedAutoHideTaskbar) => move_on_maximized,
     }
 }
 
@@ -938,15 +944,24 @@ pub fn resolve_monitor_layout<'a>(
     input.work_height_logical = target.work_area.height() as f32 / dpi_scale;
     input.is_laptop = target.kind == MonitorKind::Laptop;
     let plan = plan_layout(&input);
-    let visualizer_hidden = fullscreen.stable_fullscreen
-        && fullscreen
+    let visualizer_hidden = if !fullscreen.stable_fullscreen {
+        false
+    } else if !fullscreen.covered_monitors.is_empty() {
+        match fullscreen.reason_for_monitor(&target.device_name) {
+            Some(FullscreenReason::CoversMonitor) => true,
+            Some(FullscreenReason::MaximizedAutoHideTaskbar) => move_on_maximized,
+            None => false,
+        }
+    } else {
+        fullscreen
             .monitor_device
             .as_deref()
             .is_some_and(|dev| dev.eq_ignore_ascii_case(&target.device_name))
-        && match fullscreen.reason {
-            Some(FullscreenReason::CoversMonitor) | None => true,
-            Some(FullscreenReason::MaximizedAutoHideTaskbar) => move_on_maximized,
-        };
+            && match fullscreen.reason {
+                Some(FullscreenReason::CoversMonitor) | None => true,
+                Some(FullscreenReason::MaximizedAutoHideTaskbar) => move_on_maximized,
+            }
+    };
     Some((target, plan, visualizer_hidden))
 }
 
@@ -1070,6 +1085,21 @@ mod tests {
             ..Default::default()
         };
         assert!(should_relocate_for_fullscreen(&fs_full, Some(&mons[1]), false));
+
+        // Simultaneous maximized windows on BOTH monitors must still relocate off external
+        // even when scalar `monitor_device` points to the laptop monitor.
+        let fs_both = FullscreenState {
+            stable_fullscreen: true,
+            reason: Some(FullscreenReason::MaximizedAutoHideTaskbar),
+            monitor_device: Some(r"\\.\DISPLAY1".to_string()),
+            covered_monitors: vec![
+                (r"\\.\DISPLAY1".to_string(), FullscreenReason::MaximizedAutoHideTaskbar),
+                (r"\\.\DISPLAY2".to_string(), FullscreenReason::MaximizedAutoHideTaskbar),
+            ],
+            ..Default::default()
+        };
+        assert!(!should_relocate_for_fullscreen(&fs_both, Some(&mons[1]), false));
+        assert!(should_relocate_for_fullscreen(&fs_both, Some(&mons[1]), true));
 
         // On Auto with fullscreen covering external, cards move to laptop and Visualizer stays visible there.
         let (target, _plan, vis_hidden) = resolve_monitor_layout(

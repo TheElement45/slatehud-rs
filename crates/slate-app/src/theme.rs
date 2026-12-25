@@ -175,6 +175,7 @@ pub fn with_alpha(c: Hsla, alpha: f32) -> Hsla {
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeColors {
     pub is_light: bool,
+    pub card_radius: f32,
     pub accent: Hsla,
     pub warn: Hsla,
     pub crit: Hsla,
@@ -195,33 +196,65 @@ pub struct ThemeColors {
 impl ThemeColors {
     #[allow(dead_code)]
     pub fn from_palette(p: ThemePalette) -> Self {
-        Self::from_palette_with_contrast(p, SecondaryContrast::Standard)
+        Self::from_palette_with_options(p, SecondaryContrast::Standard, None, 10.0)
     }
 
+    #[cfg(test)]
     pub fn from_palette_with_contrast(p: ThemePalette, contrast: SecondaryContrast) -> Self {
+        Self::from_palette_with_options(p, contrast, None, 10.0)
+    }
+
+    pub fn from_palette_with_options(
+        p: ThemePalette,
+        contrast: SecondaryContrast,
+        card_opacity_override: Option<u8>,
+        card_corner_radius: f32,
+    ) -> Self {
+        let card_radius = card_corner_radius.clamp(0.0, 24.0);
         let luma = 0.2126 * f32::from(p.card_fill.r)
             + 0.7152 * f32::from(p.card_fill.g)
             + 0.0722 * f32::from(p.card_fill.b);
         let is_light = luma >= 128.0;
 
         if is_light {
-            // Light-theme opacity floor keeps Daylight crisp & bright even over pure black wallpapers.
-            let raw_a = f32::from(p.card_fill.a) / 255.0;
-            let floor_a = if p.card_fill.a >= 160 {
-                0.96
-            } else if p.card_fill.a >= 100 {
-                0.86
-            } else {
-                0.76
-            };
-            let card_fill = Hsla {
-                a: raw_a.max(floor_a),
-                ..to_hsla(p.card_fill)
+            // Preserve v1.1.2 stepped opacity floors for presets; map custom 40%–100% smoothly
+            // onto 72%–100% alpha so Daylight stays legible even over pure black wallpapers.
+            let (card_fill, stroke_a, divider_a, lift_std_text) = match card_opacity_override {
+                Some(pct) => {
+                    let pct_c = pct.clamp(40, 100);
+                    let t = f32::from(pct_c - 40) / 60.0;
+                    let fill = Hsla {
+                        a: 0.72 + t * 0.28,
+                        ..to_hsla(p.card_fill)
+                    };
+                    (fill, 0.14 + (1.0 - t) * 0.08, 0.12 + (1.0 - t) * 0.06, pct_c < 75)
+                }
+                None => {
+                    let raw_a = f32::from(p.card_fill.a) / 255.0;
+                    let floor_a = if p.card_fill.a >= 160 {
+                        0.96
+                    } else if p.card_fill.a >= 100 {
+                        0.86
+                    } else {
+                        0.76
+                    };
+                    let fill = Hsla {
+                        a: raw_a.max(floor_a),
+                        ..to_hsla(p.card_fill)
+                    };
+                    (fill, 0.14, 0.12, false)
+                }
             };
             let (secondary, muted) = match contrast {
                 SecondaryContrast::Standard => (
-                    with_alpha(to_hsla(CoreRgba::new(30, 41, 59, 255)), 0.90), // #1E293B
-                    with_alpha(to_hsla(CoreRgba::new(51, 65, 85, 255)), 0.80), // #334155
+                    with_alpha(
+                        to_hsla(CoreRgba::new(30, 41, 59, 255)),
+                        if lift_std_text { 0.94 } else { 0.90 },
+                    ), // #1E293B
+                    with_alpha(
+                        to_hsla(CoreRgba::new(51, 65, 85, 255)),
+                        if lift_std_text { 0.88 } else { 0.80 },
+                    ), // #334155
                 ),
                 SecondaryContrast::High => (
                     with_alpha(to_hsla(CoreRgba::new(15, 23, 42, 255)), 0.95), // #0F172A
@@ -235,6 +268,7 @@ impl ThemeColors {
             let dark_ink = CoreRgba::new(15, 23, 42, 255); // #0F172A
             Self {
                 is_light: true,
+                card_radius,
                 accent: to_hsla(p.accent),
                 warn: to_hsla(p.warn),
                 crit: to_hsla(p.crit),
@@ -243,10 +277,10 @@ impl ThemeColors {
                 muted,
                 text: with_alpha(to_hsla(dark_ink), 0.96),
                 card_fill,
-                card_stroke: with_alpha(to_hsla(dark_ink), 0.14),
+                card_stroke: with_alpha(to_hsla(dark_ink), stroke_a),
                 bar_back: with_alpha(to_hsla(dark_ink), 0.14),
                 history2: to_hsla(p.history2),
-                divider: with_alpha(to_hsla(dark_ink), 0.12),
+                divider: with_alpha(to_hsla(dark_ink), divider_a),
                 pill: with_alpha(to_hsla(dark_ink), 0.06),
                 // Soft cool-tinted light surface avoids glaring solid white boxes.
                 input_fill: to_hsla(CoreRgba::new(233, 238, 246, 255)),
@@ -293,6 +327,7 @@ impl ThemeColors {
             };
             Self {
                 is_light: false,
+                card_radius,
                 accent: to_hsla(p.accent),
                 warn: to_hsla(p.warn),
                 crit: to_hsla(p.crit),
@@ -310,6 +345,13 @@ impl ThemeColors {
                 visualizer_gradient: p.visualizer_gradient,
             }
         }
+    }
+
+    /// Derives a proportional, clamped inner element radius from `card_radius`
+    /// so `0 px` cards look crisp and `24 px` cards never clip inner controls.
+    pub fn inner_radius(&self, base_px: f32, max_px: f32) -> f32 {
+        let ratio = (self.card_radius / 10.0).clamp(0.0, 2.4);
+        (base_px * ratio).clamp(0.0, max_px)
     }
 
     pub fn alert_warn_bar(&self) -> Hsla {
@@ -532,7 +574,7 @@ pub fn disk_io_bar_pct(rate_bps: f64, log_scale: bool, max_bps: u64) -> f32 {
 pub fn card_container(colors: ThemeColors, scale: f32) -> gpui::Div {
     div()
         .size_full()
-        .rounded(px(10.0 * scale))
+        .rounded(px(colors.card_radius * scale))
         .bg(colors.card_fill)
         .border_1()
         .border_color(colors.card_stroke)
@@ -553,7 +595,7 @@ pub fn progress_bar(
 ) -> impl IntoElement {
     let clamped = pct.clamp(0.0, 100.0);
     let h = height_px * scale;
-    let radius = h * 0.5;
+    let radius = (h * 0.5).min(colors.card_radius * scale);
     canvas(
         move |bounds, _, _| (bounds, clamped),
         move |bounds, (_, pct_val), window, _| {
@@ -663,7 +705,7 @@ pub fn pill_badge(
     div()
         .w(px(width_px * scale))
         .h(px(height_px * scale))
-        .rounded(px(4.5 * scale))
+        .rounded(px(colors.inner_radius(4.5, 7.5) * scale))
         .bg(colors.pill)
         .border_1()
         .border_color(colors.divider)
@@ -914,6 +956,36 @@ mod tests {
         assert!(max.muted.a >= high.muted.a);
         // Daylight input surface is soft cool tint, not solid pure white (1.0, 1.0, 1.0).
         assert!(glass_preset.input_fill.l < 0.96);
+
+        // Continuous custom opacity maps smoothly across 40%–100% onto 0.72–1.00 on Daylight
+        // and lifts borders & standard secondary/muted text below 75% to preserve legibility.
+        let custom_40 = ThemeColors::from_palette_with_options(
+            ThemeId::Daylight.palette(OpacityPreset::Dark, None),
+            SecondaryContrast::Standard,
+            Some(40),
+            0.0,
+        );
+        let custom_70 = ThemeColors::from_palette_with_options(
+            ThemeId::Daylight.palette(OpacityPreset::Dark, None),
+            SecondaryContrast::Standard,
+            Some(70),
+            10.0,
+        );
+        let custom_100 = ThemeColors::from_palette_with_options(
+            ThemeId::Daylight.palette(OpacityPreset::Dark, None),
+            SecondaryContrast::Standard,
+            Some(100),
+            24.0,
+        );
+        assert!((custom_40.card_fill.a - 0.72).abs() < 0.01);
+        assert!(custom_70.card_fill.a > custom_40.card_fill.a);
+        assert!((custom_100.card_fill.a - 1.0).abs() < 0.01);
+        assert!(custom_40.card_stroke.a > custom_100.card_stroke.a);
+        assert!(custom_40.secondary.a > dark_preset.secondary.a);
+        assert!(custom_40.muted.a > dark_preset.muted.a);
+        assert_eq!(custom_40.inner_radius(8.0, 12.0), 0.0);
+        assert!((custom_70.inner_radius(8.0, 12.0) - 8.0).abs() < 1e-4);
+        assert!((custom_100.inner_radius(8.0, 12.0) - 12.0).abs() < 1e-4);
     }
 
     #[test]

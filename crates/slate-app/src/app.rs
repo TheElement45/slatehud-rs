@@ -1,6 +1,6 @@
 //! Phase 5 `gpui` desktop shell runtime for all 9 SlateHUD widget cards:
 //! - Hot-reloadable `config.toml` + startup `DesktopTidy` re-apply
-//! - Deadline-based 1 Hz telemetry worker (`TelemetryEngine`, `BatteryMonitor`, `NetworkMonitor`, `UsageTracker`)
+//! - Deadline-based configurable telemetry worker (`TelemetryEngine`, `BatteryMonitor`, `NetworkMonitor`, `UsageTracker`)
 //! - Event-driven bridge across `DisplayProbe`, `SystemTray`, `AccentWatcher`, `VisualizerEngine`,
 //!   `MediaEngine`, `AudioController`, async `scan_apps`, and async `scan_games`
 //! - 1 frameless transparent desktop-pinned `gpui` HWND per card (`System`, `Disks`, `Network`,
@@ -11,6 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -39,10 +40,12 @@ use slate_win32::{
 use crate::menu::ContextMenuController;
 use crate::settings::{
     SettingsController, close_settings_window, notify_settings, open_settings_window,
+    refresh_all_settings_inputs,
 };
 use crate::state::{
-    AppState, TelemetryTick, WorkerCommand, dismiss_menu, legacy_rainmeter_skin_dir,
-    notify_all_cards, notify_card, seed_file_from_legacy_once, sync_all_viewports,
+    AppState, ConfigDialogKind, ConfigDialogResult, TelemetryTick, WorkerCommand,
+    apply_config_replacement, dismiss_menu, legacy_rainmeter_skin_dir, notify_all_cards,
+    notify_card, seed_file_from_legacy_once, sync_all_viewports,
 };
 use crate::widgets::{
     AppsCardView, BatteryCardView, DisksCardView, GamesCardView, NetworkCardView, NotesCardView,
@@ -61,6 +64,7 @@ enum ShellEvent {
     Telemetry(Box<TelemetryTick>),
     ConfigReloaded(Config),
     DnsFeedback(String),
+    ConfigDialog(ConfigDialogResult),
 }
 
 fn extract_win32_hwnd(window: &Window) -> Option<isize> {
@@ -109,6 +113,8 @@ fn run_telemetry_worker(
     tick_tx: Sender<Box<TelemetryTick>>,
     cfg_tx: Sender<Config>,
     initial_poll: BatteryMonitor,
+    poll_ms_atomic: Arc<AtomicU32>,
+    slow_batt_atomic: Arc<AtomicBool>,
 ) {
     let mut cfg = initial_cfg;
     let mut cfg_loader = ConfigLoader::new(cfg_path).ok();
@@ -119,6 +125,17 @@ fn run_telemetry_worker(
 
     let mut last_wan_v4: Option<String> = None;
     let mut last_wan_v6: Option<String> = None;
+    let mut last_usage_tick: Option<Instant> = None;
+    let mut last_wan_check = Instant::now();
+
+    let effective_interval = |poll_a: &AtomicU32, slow_a: &AtomicBool, on_batt: bool| -> Duration {
+        let probe = Config {
+            telemetry_poll_ms: poll_a.load(Ordering::Acquire),
+            slow_poll_on_battery: slow_a.load(Ordering::Acquire),
+            ..Config::default()
+        };
+        Duration::from_millis(u64::from(probe.effective_telemetry_poll_ms(on_batt)))
+    };
 
     let poll_once = |cfg: &Config,
                          fetch_wan: bool,
@@ -126,8 +143,16 @@ fn run_telemetry_worker(
                          battery_mon: &mut BatteryMonitor,
                          net_mon: &mut NetworkMonitor,
                          usage: &mut UsageTracker,
+                         last_usage_tick: &mut Option<Instant>,
                          last_wan_v4: &mut Option<String>,
-                         last_wan_v6: &mut Option<String>| {
+                         last_wan_v6: &mut Option<String>|
+     -> bool {
+        let poll_now = Instant::now();
+        let dt = last_usage_tick
+            .map(|prev| poll_now.saturating_duration_since(prev).as_secs_f64().max(0.25))
+            .unwrap_or(1.0);
+        *last_usage_tick = Some(poll_now);
+
         let now_unix = now_unix_secs();
         let boot_unix = system_boot_unix_secs();
         let local_now = Zoned::now();
@@ -137,7 +162,7 @@ fn run_telemetry_worker(
         let reading = engine.poll(cfg, on_battery);
         let (net, net_raw) = net_mon.poll(cfg, fetch_wan);
         let disk_raw = disk_raw_map(&reading.disks.drives);
-        let u = usage.step(now_unix, boot_unix, &local_now, &disk_raw, &net_raw, 1.0);
+        let u = usage.step(now_unix, boot_unix, &local_now, &disk_raw, &net_raw, dt);
 
         let mut wan_v4_updated = None;
         if net.wan.ipv4.is_some() && net.wan.ipv4 != *last_wan_v4 {
@@ -162,24 +187,26 @@ fn run_telemetry_worker(
             wan_v4_updated,
             wan_v6_updated,
         }));
+        on_battery
     };
 
     // Prime baseline & initial WAN lookup immediately so cards render real data on open.
-    poll_once(
+    let mut on_battery = poll_once(
         &cfg,
         true,
         &mut engine,
         &mut battery_mon,
         &mut net_mon,
         &mut usage,
+        &mut last_usage_tick,
         &mut last_wan_v4,
         &mut last_wan_v6,
     );
 
-    // Steady deadline-based 1.0 s cadence (clamped if behind after sleep/wake).
-    let interval = Duration::from_secs(1);
-    let mut next_tick = Instant::now() + interval;
-    let mut tick_count: u64 = 0;
+    // Steady deadline-based cadence driven by `telemetry_poll_ms` & `slow_poll_on_battery`
+    // (clamped if behind after sleep/wake).
+    let mut last_interval = effective_interval(&poll_ms_atomic, &slow_batt_atomic, on_battery);
+    let mut next_tick = Instant::now() + last_interval;
 
     loop {
         let now = Instant::now();
@@ -189,7 +216,18 @@ fn run_telemetry_worker(
         match cmd_rx.recv_timeout(timeout) {
             Ok(WorkerCommand::UpdateConfig(next)) => {
                 cfg = next;
+                poll_ms_atomic.store(cfg.telemetry_poll_ms, Ordering::Release);
+                slow_batt_atomic.store(cfg.slow_poll_on_battery, Ordering::Release);
                 usage.set_reset_hour(cfg.daily_reset_hour);
+                let next_interval =
+                    effective_interval(&poll_ms_atomic, &slow_batt_atomic, on_battery);
+                if next_interval != last_interval {
+                    last_interval = next_interval;
+                    let anchor = last_usage_tick.unwrap_or_else(Instant::now);
+                    let target = anchor + next_interval;
+                    let cur = Instant::now();
+                    next_tick = if target <= cur { cur } else { target };
+                }
                 continue;
             }
             Ok(WorkerCommand::RefreshWan) => {
@@ -221,7 +259,9 @@ fn run_telemetry_worker(
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {
-                // Advance deadline cleanly by exactly 1 s; clamp if we fell far behind.
+                let interval =
+                    effective_interval(&poll_ms_atomic, &slow_batt_atomic, on_battery);
+                last_interval = interval;
                 next_tick += interval;
                 let after = Instant::now();
                 if next_tick < after {
@@ -235,6 +275,8 @@ fn run_telemetry_worker(
                     let reloaded = loader.config().clone();
                     if reloaded != cfg {
                         cfg = reloaded;
+                        poll_ms_atomic.store(cfg.telemetry_poll_ms, Ordering::Release);
+                        slow_batt_atomic.store(cfg.slow_poll_on_battery, Ordering::Release);
                         usage.set_reset_hour(cfg.daily_reset_hour);
                         let _ = cfg_tx.try_send(cfg.clone());
                     }
@@ -242,18 +284,26 @@ fn run_telemetry_worker(
             }
         }
 
-        tick_count = tick_count.wrapping_add(1);
-        let check_wan = force_wan || tick_count % 15 == 0;
-        poll_once(
+        let check_wan = force_wan || last_wan_check.elapsed() >= Duration::from_secs(15);
+        if check_wan {
+            last_wan_check = Instant::now();
+        }
+        on_battery = poll_once(
             &cfg,
             check_wan,
             &mut engine,
             &mut battery_mon,
             &mut net_mon,
             &mut usage,
+            &mut last_usage_tick,
             &mut last_wan_v4,
             &mut last_wan_v6,
         );
+        let next_interval = effective_interval(&poll_ms_atomic, &slow_batt_atomic, on_battery);
+        if next_interval != last_interval {
+            last_interval = next_interval;
+            next_tick = Instant::now() + next_interval;
+        }
     }
 }
 
@@ -388,13 +438,20 @@ pub fn run_shell(debug_desktop: bool) {
     let (tick_tx, tick_rx) = bounded::<Box<TelemetryTick>>(8);
     let (cfg_tx, cfg_rx) = bounded::<Config>(8);
     let (dns_fb_tx, dns_fb_rx) = bounded::<String>(8);
+    let (config_dialog_tx, config_dialog_rx) = bounded::<ConfigDialogResult>(4);
     let (apps_scan_tx, apps_scan_rx) = bounded::<AppScanReport>(4);
     let (games_scan_tx, games_scan_rx) = bounded::<GameScanReport>(4);
+
+    let telemetry_poll_ms_atomic = Arc::new(AtomicU32::new(cfg.telemetry_poll_ms));
+    let slow_poll_on_battery_atomic = Arc::new(AtomicBool::new(cfg.slow_poll_on_battery));
+    let config_dialog_open = Arc::new(AtomicBool::new(false));
 
     let worker_handle = {
         let cfg_clone = cfg.clone();
         let cfg_path_clone = cfg_path.clone();
         let cache_dir_clone = cache_dir.clone();
+        let poll_ms_worker = Arc::clone(&telemetry_poll_ms_atomic);
+        let slow_batt_worker = Arc::clone(&slow_poll_on_battery_atomic);
         thread::Builder::new()
             .name("slate-telemetry-worker".to_string())
             .spawn(move || {
@@ -406,6 +463,8 @@ pub fn run_shell(debug_desktop: bool) {
                     tick_tx,
                     cfg_tx,
                     initial_batt_mon,
+                    poll_ms_worker,
+                    slow_batt_worker,
                 );
             })
             .expect("failed to spawn slate-telemetry-worker thread")
@@ -495,6 +554,10 @@ pub fn run_shell(debug_desktop: bool) {
                         Ok(s) => ShellEvent::DnsFeedback(s),
                         Err(_) => break,
                     },
+                    recv(config_dialog_rx) -> msg => match msg {
+                        Ok(r) => ShellEvent::ConfigDialog(r),
+                        Err(_) => break,
+                    },
                 };
                 if bridge_tx.send_blocking(ev).is_err() {
                     break;
@@ -551,6 +614,10 @@ pub fn run_shell(debug_desktop: bool) {
                 last_wan_v6_at: "Never".to_string(),
                 last_manual_refresh: None,
                 dns_status_note: None,
+                config_backup_status: None,
+                config_dialog_open: Arc::clone(&config_dialog_open),
+                telemetry_poll_ms_atomic: Arc::clone(&telemetry_poll_ms_atomic),
+                slow_poll_on_battery_atomic: Arc::clone(&slow_poll_on_battery_atomic),
                 media: initial_media,
                 audio: initial_audio,
                 notes_store,
@@ -570,6 +637,7 @@ pub fn run_shell(debug_desktop: bool) {
                 settings: SettingsController::default(),
                 worker_tx: worker_tx.clone(),
                 dns_feedback_tx: dns_fb_tx.clone(),
+                config_dialog_tx: config_dialog_tx.clone(),
                 apps_scan_tx: apps_scan_tx.clone(),
                 games_scan_tx: games_scan_tx.clone(),
                 tray: Rc::clone(&tray),
@@ -912,6 +980,7 @@ pub fn run_shell(debug_desktop: bool) {
                                     let mut s = st.borrow_mut();
                                     s.windows_accent = rgb;
                                     s.cfg.theme == ThemeId::WindowsAccent
+                                        && s.cfg.custom_accent_hex.is_none()
                                 };
                                 if is_accent_theme {
                                     notify_all_cards(&st, cx);
@@ -1121,6 +1190,7 @@ pub fn run_shell(debug_desktop: bool) {
                                 if power_changed || batt_vis_changed {
                                     let vis_engine = Rc::clone(&st.borrow().vis_engine);
                                     vis_engine.set_power_state(on_battery, saver);
+                                    notify_settings(&st, cx);
                                 }
                                 if let Some(v) = sys_v {
                                     v.update(cx, |view, cx| view.on_telemetry_tick(cx));
@@ -1146,6 +1216,10 @@ pub fn run_shell(debug_desktop: bool) {
                                     s.notes_store.set_reset_hour(next_cfg.daily_reset_hour);
                                     s.tray.set_privacy_mode(next_cfg.privacy_mode);
                                     s.vis_engine.set_decay(next_cfg.visualizer_decay);
+                                    s.telemetry_poll_ms_atomic
+                                        .store(next_cfg.telemetry_poll_ms, Ordering::Release);
+                                    s.slow_poll_on_battery_atomic
+                                        .store(next_cfg.slow_poll_on_battery, Ordering::Release);
                                     s.cfg = next_cfg;
                                     s.apply_layout();
                                     s.update_net_peaks();
@@ -1153,6 +1227,52 @@ pub fn run_shell(debug_desktop: bool) {
                                 sync_all_viewports(&st, cx);
                                 notify_all_cards(&st, cx);
                                 notify_settings(&st, cx);
+                            });
+                        }
+                        ShellEvent::ConfigDialog(result) => {
+                            let st = Rc::clone(&state_ev);
+                            cx.update(|cx| match (result.kind, result.path) {
+                                (_, Ok(None)) => {
+                                    notify_settings(&st, cx);
+                                }
+                                (ConfigDialogKind::Export, Ok(Some(path))) => {
+                                    let res = st.borrow().cfg.export_json_atomic(&path);
+                                    let status = match res {
+                                        Ok(()) => (
+                                            format!("Exported backup to {}", path.display()),
+                                            false,
+                                        ),
+                                        Err(err) => (format!("Export failed: {err:#}"), true),
+                                    };
+                                    st.borrow_mut().config_backup_status = Some(status);
+                                    notify_settings(&st, cx);
+                                }
+                                (ConfigDialogKind::Import, Ok(Some(path))) => {
+                                    match Config::import_json_file(&path) {
+                                        Ok(imported) => {
+                                            apply_config_replacement(&st, imported, cx);
+                                            st.borrow_mut().config_backup_status = Some((
+                                                format!("Imported backup from {}", path.display()),
+                                                false,
+                                            ));
+                                            refresh_all_settings_inputs(&st, cx);
+                                        }
+                                        Err(err) => {
+                                            st.borrow_mut().config_backup_status =
+                                                Some((format!("Import failed: {err:#}"), true));
+                                            notify_settings(&st, cx);
+                                        }
+                                    }
+                                }
+                                (kind, Err(err)) => {
+                                    let verb = match kind {
+                                        ConfigDialogKind::Export => "Export",
+                                        ConfigDialogKind::Import => "Import",
+                                    };
+                                    st.borrow_mut().config_backup_status =
+                                        Some((format!("{verb} dialog failed: {err}"), true));
+                                    notify_settings(&st, cx);
+                                }
                             });
                         }
                         ShellEvent::DnsFeedback(msg) => {

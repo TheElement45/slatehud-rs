@@ -8,8 +8,9 @@ use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FileOpenDialog, IFileOpenDialog,
-    IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH, ShellExecuteW,
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
+    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
+    SHCreateItemFromParsingName, SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
@@ -107,6 +108,19 @@ pub fn reveal_in_explorer(path: &Path) -> Result<()> {
     })
 }
 
+fn shell_item_to_path(item: &IShellItem) -> Result<Option<PathBuf>> {
+    let raw_pwstr =
+        unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.context("GetDisplayName failed")?;
+    let _mem = OwnedCoTaskMem(raw_pwstr.0.cast());
+    // SAFETY: `raw_pwstr` is a valid NUL-terminated UTF-16 COM string freed by `_mem`.
+    let path_str = unsafe { pwstr_to_string(raw_pwstr.0) };
+    if path_str.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PathBuf::from(path_str)))
+    }
+}
+
 /// Native Win32 `IFileOpenDialog` EXE/script picker replacing `SetGameTarget.ps1`.
 /// Returns `Ok(None)` when the user cancels the dialog.
 pub fn pick_game_target_exe(
@@ -122,7 +136,9 @@ pub fn pick_game_target_exe(
 
     let flags = unsafe { dialog.GetOptions() }.context("GetOptions failed")?;
     unsafe {
-        dialog.SetOptions(flags | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM)
+        dialog.SetOptions(
+            flags | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR,
+        )
     }
     .context("SetOptions failed")?;
 
@@ -160,14 +176,97 @@ pub fn pick_game_target_exe(
     }
 
     let item = unsafe { dialog.GetResult() }.context("IFileOpenDialog::GetResult failed")?;
-    let raw_pwstr =
-        unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.context("GetDisplayName failed")?;
-    let _mem = OwnedCoTaskMem(raw_pwstr.0.cast());
-    // SAFETY: `raw_pwstr` is a valid NUL-terminated UTF-16 COM string freed by `_mem`.
-    let path_str = unsafe { pwstr_to_string(raw_pwstr.0) };
-    if path_str.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(PathBuf::from(path_str)))
+    shell_item_to_path(&item)
+}
+
+/// Native Win32 `IFileSaveDialog` JSON config export picker.
+/// Always runs on a background STA thread (never on the GPUI UI thread) and passes
+/// a null owner (`HWND::default()`) to avoid cross-thread `EnableWindow` hazards.
+/// Returns `Ok(None)` when the user cancels the dialog.
+pub fn pick_config_export_json(default_filename: &str) -> Result<Option<PathBuf>> {
+    let _com = ComInitGuard::init_sta();
+
+    // SAFETY: `IFileSaveDialog` is released automatically via COM smart pointer `Drop`.
+    let dialog: IFileSaveDialog =
+        unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER) }
+            .context("CoCreateInstance(FileSaveDialog) failed")?;
+
+    let flags = unsafe { dialog.GetOptions() }.context("GetOptions failed")?;
+    unsafe {
+        dialog.SetOptions(
+            flags | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR,
+        )
     }
+    .context("SetOptions failed")?;
+
+    let filters = [
+        COMDLG_FILTERSPEC {
+            pszName: w!("JSON Files (*.json)"),
+            pszSpec: w!("*.json"),
+        },
+        COMDLG_FILTERSPEC {
+            pszName: w!("All Files (*.*)"),
+            pszSpec: w!("*.*"),
+        },
+    ];
+    unsafe { dialog.SetFileTypes(&filters) }.context("SetFileTypes failed")?;
+    unsafe { dialog.SetFileTypeIndex(1) }.context("SetFileTypeIndex failed")?;
+    unsafe { dialog.SetDefaultExtension(w!("json")) }.context("SetDefaultExtension failed")?;
+
+    let name_w = HSTRING::from(default_filename);
+    unsafe { dialog.SetFileName(&name_w) }.context("SetFileName failed")?;
+    unsafe { dialog.SetTitle(w!("Export SlateHUD Config")) }.context("SetTitle failed")?;
+
+    match unsafe { dialog.Show(Some(HWND::default())) } {
+        Ok(()) => {}
+        Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+        Err(err) => return Err(err).context("IFileSaveDialog::Show failed"),
+    }
+
+    let item = unsafe { dialog.GetResult() }.context("IFileSaveDialog::GetResult failed")?;
+    shell_item_to_path(&item)
+}
+
+/// Native Win32 `IFileOpenDialog` JSON config import picker.
+/// Always runs on a background STA thread (never on the GPUI UI thread) and passes
+/// a null owner (`HWND::default()`) to avoid cross-thread `EnableWindow` hazards.
+/// Returns `Ok(None)` when the user cancels the dialog.
+pub fn pick_config_import_json() -> Result<Option<PathBuf>> {
+    let _com = ComInitGuard::init_sta();
+
+    // SAFETY: `IFileOpenDialog` is released automatically via COM smart pointer `Drop`.
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }
+            .context("CoCreateInstance(FileOpenDialog) failed")?;
+
+    let flags = unsafe { dialog.GetOptions() }.context("GetOptions failed")?;
+    unsafe {
+        dialog.SetOptions(
+            flags | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR,
+        )
+    }
+    .context("SetOptions failed")?;
+
+    let filters = [
+        COMDLG_FILTERSPEC {
+            pszName: w!("JSON Files (*.json)"),
+            pszSpec: w!("*.json"),
+        },
+        COMDLG_FILTERSPEC {
+            pszName: w!("All Files (*.*)"),
+            pszSpec: w!("*.*"),
+        },
+    ];
+    unsafe { dialog.SetFileTypes(&filters) }.context("SetFileTypes failed")?;
+    unsafe { dialog.SetFileTypeIndex(1) }.context("SetFileTypeIndex failed")?;
+    unsafe { dialog.SetTitle(w!("Import SlateHUD Config")) }.context("SetTitle failed")?;
+
+    match unsafe { dialog.Show(Some(HWND::default())) } {
+        Ok(()) => {}
+        Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+        Err(err) => return Err(err).context("IFileOpenDialog::Show failed"),
+    }
+
+    let item = unsafe { dialog.GetResult() }.context("IFileOpenDialog::GetResult failed")?;
+    shell_item_to_path(&item)
 }

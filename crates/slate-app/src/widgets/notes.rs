@@ -273,7 +273,7 @@ impl Render for NotesCardView {
                     .id(("notes-tab", usize::from(p)))
                     .w(px(16.0 * scale))
                     .h(px(16.0 * scale))
-                    .rounded(px(3.5 * scale))
+                    .rounded(px(colors.inner_radius(3.5, 6.0) * scale))
                     .bg(if active {
                         with_alpha(colors.accent, 0.22)
                     } else {
@@ -358,7 +358,7 @@ impl Render for NotesCardView {
                     .flex_1()
                     .min_h(px(26.0 * scale))
                     .px(px(5.0 * scale))
-                    .rounded(px(5.0 * scale))
+                    .rounded(px(colors.inner_radius(5.0, 9.0) * scale))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -378,7 +378,7 @@ impl Render for NotesCardView {
                             .flex_shrink_0()
                             .w(px(13.0 * scale))
                             .h(px(13.0 * scale))
-                            .rounded(px(3.5 * scale))
+                            .rounded(px(colors.inner_radius(3.5, 6.0) * scale))
                             .bg(if done {
                                 colors.accent
                             } else {
@@ -645,7 +645,7 @@ impl Render for NotesCardView {
                         .id(id)
                         .flex_1()
                         .h(px(20.0 * scale))
-                        .rounded(px(4.0 * scale))
+                        .rounded(px(colors.inner_radius(4.0, 6.0) * scale))
                         .bg(if accent {
                             with_alpha(colors.crit, 0.22)
                         } else {

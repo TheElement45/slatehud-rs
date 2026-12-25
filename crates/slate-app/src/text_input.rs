@@ -48,6 +48,7 @@ pub struct InlineTextInput {
     colors: ThemeColors,
     scale: f32,
     text_scale: f32,
+    invalid: bool,
     is_focused: bool,
     pending_focus: bool,
     focus_handle: FocusHandle,
@@ -77,6 +78,7 @@ impl InlineTextInput {
             colors,
             scale,
             text_scale: 1.0,
+            invalid: false,
             is_focused: false,
             pending_focus: false,
             focus_handle: cx.focus_handle(),
@@ -112,6 +114,10 @@ impl InlineTextInput {
 
     pub fn set_text_scale(&mut self, text_scale: f32) {
         self.text_scale = text_scale.clamp(0.90, 1.20);
+    }
+
+    pub fn set_invalid(&mut self, invalid: bool) {
+        self.invalid = invalid;
     }
 
     pub fn set_text(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
@@ -447,7 +453,9 @@ impl Render for InlineTextInput {
             None
         };
 
-        let border_color = if focused {
+        let border_color = if self.invalid {
+            with_alpha(colors.crit, if focused { 0.85 } else { 0.60 })
+        } else if focused {
             colors.accent
         } else if colors.is_light {
             colors.card_stroke
@@ -548,7 +556,7 @@ impl Render for InlineTextInput {
             .min_w_0()
             .h(px(opts.height_px * scale))
             .px(px(6.0 * scale))
-            .rounded(px(5.0 * scale))
+            .rounded(px(colors.inner_radius(5.0, 9.0) * scale))
             .bg(input_bg)
             .border_1()
             .border_color(border_color)

@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 use slate_core::{
-    CaptureOverlayInfo, DisplayEvent, DisplaySnapshot, FullscreenDebouncer, FullscreenState,
-    MonitorInfo, MonitorKind, PixelRect, frame_covers_monitor, is_ignored_capture_overlay,
-    pick_monitor_for_rect,
+    CaptureOverlayInfo, DisplayEvent, DisplaySnapshot, FullscreenDebouncer, FullscreenReason,
+    FullscreenState, MonitorInfo, MonitorKind, PixelRect, is_ignored_capture_overlay,
+    window_covers_monitor,
 };
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -27,7 +27,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MONITORINFOEXW, MonitorFromWindow,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -38,8 +39,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Shell::{ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, GetScaleFactorForMonitor, SHAppBarMessage};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, MONITORINFOF_PRIMARY,
+    EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MONITORINFOF_PRIMARY,
+    WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -148,7 +150,8 @@ fn probe_loop(
     debug_desktop: bool,
 ) {
     let current_pid = std::process::id();
-    let mut debouncer = FullscreenDebouncer::new(FullscreenDebouncer::DEFAULT_DEBOUNCE);
+    let mut debouncers: HashMap<String, FullscreenDebouncer> = HashMap::new();
+    let mut last_stable_reasons: HashMap<String, FullscreenReason> = HashMap::new();
     let mut last_fs = FullscreenState::default();
     let mut last_monitor_scan = Instant::now();
 
@@ -170,6 +173,16 @@ fn probe_loop(
             let scanned = enumerate_monitors();
             if scanned != monitors {
                 monitors = scanned;
+                debouncers.retain(|dev, _| {
+                    monitors
+                        .iter()
+                        .any(|m| m.device_name.eq_ignore_ascii_case(dev))
+                });
+                last_stable_reasons.retain(|dev, _| {
+                    monitors
+                        .iter()
+                        .any(|m| m.device_name.eq_ignore_ascii_case(dev))
+                });
                 if let Ok(mut snap) = shared_snapshot.lock() {
                     snap.monitors = monitors.clone();
                 }
@@ -180,11 +193,78 @@ fn probe_loop(
             }
         }
 
-        let mut next_fs = inspect_foreground_fullscreen(&monitors, current_pid);
-        let stable_flipped = debouncer.update(next_fs.raw_fullscreen, now);
-        next_fs.stable_fullscreen = debouncer.stable();
-        next_fs.pending_transition = debouncer.pending_target();
+        let scan = scan_monitor_coverage(&monitors, current_pid);
+        let mut any_stable_flipped = false;
+        let mut covered_monitors: Vec<(String, FullscreenReason)> = Vec::new();
+        let mut pending_transition: Option<bool> = None;
 
+        for mon in &monitors {
+            let live_hit = scan.per_monitor.get(&mon.device_name);
+            let raw = live_hit.is_some();
+            let deb = debouncers
+                .entry(mon.device_name.clone())
+                .or_insert_with(|| FullscreenDebouncer::new(FullscreenDebouncer::DEFAULT_DEBOUNCE));
+            if let Some(flipped) = deb.update(raw, now) {
+                any_stable_flipped = true;
+                if !flipped {
+                    last_stable_reasons.remove(&mon.device_name);
+                }
+            }
+            if pending_transition.is_none() {
+                pending_transition = deb.pending_target();
+            }
+            if deb.stable() {
+                let reason = live_hit
+                    .map(|entry| entry.reason)
+                    .or_else(|| last_stable_reasons.get(&mon.device_name).copied())
+                    .unwrap_or(FullscreenReason::MaximizedAutoHideTaskbar);
+                last_stable_reasons.insert(mon.device_name.clone(), reason);
+                covered_monitors.push((mon.device_name.clone(), reason));
+            }
+        }
+        covered_monitors.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Choose the most relevant representative monitor/window for scalar fields & debug logs.
+        let representative = scan.per_monitor.iter().max_by_key(|(dev, entry)| {
+            let is_covers = entry.reason == FullscreenReason::CoversMonitor;
+            let is_fg_mon = scan
+                .foreground_monitor
+                .as_deref()
+                .is_some_and(|fg| fg.eq_ignore_ascii_case(dev));
+            (is_covers, is_fg_mon)
+        });
+
+        let (monitor_device, reason, fg_class, fg_proc, fg_title) =
+            if let Some((dev, entry)) = representative {
+                (
+                    Some(dev.clone()),
+                    Some(entry.reason),
+                    entry.class_name.clone(),
+                    entry.process_name.clone(),
+                    entry.title.clone(),
+                )
+            } else if let Some((dev, r)) = covered_monitors.first() {
+                (Some(dev.clone()), Some(*r), String::new(), String::new(), String::new())
+            } else {
+                (None, None, String::new(), String::new(), String::new())
+            };
+
+        let next_fs = FullscreenState {
+            raw_fullscreen: !scan.per_monitor.is_empty(),
+            stable_fullscreen: !covered_monitors.is_empty(),
+            pending_transition,
+            reason,
+            monitor_device,
+            covered_monitors,
+            foreground_class: fg_class,
+            foreground_process: fg_proc,
+            foreground_title: fg_title,
+            ignored_overlay: scan.ignored_overlay,
+        };
+
+        let stable_changed = any_stable_flipped
+            || next_fs.stable_fullscreen != last_fs.stable_fullscreen
+            || next_fs.covered_monitors != last_fs.covered_monitors;
         let raw_changed = next_fs.raw_fullscreen != last_fs.raw_fullscreen
             || next_fs.pending_transition != last_fs.pending_transition
             || next_fs.reason != last_fs.reason
@@ -193,7 +273,7 @@ fn probe_loop(
             || next_fs.foreground_process != last_fs.foreground_process
             || next_fs.ignored_overlay != last_fs.ignored_overlay;
 
-        if raw_changed || stable_flipped.is_some() {
+        if raw_changed || stable_changed {
             if let Ok(mut snap) = shared_snapshot.lock() {
                 snap.fullscreen = next_fs.clone();
             }
@@ -208,9 +288,10 @@ fn probe_loop(
                         );
                     } else {
                         eprintln!(
-                            "[display] raw_fullscreen={} pending={:?} reason={:?} proc={:?} class={:?}",
+                            "[display] raw_fullscreen={} pending={:?} mon={:?} reason={:?} proc={:?} class={:?}",
                             next_fs.raw_fullscreen,
                             next_fs.pending_transition,
+                            next_fs.monitor_device,
                             next_fs.reason.map(|r| r.as_str()),
                             next_fs.foreground_process,
                             next_fs.foreground_class
@@ -220,11 +301,14 @@ fn probe_loop(
                 let _ = events_tx.try_send(DisplayEvent::FullscreenRawChanged(next_fs.clone()));
             }
 
-            if let Some(stable) = stable_flipped {
+            if stable_changed {
                 if debug_desktop {
                     eprintln!(
-                        "[display] STABLE fullscreen={stable} proc={:?} class={:?}",
-                        next_fs.foreground_process, next_fs.foreground_class
+                        "[display] STABLE fullscreen={} covered={:?} proc={:?} class={:?}",
+                        next_fs.stable_fullscreen,
+                        next_fs.covered_monitors,
+                        next_fs.foreground_process,
+                        next_fs.foreground_class
                     );
                 }
                 let _ = events_tx.try_send(DisplayEvent::FullscreenStableChanged(next_fs));
@@ -233,90 +317,180 @@ fn probe_loop(
     }
 }
 
-fn inspect_foreground_fullscreen(monitors: &[MonitorInfo], current_pid: u32) -> FullscreenState {
-    // SAFETY: reading current foreground window handle.
-    let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd.0.is_null() {
-        return FullscreenState::default();
+struct CoveringWindowEntry {
+    reason: FullscreenReason,
+    class_name: String,
+    process_name: String,
+    title: String,
+}
+
+struct WindowCoverageScan {
+    per_monitor: HashMap<String, CoveringWindowEntry>,
+    foreground_monitor: Option<String>,
+    ignored_overlay: Option<CaptureOverlayInfo>,
+}
+
+struct EnumWindowsCtx<'a> {
+    monitors: &'a [MonitorInfo],
+    current_pid: u32,
+    fg_hwnd: HWND,
+    taskbar_autohide: bool,
+    per_monitor: HashMap<String, CoveringWindowEntry>,
+    ignored_overlay: Option<CaptureOverlayInfo>,
+}
+
+fn monitor_for_hwnd<'a>(hwnd: HWND, monitors: &'a [MonitorInfo]) -> Option<&'a MonitorInfo> {
+    // SAFETY: read-only monitor lookup for a validated `HWND`.
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if hmon.0.is_null() {
+        return None;
     }
-    // SAFETY: basic window validity/visibility queries.
-    if !unsafe { IsWindow(Some(hwnd)) }.as_bool()
-        || !unsafe { IsWindowVisible(hwnd) }.as_bool()
-        || unsafe { IsIconic(hwnd) }.as_bool()
-    {
-        return FullscreenState::default();
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `cbSize` is initialized to `MONITORINFOEXW` size.
+    if !unsafe { GetMonitorInfoW(hmon, (&raw mut info).cast::<MONITORINFO>()) }.as_bool() {
+        return None;
     }
-    if is_window_cloaked(hwnd) {
-        return FullscreenState::default();
+    let dev = utf16_nul_to_string(&info.szDevice);
+    monitors
+        .iter()
+        .find(|m| m.device_name.eq_ignore_ascii_case(&dev))
+}
+
+fn scan_monitor_coverage(monitors: &[MonitorInfo], current_pid: u32) -> WindowCoverageScan {
+    // SAFETY: read-only foreground window query used solely for tie-breaking & debug overlay tracking.
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    let foreground_monitor = if !fg_hwnd.0.is_null() {
+        monitor_for_hwnd(fg_hwnd, monitors).map(|m| m.device_name.clone())
+    } else {
+        None
+    };
+
+    let mut ctx = EnumWindowsCtx {
+        monitors,
+        current_pid,
+        fg_hwnd,
+        taskbar_autohide: is_taskbar_autohide(),
+        per_monitor: HashMap::new(),
+        ignored_overlay: None,
+    };
+
+    unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if hwnd.0.is_null() {
+            return BOOL(1);
+        }
+        // SAFETY: `ctx` outlives the synchronous `EnumWindows` call.
+        let ctx = unsafe { &mut *(lparam.0 as *mut EnumWindowsCtx<'_>) };
+
+        // SAFETY: basic window validity/visibility/minimized checks.
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+            || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+            || unsafe { IsIconic(hwnd) }.as_bool()
+        {
+            return BOOL(1);
+        }
+        if is_window_cloaked(hwnd) {
+            return BOOL(1);
+        }
+
+        // Ignore tool windows (floating overlays, popups, tooltips).
+        // SAFETY: read-only extended style query on a valid `HWND`.
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+
+        // Ignore SlateHUD's own windows.
+        let mut pid = 0u32;
+        // SAFETY: querying owning PID into stack variable.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == 0 || pid == ctx.current_pid {
+            return BOOL(1);
+        }
+
+        // Ignore Windows desktop & taskbar shell classes.
+        let class_name = window_class_name(hwnd);
+        if matches!(
+            class_name.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
+            return BOOL(1);
+        }
+
+        let Some(monitor) = monitor_for_hwnd(hwnd, ctx.monitors) else {
+            return BOOL(1);
+        };
+
+        // Fast skip if this monitor already has the strongest coverage reason recorded
+        // and this is not the foreground window we might log as an ignored overlay.
+        if ctx
+            .per_monitor
+            .get(&monitor.device_name)
+            .is_some_and(|e| e.reason == FullscreenReason::CoversMonitor)
+            && hwnd != ctx.fg_hwnd
+        {
+            return BOOL(1);
+        }
+
+        // SAFETY: read-only maximized state check.
+        let is_maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+        let Some(frame) = extended_frame_bounds(hwnd) else {
+            return BOOL(1);
+        };
+        let Some(reason) =
+            window_covers_monitor(&frame, monitor, is_maximized, ctx.taskbar_autohide)
+        else {
+            return BOOL(1);
+        };
+
+        // Only query process image name & window title for windows that actually cover a monitor.
+        let process_name = process_basename(pid);
+        let title = window_title(hwnd);
+        if let Some(token) = is_ignored_capture_overlay(&class_name, &process_name, &title) {
+            if ctx.ignored_overlay.is_none() || hwnd == ctx.fg_hwnd {
+                ctx.ignored_overlay = Some(CaptureOverlayInfo {
+                    class_name,
+                    process_name,
+                    title,
+                    matched_token: token,
+                });
+            }
+            return BOOL(1);
+        }
+
+        let should_replace = match ctx.per_monitor.get(&monitor.device_name) {
+            None => true,
+            Some(existing) => {
+                existing.reason == FullscreenReason::MaximizedAutoHideTaskbar
+                    && reason == FullscreenReason::CoversMonitor
+            }
+        };
+        if should_replace {
+            ctx.per_monitor.insert(
+                monitor.device_name.clone(),
+                CoveringWindowEntry {
+                    reason,
+                    class_name,
+                    process_name,
+                    title,
+                },
+            );
+        }
+
+        BOOL(1)
     }
 
-    let mut pid = 0u32;
-    // SAFETY: querying owning PID into stack variable.
+    // SAFETY: `ctx` lives on the stack for the entire synchronous `EnumWindows` traversal.
     unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    }
-    if pid == current_pid {
-        return FullscreenState::default();
+        let _ = EnumWindows(Some(enum_windows_proc), LPARAM((&raw mut ctx) as isize));
     }
 
-    let class_name = window_class_name(hwnd);
-    if matches!(
-        class_name.as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-    ) {
-        return FullscreenState::default();
-    }
-
-    let process_name = process_basename(pid);
-    let title = window_title(hwnd);
-
-    if let Some(token) = is_ignored_capture_overlay(&class_name, &process_name, &title) {
-        return FullscreenState {
-            raw_fullscreen: false,
-            foreground_class: class_name.clone(),
-            foreground_process: process_name.clone(),
-            foreground_title: title.clone(),
-            ignored_overlay: Some(CaptureOverlayInfo {
-                class_name,
-                process_name,
-                title,
-                matched_token: token,
-            }),
-            ..FullscreenState::default()
-        };
-    }
-
-    let Some(frame) = extended_frame_bounds(hwnd) else {
-        return FullscreenState {
-            foreground_class: class_name,
-            foreground_process: process_name,
-            foreground_title: title,
-            ..FullscreenState::default()
-        };
-    };
-
-    let Some(monitor) = pick_monitor_for_rect(monitors, &frame) else {
-        return FullscreenState {
-            foreground_class: class_name,
-            foreground_process: process_name,
-            foreground_title: title,
-            ..FullscreenState::default()
-        };
-    };
-
-    // SAFETY: read-only maximized state check.
-    let is_maximized = unsafe { IsZoomed(hwnd) }.as_bool();
-    let autohide = is_taskbar_autohide();
-    let reason = frame_covers_monitor(&frame, monitor, is_maximized, autohide);
-
-    FullscreenState {
-        raw_fullscreen: reason.is_some(),
-        reason,
-        monitor_device: Some(monitor.device_name.clone()),
-        foreground_class: class_name,
-        foreground_process: process_name,
-        foreground_title: title,
-        ..FullscreenState::default()
+    WindowCoverageScan {
+        per_monitor: ctx.per_monitor,
+        foreground_monitor,
+        ignored_overlay: ctx.ignored_overlay,
     }
 }
 

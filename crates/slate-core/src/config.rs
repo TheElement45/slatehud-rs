@@ -319,13 +319,13 @@ impl QuickPreset {
     pub const fn tooltip(self) -> &'static str {
         match self {
             Self::SlateDefault => {
-                "Amber theme, Translucent surface, Readable scale, Modern style, 100% text, Standard contrast, animations & tabular numbers on, Classic visualizer."
+                "Amber theme, Translucent surface, 10 px corners, Readable scale, Modern style, 100% text, Standard contrast, animations & tabular numbers on, Classic visualizer."
             }
             Self::Minimal => {
-                "Monochrome Stealth theme, Glass surface, Compact scale, Modern style, 95% text, Standard contrast, Dots visualizer, auto-hide on silence."
+                "Monochrome Stealth theme, Glass surface, 8 px corners, Compact scale, Modern style, 95% text, Standard contrast, Dots visualizer, auto-hide on silence."
             }
             Self::HighReadability => {
-                "Keeps your current theme. Dark surface, Readable scale, Modern style, 115% text, Max secondary contrast, tabular numbers & warning colors on."
+                "Keeps your current theme. Dark surface, 10 px corners, Readable scale, Modern style, 115% text, Max secondary contrast, tabular numbers & warning colors on."
             }
         }
     }
@@ -658,6 +658,65 @@ pub struct ThemePalette {
     pub visualizer_gradient: [GradientStop; 3],
 }
 
+impl ThemePalette {
+    /// Overrides `accent` and regenerates `visualizer_gradient` from `rgb`.
+    pub fn with_accent_rgb(mut self, rgb: (u8, u8, u8)) -> Self {
+        let (r, g, b) = rgb;
+        let tint = |base: u8, mix: f32, target: u8| -> u8 {
+            ((f32::from(base) * (1.0 - mix) + f32::from(target) * mix).round())
+                .clamp(0.0, 255.0) as u8
+        };
+        let light = Rgba::new(tint(r, 0.35, 255), tint(g, 0.35, 255), tint(b, 0.35, 255), 255);
+        let deep = Rgba::new(tint(r, 0.14, 0), tint(g, 0.14, 0), tint(b, 0.14, 0), 230);
+        self.accent = Rgba::new(r, g, b, 255);
+        self.visualizer_gradient = [
+            GradientStop::new(0.0, light),
+            GradientStop::new(0.5, self.accent),
+            GradientStop::new(1.0, deep),
+        ];
+        self
+    }
+}
+
+/// Parses `#RRGGBB` or `RRGGBB` (trimmed, case-insensitive) into `(r, g, b)`.
+pub fn parse_accent_hex(raw: &str) -> std::result::Result<(u8, u8, u8), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter #RRGGBB".to_string());
+    }
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Use 6 hex digits (#RRGGBB)".to_string());
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| "Invalid hex color".to_string())?;
+    let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| "Invalid hex color".to_string())?;
+    let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| "Invalid hex color".to_string())?;
+    Ok((r, g, b))
+}
+
+/// Validates and normalizes `#RRGGBB` or `RRGGBB` into uppercase `#RRGGBB`.
+pub fn normalize_accent_hex(raw: &str) -> Option<String> {
+    let (r, g, b) = parse_accent_hex(raw).ok()?;
+    Some(format!("#{r:02X}{g:02X}{b:02X}"))
+}
+
+pub const DEFAULT_CARD_CORNER_RADIUS: u8 = 10;
+pub const MIN_CARD_OPACITY_PCT: u8 = 40;
+pub const MAX_CARD_OPACITY_PCT: u8 = 100;
+pub const MAX_CARD_CORNER_RADIUS: u8 = 24;
+pub const DEFAULT_TELEMETRY_POLL_MS: u32 = 1000;
+pub const MIN_TELEMETRY_POLL_MS: u32 = 500;
+pub const MAX_TELEMETRY_POLL_MS: u32 = 5000;
+pub const MIN_BATTERY_SLOW_POLL_MS: u32 = 3000;
+
+fn default_card_corner_radius() -> u8 {
+    DEFAULT_CARD_CORNER_RADIUS
+}
+
+fn default_telemetry_poll_ms() -> u32 {
+    DEFAULT_TELEMETRY_POLL_MS
+}
+
 fn default_daily_reset_hour() -> u8 {
     4
 }
@@ -805,6 +864,20 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub tabular_numbers: bool,
 
+    // --- Visual customization (v1.2 Part 1) ---
+    #[serde(default)]
+    pub custom_accent_hex: Option<String>,
+    #[serde(default)]
+    pub card_opacity_override: Option<u8>,
+    #[serde(default = "default_card_corner_radius")]
+    pub card_corner_radius: u8,
+
+    // --- Performance & power (v1.2 Part 2) ---
+    #[serde(default = "default_telemetry_poll_ms")]
+    pub telemetry_poll_ms: u32,
+    #[serde(default)]
+    pub slow_poll_on_battery: bool,
+
     // --- Per-card visibility & auto-hide (v1.1) ---
     #[serde(default = "default_true")]
     pub show_system: bool,
@@ -916,6 +989,11 @@ impl Default for Config {
             text_scale: default_text_scale(),
             secondary_contrast: SecondaryContrast::Standard,
             tabular_numbers: true,
+            custom_accent_hex: None,
+            card_opacity_override: None,
+            card_corner_radius: default_card_corner_radius(),
+            telemetry_poll_ms: DEFAULT_TELEMETRY_POLL_MS,
+            slow_poll_on_battery: false,
             show_system: true,
             show_disks: true,
             show_network: true,
@@ -979,6 +1057,17 @@ impl Config {
             default_text_scale()
         };
         self.text_scale = ((ts.clamp(0.90, 1.20) * 20.0).round() / 20.0).clamp(0.90, 1.20);
+        self.custom_accent_hex = self
+            .custom_accent_hex
+            .as_deref()
+            .and_then(normalize_accent_hex);
+        self.card_opacity_override = self
+            .card_opacity_override
+            .map(|pct| pct.clamp(MIN_CARD_OPACITY_PCT, MAX_CARD_OPACITY_PCT));
+        self.card_corner_radius = self.card_corner_radius.min(MAX_CARD_CORNER_RADIUS);
+        self.telemetry_poll_ms = self
+            .telemetry_poll_ms
+            .clamp(MIN_TELEMETRY_POLL_MS, MAX_TELEMETRY_POLL_MS);
         self.temp_warn_c = self.temp_warn_c.clamp(50, 95);
         self.temp_crit_c = self.temp_crit_c.clamp((self.temp_warn_c + 5).max(60), 105);
         self.disk_warn_pct = self.disk_warn_pct.clamp(60, 95);
@@ -1034,6 +1123,96 @@ impl Config {
         self
     }
 
+    /// Converts a clamped card opacity percentage (`40..=100`) to an alpha byte (`0..=255`).
+    pub const fn opacity_pct_to_alpha(pct: u8) -> u8 {
+        let clamped = if pct < MIN_CARD_OPACITY_PCT {
+            MIN_CARD_OPACITY_PCT
+        } else if pct > MAX_CARD_OPACITY_PCT {
+            MAX_CARD_OPACITY_PCT
+        } else {
+            pct
+        };
+        ((clamped as u16 * 255 + 50) / 100) as u8
+    }
+
+    /// Parses `custom_accent_hex` if valid.
+    pub fn custom_accent_rgb(&self) -> Option<(u8, u8, u8)> {
+        self.custom_accent_hex
+            .as_deref()
+            .and_then(|s| parse_accent_hex(s).ok())
+    }
+
+    /// Effective card surface alpha (`0..=255`), honoring `card_opacity_override`
+    /// or falling back to `opacity_preset.card_alpha()`.
+    pub const fn effective_card_alpha(&self) -> u8 {
+        match self.card_opacity_override {
+            Some(pct) => Self::opacity_pct_to_alpha(pct),
+            None => self.opacity_preset.card_alpha(),
+        }
+    }
+
+    /// Effective card opacity percentage (`0..=100`) for display in Settings.
+    pub const fn effective_card_opacity_pct(&self) -> u8 {
+        match self.card_opacity_override {
+            Some(pct) => {
+                if pct < MIN_CARD_OPACITY_PCT {
+                    MIN_CARD_OPACITY_PCT
+                } else if pct > MAX_CARD_OPACITY_PCT {
+                    MAX_CARD_OPACITY_PCT
+                } else {
+                    pct
+                }
+            }
+            None => match self.opacity_preset {
+                OpacityPreset::Dark => 71,
+                OpacityPreset::Translucent => 43,
+                OpacityPreset::Glass => 33,
+            },
+        }
+    }
+
+    /// Resolves the active `ThemePalette`, applying `card_opacity_override` and
+    /// `custom_accent_hex` (which overrides both base theme accent and `windows_accent`).
+    pub fn resolved_palette(&self, windows_accent: Option<(u8, u8, u8)>) -> ThemePalette {
+        let custom_rgb = self.custom_accent_rgb();
+        let mut pal = self
+            .theme
+            .palette(self.opacity_preset, custom_rgb.or(windows_accent));
+        if let Some(pct) = self.card_opacity_override {
+            let alpha = Self::opacity_pct_to_alpha(pct);
+            pal.card_fill = pal.card_fill.with_alpha(alpha);
+            pal.cover_fill = pal.cover_fill.with_alpha(alpha);
+        }
+        if let Some(rgb) = custom_rgb {
+            pal = pal.with_accent_rgb(rgb);
+        }
+        pal
+    }
+
+    /// Effective telemetry polling interval in milliseconds.
+    ///
+    /// When `slow_poll_on_battery` is enabled and running on battery, doubles
+    /// `telemetry_poll_ms` and clamps to `3000..=5000` ms; otherwise clamps to
+    /// `500..=5000` ms.
+    pub const fn effective_telemetry_poll_ms(&self, on_battery: bool) -> u32 {
+        if self.slow_poll_on_battery && on_battery {
+            let doubled = self.telemetry_poll_ms.saturating_mul(2);
+            if doubled < MIN_BATTERY_SLOW_POLL_MS {
+                MIN_BATTERY_SLOW_POLL_MS
+            } else if doubled > MAX_TELEMETRY_POLL_MS {
+                MAX_TELEMETRY_POLL_MS
+            } else {
+                doubled
+            }
+        } else if self.telemetry_poll_ms < MIN_TELEMETRY_POLL_MS {
+            MIN_TELEMETRY_POLL_MS
+        } else if self.telemetry_poll_ms > MAX_TELEMETRY_POLL_MS {
+            MAX_TELEMETRY_POLL_MS
+        } else {
+            self.telemetry_poll_ms
+        }
+    }
+
     /// Restores only Appearance fields to `Config::default()`.
     pub fn reset_appearance(&mut self) {
         let d = Self::default();
@@ -1045,6 +1224,9 @@ impl Config {
         self.text_scale = d.text_scale;
         self.secondary_contrast = d.secondary_contrast;
         self.tabular_numbers = d.tabular_numbers;
+        self.custom_accent_hex = d.custom_accent_hex;
+        self.card_opacity_override = d.card_opacity_override;
+        self.card_corner_radius = d.card_corner_radius;
     }
 
     /// Restores only Layout & Display fields to `Config::default()`.
@@ -1120,6 +1302,13 @@ impl Config {
         self.daily_reset_hour = d.daily_reset_hour;
     }
 
+    /// Restores only App & Startup performance/power fields to `Config::default()`.
+    pub fn reset_app(&mut self) {
+        let d = Self::default();
+        self.telemetry_poll_ms = d.telemetry_poll_ms;
+        self.slow_poll_on_battery = d.slow_poll_on_battery;
+    }
+
     /// Applies one of the quick starter presets without resetting unrelated preferences.
     pub fn apply_preset(&mut self, preset: QuickPreset) {
         match preset {
@@ -1132,6 +1321,9 @@ impl Config {
                 self.secondary_contrast = SecondaryContrast::Standard;
                 self.ui_animations = true;
                 self.tabular_numbers = true;
+                self.custom_accent_hex = None;
+                self.card_opacity_override = None;
+                self.card_corner_radius = 10;
                 self.visualizer_style = VisualizerStyle::ClassicBars;
                 self.visualizer_auto_hide = false;
             }
@@ -1142,6 +1334,9 @@ impl Config {
                 self.stat_card_style = StatCardStyle::Modern;
                 self.text_scale = 0.95;
                 self.secondary_contrast = SecondaryContrast::Standard;
+                self.custom_accent_hex = None;
+                self.card_opacity_override = None;
+                self.card_corner_radius = 8;
                 self.visualizer_style = VisualizerStyle::MinimalDots;
                 self.visualizer_auto_hide = true;
             }
@@ -1154,6 +1349,9 @@ impl Config {
                 self.secondary_contrast = SecondaryContrast::Max;
                 self.tabular_numbers = true;
                 self.warning_colors_enabled = true;
+                self.custom_accent_hex = None;
+                self.card_opacity_override = None;
+                self.card_corner_radius = 10;
             }
         }
     }
@@ -1170,6 +1368,9 @@ impl Config {
                     && self.secondary_contrast == SecondaryContrast::Standard
                     && self.ui_animations
                     && self.tabular_numbers
+                    && self.custom_accent_hex.is_none()
+                    && self.card_opacity_override.is_none()
+                    && self.card_corner_radius == 10
                     && self.visualizer_style == VisualizerStyle::ClassicBars
                     && !self.visualizer_auto_hide
             }
@@ -1180,6 +1381,9 @@ impl Config {
                     && self.stat_card_style == StatCardStyle::Modern
                     && (self.text_scale - 0.95).abs() < 1e-4
                     && self.secondary_contrast == SecondaryContrast::Standard
+                    && self.custom_accent_hex.is_none()
+                    && self.card_opacity_override.is_none()
+                    && self.card_corner_radius == 8
                     && self.visualizer_style == VisualizerStyle::MinimalDots
                     && self.visualizer_auto_hide
             }
@@ -1191,6 +1395,9 @@ impl Config {
                     && self.secondary_contrast == SecondaryContrast::Max
                     && self.tabular_numbers
                     && self.warning_colors_enabled
+                    && self.custom_accent_hex.is_none()
+                    && self.card_opacity_override.is_none()
+                    && self.card_corner_radius == 10
             }
         }
     }
@@ -1248,6 +1455,29 @@ impl Config {
     /// Serializes `Config` to formatted TOML text.
     pub fn to_toml_string(&self) -> Result<String> {
         toml::to_string_pretty(self).context("serializing config.toml")
+    }
+
+    /// Serializes a normalized `Config` to pretty-printed JSON.
+    pub fn to_json_string(&self) -> Result<String> {
+        serde_json::to_string_pretty(&self.clone().normalized()).context("serializing config JSON")
+    }
+
+    /// Deserializes JSON bytes into a normalized `Config` without mutating any caller state.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        let cfg: Self = serde_json::from_slice(bytes).context("parsing config JSON")?;
+        Ok(cfg.normalized())
+    }
+
+    /// Atomically exports a normalized JSON backup of `Config` to `path`.
+    pub fn export_json_atomic(&self, path: &Path) -> Result<()> {
+        let json = self.to_json_string()?;
+        write_bytes_atomic(path, json.as_bytes())
+    }
+
+    /// Reads and validates a JSON backup file into a normalized `Config`.
+    pub fn import_json_file(path: &Path) -> Result<Self> {
+        let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::from_json_bytes(&bytes)
     }
 
     /// Loads `config.toml` from `path`, returning `Config::default()` if the file does not exist.
@@ -1530,6 +1760,9 @@ privacy_mode = true
             text_scale: 1.15,
             secondary_contrast: SecondaryContrast::Max,
             tabular_numbers: false,
+            custom_accent_hex: Some("#33AAFF".to_string()),
+            card_opacity_override: Some(62),
+            card_corner_radius: 18,
             // Layout
             layout_placement: LayoutPlacement::External,
             layout_wrap: true,
@@ -1605,6 +1838,9 @@ privacy_mode = true
         assert!((c.text_scale - d.text_scale).abs() < 1e-4);
         assert_eq!(c.secondary_contrast, d.secondary_contrast);
         assert_eq!(c.tabular_numbers, d.tabular_numbers);
+        assert_eq!(c.custom_accent_hex, d.custom_accent_hex);
+        assert_eq!(c.card_opacity_override, d.card_opacity_override);
+        assert_eq!(c.card_corner_radius, d.card_corner_radius);
         assert_eq!(c.layout_placement, LayoutPlacement::External);
         assert!(c.privacy_mode);
         assert_eq!(c.daily_reset_hour, 6);
@@ -1699,6 +1935,9 @@ privacy_mode = true
         assert_eq!(c.secondary_contrast, SecondaryContrast::Standard);
         assert!(c.ui_animations);
         assert!(c.tabular_numbers);
+        assert_eq!(c.custom_accent_hex, None);
+        assert_eq!(c.card_opacity_override, None);
+        assert_eq!(c.card_corner_radius, 10);
         assert_eq!(c.visualizer_style, VisualizerStyle::ClassicBars);
         assert!(!c.visualizer_auto_hide);
         assert!(c.matches_preset(QuickPreset::SlateDefault));
@@ -1707,6 +1946,10 @@ privacy_mode = true
         // Unrelated field stays untouched.
         assert_eq!(c.daily_reset_hour, 6);
 
+        c.custom_accent_hex = Some("#112233".to_string());
+        assert!(!c.matches_preset(QuickPreset::SlateDefault));
+        c.card_opacity_override = Some(80);
+        c.card_corner_radius = 20;
         c.apply_preset(QuickPreset::Minimal);
         assert_eq!(c.theme, ThemeId::Monochrome);
         assert_eq!(c.opacity_preset, OpacityPreset::Glass);
@@ -1714,6 +1957,9 @@ privacy_mode = true
         assert_eq!(c.stat_card_style, StatCardStyle::Modern);
         assert!((c.text_scale - 0.95).abs() < 1e-4);
         assert_eq!(c.secondary_contrast, SecondaryContrast::Standard);
+        assert_eq!(c.custom_accent_hex, None);
+        assert_eq!(c.card_opacity_override, None);
+        assert_eq!(c.card_corner_radius, 8);
         assert_eq!(c.visualizer_style, VisualizerStyle::MinimalDots);
         assert!(c.visualizer_auto_hide);
         assert!(c.matches_preset(QuickPreset::Minimal));
@@ -1722,6 +1968,9 @@ privacy_mode = true
         c.theme = ThemeId::NordFrost;
         c.tabular_numbers = false;
         c.warning_colors_enabled = false;
+        c.custom_accent_hex = Some("#AA00FF".to_string());
+        c.card_opacity_override = Some(55);
+        c.card_corner_radius = 2;
         c.apply_preset(QuickPreset::HighReadability);
         assert_eq!(c.theme, ThemeId::NordFrost);
         assert_eq!(c.opacity_preset, OpacityPreset::Dark);
@@ -1731,6 +1980,184 @@ privacy_mode = true
         assert_eq!(c.secondary_contrast, SecondaryContrast::Max);
         assert!(c.tabular_numbers);
         assert!(c.warning_colors_enabled);
+        assert_eq!(c.custom_accent_hex, None);
+        assert_eq!(c.card_opacity_override, None);
+        assert_eq!(c.card_corner_radius, 10);
         assert!(c.matches_preset(QuickPreset::HighReadability));
+    }
+
+    #[test]
+    fn v12_part1_legacy_json_defaults_accent_hex_and_clamping() {
+        // Legacy v1.1.2 JSON missing custom_accent_hex, card_opacity_override, card_corner_radius.
+        let legacy_json = r#"{"theme":"TokyoNight","opacity_preset":"translucent","text_scale":1.05}"#;
+        let parsed: Config = serde_json::from_str(legacy_json).unwrap();
+        let cfg = parsed.normalized();
+        assert_eq!(cfg.theme, ThemeId::TokyoNight);
+        assert_eq!(cfg.custom_accent_hex, None);
+        assert_eq!(cfg.card_opacity_override, None);
+        assert_eq!(cfg.card_corner_radius, 10);
+        assert_eq!(cfg.effective_card_alpha(), OpacityPreset::Translucent.card_alpha());
+
+        // Accent hex parser & normalizer valid/invalid cases.
+        assert_eq!(parse_accent_hex("#0a52e0"), Ok((10, 82, 224)));
+        assert_eq!(parse_accent_hex("ff8800"), Ok((255, 136, 0)));
+        assert_eq!(parse_accent_hex("  #Ab12Cd  "), Ok((0xAB, 0x12, 0xCD)));
+        assert_eq!(normalize_accent_hex("  #0a52e0 "), Some("#0A52E0".to_string()));
+        assert_eq!(normalize_accent_hex("ff8800"), Some("#FF8800".to_string()));
+        assert!(parse_accent_hex("").is_err());
+        assert!(parse_accent_hex("#fff").is_err());
+        assert!(parse_accent_hex("#12345678").is_err());
+        assert!(parse_accent_hex("##123456").is_err());
+        assert!(parse_accent_hex("#12GG56").is_err());
+        assert_eq!(normalize_accent_hex("not-a-hex"), None);
+
+        // Clamping for card_opacity_override (40..=100) and card_corner_radius (0..=24).
+        let low = Config {
+            custom_accent_hex: Some("  00ffaa ".to_string()),
+            card_opacity_override: Some(10),
+            card_corner_radius: 0,
+            ..Config::default()
+        }
+        .normalized();
+        assert_eq!(low.custom_accent_hex.as_deref(), Some("#00FFAA"));
+        assert_eq!(low.card_opacity_override, Some(40));
+        assert_eq!(low.effective_card_alpha(), 102);
+        assert_eq!(low.card_corner_radius, 0);
+
+        let high = Config {
+            custom_accent_hex: Some("invalid".to_string()),
+            card_opacity_override: Some(150),
+            card_corner_radius: 99,
+            ..Config::default()
+        }
+        .normalized();
+        assert_eq!(high.custom_accent_hex, None);
+        assert_eq!(high.card_opacity_override, Some(100));
+        assert_eq!(high.effective_card_alpha(), 255);
+        assert_eq!(high.card_corner_radius, 24);
+
+        // Custom accent overrides both base theme accent and WindowsAccent sync.
+        let base_override = Config {
+            theme: ThemeId::Default,
+            custom_accent_hex: Some("#11CCEE".to_string()),
+            card_opacity_override: Some(50),
+            ..Config::default()
+        }
+        .resolved_palette(Some((255, 0, 0)));
+        assert_eq!(base_override.accent, Rgba::new(0x11, 0xCC, 0xEE, 255));
+        assert_eq!(base_override.card_fill.a, 128);
+
+        let win_override = Config {
+            theme: ThemeId::WindowsAccent,
+            custom_accent_hex: Some("#22AA44".to_string()),
+            ..Config::default()
+        }
+        .resolved_palette(Some((255, 0, 0)));
+        assert_eq!(win_override.accent, Rgba::new(0x22, 0xAA, 0x44, 255));
+        assert_eq!(win_override.visualizer_gradient[1].color, Rgba::new(0x22, 0xAA, 0x44, 255));
+    }
+
+    #[test]
+    fn v12_part2_polling_defaults_clamping_battery_and_reset() {
+        // Legacy v1.1.2 JSON missing telemetry_poll_ms and slow_poll_on_battery.
+        let legacy_json = r#"{"theme":"Default","opacity_preset":"dark"}"#;
+        let legacy = Config::from_json_bytes(legacy_json.as_bytes()).unwrap();
+        assert_eq!(legacy.telemetry_poll_ms, 1000);
+        assert!(!legacy.slow_poll_on_battery);
+        assert_eq!(legacy.effective_telemetry_poll_ms(false), 1000);
+        assert_eq!(legacy.effective_telemetry_poll_ms(true), 1000);
+
+        // Bounds clamping (500..=5000 ms).
+        let low = Config {
+            telemetry_poll_ms: 100,
+            ..Config::default()
+        }
+        .normalized();
+        assert_eq!(low.telemetry_poll_ms, 500);
+        let high = Config {
+            telemetry_poll_ms: 20_000,
+            ..Config::default()
+        }
+        .normalized();
+        assert_eq!(high.telemetry_poll_ms, 5000);
+
+        // Effective interval with slow_poll_on_battery enabled vs disabled.
+        let cases = [
+            (500u32, 3000u32),
+            (1000, 3000),
+            (2000, 4000),
+            (3000, 5000),
+            (5000, 5000),
+        ];
+        for (base, expected_batt) in cases {
+            let cfg = Config {
+                telemetry_poll_ms: base,
+                slow_poll_on_battery: true,
+                ..Config::default()
+            }
+            .normalized();
+            assert_eq!(cfg.effective_telemetry_poll_ms(false), base);
+            assert_eq!(cfg.effective_telemetry_poll_ms(true), expected_batt);
+        }
+
+        // Visual QuickPresets must preserve user polling preferences.
+        let mut preset_cfg = Config {
+            telemetry_poll_ms: 3000,
+            slow_poll_on_battery: true,
+            ..Config::default()
+        };
+        for &preset in QuickPreset::ALL {
+            preset_cfg.apply_preset(preset);
+            assert_eq!(preset_cfg.telemetry_poll_ms, 3000);
+            assert!(preset_cfg.slow_poll_on_battery);
+        }
+
+        // reset_app restores only App & Startup polling fields.
+        let mut reset_cfg = heavily_modified_config();
+        reset_cfg.telemetry_poll_ms = 2000;
+        reset_cfg.slow_poll_on_battery = true;
+        reset_cfg.reset_app();
+        assert_eq!(reset_cfg.telemetry_poll_ms, 1000);
+        assert!(!reset_cfg.slow_poll_on_battery);
+        assert_eq!(reset_cfg.theme, ThemeId::Cyberpunk);
+        assert!(reset_cfg.privacy_mode);
+    }
+
+    #[test]
+    fn config_json_export_import_round_trip_and_malformed_rejection() {
+        let original = Config {
+            telemetry_poll_ms: 2000,
+            slow_poll_on_battery: true,
+            custom_accent_hex: Some("  #aa55ff ".to_string()),
+            card_opacity_override: Some(150),
+            card_corner_radius: 40,
+            ..heavily_modified_config()
+        };
+
+        // In-memory JSON round-trip normalizes exported fields.
+        let json = original.to_json_string().unwrap();
+        let reparsed = Config::from_json_bytes(json.as_bytes()).unwrap();
+        assert_eq!(reparsed, original.clone().normalized());
+        assert_eq!(reparsed.custom_accent_hex.as_deref(), Some("#AA55FF"));
+        assert_eq!(reparsed.card_opacity_override, Some(100));
+        assert_eq!(reparsed.card_corner_radius, 24);
+        assert_eq!(reparsed.telemetry_poll_ms, 2000);
+        assert!(reparsed.slow_poll_on_battery);
+
+        // Atomic file export/import round-trip.
+        let temp_path = std::env::temp_dir().join(format!(
+            "slatehud_cfg_backup_test_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&temp_path);
+        original.export_json_atomic(&temp_path).unwrap();
+        let imported = Config::import_json_file(&temp_path).unwrap();
+        assert_eq!(imported, original.normalized());
+        let _ = fs::remove_file(&temp_path);
+
+        // Malformed JSON and wrong types are rejected cleanly without panicking.
+        assert!(Config::from_json_bytes(b"").is_err());
+        assert!(Config::from_json_bytes(b"{not valid json").is_err());
+        assert!(Config::from_json_bytes(br#"{"telemetry_poll_ms":"fast"}"#).is_err());
     }
 }

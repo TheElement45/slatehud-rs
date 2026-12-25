@@ -24,10 +24,13 @@ pub use apps::{
     sha256_hex,
 };
 pub use config::{
-    Config, ConfigLoader, CustomDnsEntry, DiskDisplayMode, DiskIoScale, GradientStop, HistoryRing,
-    LayoutPlacement, OpacityPreset, QuickPreset, Rgba, SecondaryContrast, SensorProvider,
-    StatCardStyle, ThemeId, ThemePalette, TrafficScale, UiScale, VisualizerDecay, VisualizerStyle,
-    default_cache_dir, default_config_path, parse_custom_dns_input, write_bytes_atomic,
+    Config, ConfigLoader, CustomDnsEntry, DEFAULT_CARD_CORNER_RADIUS, DEFAULT_TELEMETRY_POLL_MS,
+    DiskDisplayMode, DiskIoScale, GradientStop, HistoryRing, LayoutPlacement,
+    MAX_CARD_CORNER_RADIUS, MAX_CARD_OPACITY_PCT, MAX_TELEMETRY_POLL_MS, MIN_BATTERY_SLOW_POLL_MS,
+    MIN_CARD_OPACITY_PCT, MIN_TELEMETRY_POLL_MS, OpacityPreset, QuickPreset, Rgba,
+    SecondaryContrast, SensorProvider, StatCardStyle, ThemeId, ThemePalette, TrafficScale, UiScale,
+    VisualizerDecay, VisualizerStyle, default_cache_dir, default_config_path, normalize_accent_hex,
+    parse_accent_hex, parse_custom_dns_input, write_bytes_atomic,
 };
 pub use layout::{
     BATTERY_CARD_H, CARD_GAP, CardId, CardVisibility, DEFAULT_LAPTOP_SCALE, DISK_EXTRA_H,
@@ -39,9 +42,10 @@ pub use layout::{
     select_target_monitor, should_relocate_for_fullscreen, suite_row_width,
 };
 pub use display::{
-    CaptureOverlayInfo, DisplayEvent, DisplaySnapshot, FullscreenDebouncer, FullscreenReason,
-    FullscreenState, MonitorInfo, MonitorKind, PixelRect, frame_covers_monitor,
-    is_ignored_capture_overlay, pick_monitor_for_rect,
+    CaptureOverlayInfo, DisplayEvent, DisplaySnapshot, FULLSCREEN_COVERAGE_THRESHOLD,
+    FullscreenDebouncer, FullscreenReason, FullscreenState, MonitorInfo, MonitorKind, PixelRect,
+    frame_coverage_ratio, frame_covers_monitor, is_ignored_capture_overlay, pick_monitor_for_rect,
+    window_covers_monitor,
 };
 pub use games::{
     CandidateExe, EPIC_CATALOG_CACHE_MAX_BYTES, EXCLUDED_INSTALL_DIRS,

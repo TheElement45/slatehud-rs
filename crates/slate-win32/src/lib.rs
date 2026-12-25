@@ -42,7 +42,10 @@ pub use instance::{
     register_open_settings_message, remove_start_menu_shortcut, set_autostart_enabled,
     start_menu_shortcut_path,
 };
-pub use launcher::{launch_app_or_uri, open_folder, pick_game_target_exe, reveal_in_explorer};
+pub use launcher::{
+    launch_app_or_uri, open_folder, pick_config_export_json, pick_config_import_json,
+    pick_game_target_exe, reveal_in_explorer,
+};
 pub use media::MediaEngine;
 pub use network::{NetworkMonitor, icmp_ping_ipv4};
 pub use scanners::{

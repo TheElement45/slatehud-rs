@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,7 +27,8 @@ use slate_win32::{
     AppScanOptions, AppScanReport, AudioController, DesktopWidgetPin, DisplayProbe,
     GameScanOptions, GameScanReport, MediaEngine, SystemTray, VisualizerEngine,
     VisualizerSnapshot, apply_desktop_tidy, apply_dns_command, default_desktop_dir,
-    launch_app_or_uri, pick_game_target_exe, read_legacy_scan_settings, scan_apps, scan_games,
+    launch_app_or_uri, pick_config_export_json, pick_config_import_json, pick_game_target_exe,
+    read_legacy_scan_settings, scan_apps, scan_games,
 };
 
 use crate::menu::{ContextMenuController, MenuItem, suite_menu_prefix};
@@ -47,7 +49,28 @@ pub enum WorkerCommand {
     Shutdown,
 }
 
-/// Snapshot emitted at 1 Hz by the background telemetry worker.
+/// Identifies whether an off-thread config backup dialog is exporting or importing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigDialogKind {
+    Export,
+    Import,
+}
+
+/// Result delivered through `slate-event-bridge` when a native JSON file dialog finishes.
+pub struct ConfigDialogResult {
+    pub kind: ConfigDialogKind,
+    pub path: Result<Option<PathBuf>, String>,
+}
+
+struct DialogOpenGuard(Arc<AtomicBool>);
+
+impl Drop for DialogOpenGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Snapshot emitted at the configured cadence by the background telemetry worker.
 #[derive(Clone)]
 pub struct TelemetryTick {
     pub cpu: CpuSnapshot,
@@ -160,6 +183,10 @@ pub struct AppState {
     pub last_wan_v6_at: String,
     pub last_manual_refresh: Option<Instant>,
     pub dns_status_note: Option<String>,
+    pub config_backup_status: Option<(String, bool)>,
+    pub config_dialog_open: Arc<AtomicBool>,
+    pub telemetry_poll_ms_atomic: Arc<AtomicU32>,
+    pub slow_poll_on_battery_atomic: Arc<AtomicBool>,
 
     // Phase 5 interactive card state
     pub media: MediaSnapshot,
@@ -185,6 +212,7 @@ pub struct AppState {
     pub settings: SettingsController,
     pub worker_tx: Sender<WorkerCommand>,
     pub dns_feedback_tx: Sender<String>,
+    pub config_dialog_tx: Sender<ConfigDialogResult>,
     pub apps_scan_tx: Sender<AppScanReport>,
     pub games_scan_tx: Sender<GameScanReport>,
     pub tray: Rc<SystemTray>,
@@ -206,11 +234,11 @@ pub struct AppState {
 
 impl AppState {
     pub fn colors(&self) -> ThemeColors {
-        ThemeColors::from_palette_with_contrast(
-            self.cfg
-                .theme
-                .palette(self.cfg.opacity_preset, Some(self.windows_accent)),
+        ThemeColors::from_palette_with_options(
+            self.cfg.resolved_palette(Some(self.windows_accent)),
             self.cfg.secondary_contrast,
+            self.cfg.card_opacity_override,
+            f32::from(self.cfg.card_corner_radius),
         )
     }
 
@@ -518,6 +546,54 @@ impl AppState {
             self.save_config();
         }
         let _ = launch_app_or_uri(&self.cfg_path.to_string_lossy(), None, None);
+    }
+
+    /// Launches the native `IFileSaveDialog` JSON config export picker off-thread.
+    /// Returns `false` if another export/import dialog is already open.
+    pub fn spawn_config_export_dialog(&self) -> bool {
+        self.spawn_config_dialog(ConfigDialogKind::Export, || {
+            pick_config_export_json("slatehud-config.json")
+        })
+    }
+
+    /// Launches the native `IFileOpenDialog` JSON config import picker off-thread.
+    /// Returns `false` if another export/import dialog is already open.
+    pub fn spawn_config_import_dialog(&self) -> bool {
+        self.spawn_config_dialog(ConfigDialogKind::Import, pick_config_import_json)
+    }
+
+    fn spawn_config_dialog(
+        &self,
+        kind: ConfigDialogKind,
+        run_dialog: impl FnOnce() -> anyhow::Result<Option<PathBuf>> + Send + 'static,
+    ) -> bool {
+        if self
+            .config_dialog_open
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let guard = DialogOpenGuard(Arc::clone(&self.config_dialog_open));
+        let tx = self.config_dialog_tx.clone();
+        let tx_err = self.config_dialog_tx.clone();
+        let name = match kind {
+            ConfigDialogKind::Export => "slate-config-export",
+            ConfigDialogKind::Import => "slate-config-import",
+        };
+        if let Err(err) = thread::Builder::new().name(name.to_string()).spawn(move || {
+            let guard = guard;
+            let path = run_dialog().map_err(|e| format!("{e:#}"));
+            drop(guard);
+            let _ = tx.try_send(ConfigDialogResult { kind, path });
+        }) {
+            let _ = tx_err.try_send(ConfigDialogResult {
+                kind,
+                path: Err(format!("Failed to start dialog thread: {err}")),
+            });
+            return false;
+        }
+        true
     }
 
     pub fn open_csv_log(&self, path: PathBuf) {
@@ -1177,6 +1253,9 @@ pub fn mutate_config(
 
         let c_chg = before.theme != st.cfg.theme
             || before.opacity_preset != st.cfg.opacity_preset
+            || before.custom_accent_hex != st.cfg.custom_accent_hex
+            || before.card_opacity_override != st.cfg.card_opacity_override
+            || before.card_corner_radius != st.cfg.card_corner_radius
             || before.stat_card_style != st.cfg.stat_card_style
             || before.disk_display_mode != st.cfg.disk_display_mode
             || before.disk_binary_units != st.cfg.disk_binary_units
@@ -1213,6 +1292,14 @@ pub fn mutate_config(
         if before.visualizer_decay != st.cfg.visualizer_decay {
             st.vis_engine.set_decay(st.cfg.visualizer_decay);
         }
+        if before.telemetry_poll_ms != st.cfg.telemetry_poll_ms {
+            st.telemetry_poll_ms_atomic
+                .store(st.cfg.telemetry_poll_ms, Ordering::Release);
+        }
+        if before.slow_poll_on_battery != st.cfg.slow_poll_on_battery {
+            st.slow_poll_on_battery_atomic
+                .store(st.cfg.slow_poll_on_battery, Ordering::Release);
+        }
 
         if l_chg {
             st.apply_layout();
@@ -1245,16 +1332,25 @@ pub fn apply_desktop_tidy_async(enabled: bool) {
         });
 }
 
-/// Resets `config.toml` to `Config::default()`, syncs tray/audio/notes/layout, and repaints
-/// all 9 cards live while preserving Tasks, pinned Apps/Games, and icon caches.
-pub fn reset_config_to_defaults(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+/// Replaces live `AppState` config with a normalized `Config` (used by Factory Reset
+/// and JSON import), persists atomically, syncs tray/audio/notes/polling/layout, and
+/// repaints all 9 cards live.
+pub fn apply_config_replacement(
+    state: &Rc<RefCell<AppState>>,
+    next_cfg: Config,
+    cx: &mut App,
+) {
     let (worker_cfg, tidy_changed, tidy_next) = {
         let mut st = state.borrow_mut();
         let prev_tidy = st.cfg.desktop_tidy;
-        st.cfg = Config::default();
+        st.cfg = next_cfg.normalized();
         let reset_hour = st.cfg.daily_reset_hour;
         let privacy = st.cfg.privacy_mode;
         let decay = st.cfg.visualizer_decay;
+        st.telemetry_poll_ms_atomic
+            .store(st.cfg.telemetry_poll_ms, Ordering::Release);
+        st.slow_poll_on_battery_atomic
+            .store(st.cfg.slow_poll_on_battery, Ordering::Release);
         st.notes_store.set_reset_hour(reset_hour);
         st.save_config();
         st.tray.set_privacy_mode(privacy);
@@ -1273,6 +1369,12 @@ pub fn reset_config_to_defaults(state: &Rc<RefCell<AppState>>, cx: &mut App) {
     sync_all_viewports(state, cx);
     notify_all_cards(state, cx);
     notify_settings(state, cx);
+}
+
+/// Resets `config.toml` to `Config::default()`, syncs tray/audio/notes/layout, and repaints
+/// all 9 cards live while preserving Tasks, pinned Apps/Games, and icon caches.
+pub fn reset_config_to_defaults(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    apply_config_replacement(state, Config::default(), cx);
 }
 
 pub fn toggle_desktop_tidy(state: &Rc<RefCell<AppState>>, cx: &mut App) {

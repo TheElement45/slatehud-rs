@@ -976,7 +976,7 @@ impl Render for NetworkCardView {
                                 .flex_shrink_0()
                                 .px(px(5.0 * scale))
                                 .h(px(20.0 * scale))
-                                .rounded(px(4.0 * scale))
+                                .rounded(px(colors.inner_radius(4.0, 6.0) * scale))
                                 .bg(colors.pill)
                                 .border_1()
                                 .border_color(colors.divider)

@@ -6,22 +6,25 @@
 //! - Clean 2-pane layout styled with the active SlateHUD theme and instant live-apply to
 //!   `config.toml` and all 9 desktop widget cards.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use gpui::{
-    AnyWindowHandle, App, AsyncApp, Context, Entity, FocusHandle, FontWeight, Hsla, Image,
-    ImageFormat, KeyDownEvent, MouseButton, ObjectFit, Render, ScrollHandle, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, img, point,
-    prelude::*, px, size,
+    AnyWindowHandle, App, AsyncApp, Bounds, Context, Entity, FocusHandle, FontWeight, Hsla, Image,
+    ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels,
+    Render, ScrollHandle, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, canvas, div, fill, img, point, prelude::*, px, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slate_core::{
-    CardId, DiskDisplayMode, DiskIoScale, LayoutPlacement, OpacityPreset, QuickPreset,
-    Rgba as CoreRgba, SecondaryContrast, SensorProvider, StatCardStyle, ThemeId, TrafficScale,
-    UiScale, VisualizerDecay, VisualizerStyle, parse_custom_dns_input,
+    CardId, DiskDisplayMode, DiskIoScale, LayoutPlacement, MAX_CARD_CORNER_RADIUS,
+    MAX_CARD_OPACITY_PCT, MIN_CARD_OPACITY_PCT, OpacityPreset, QuickPreset, Rgba as CoreRgba,
+    SecondaryContrast, SensorProvider, StatCardStyle, ThemeId, TrafficScale, UiScale,
+    VisualizerDecay, VisualizerStyle, normalize_accent_hex, parse_accent_hex,
+    parse_custom_dns_input,
 };
 use slate_win32::{
     WindowIconGuard, apply_window_icon, bring_window_to_foreground, install_start_menu_shortcut,
@@ -167,11 +170,16 @@ struct SettingsPalette {
 impl SettingsPalette {
     fn from_state(st: &AppState) -> Self {
         let is_dark = st.cfg.theme != ThemeId::Daylight;
-        let pal = st
+        let custom_rgb = st.cfg.custom_accent_rgb();
+        let mut pal = st
             .cfg
             .theme
-            .palette(OpacityPreset::Dark, Some(st.windows_accent));
-        let colors = ThemeColors::from_palette_with_contrast(pal, st.cfg.secondary_contrast);
+            .palette(OpacityPreset::Dark, custom_rgb.or(Some(st.windows_accent)));
+        if let Some(rgb) = custom_rgb {
+            pal = pal.with_accent_rgb(rgb);
+        }
+        let colors =
+            ThemeColors::from_palette_with_options(pal, st.cfg.secondary_contrast, None, 10.0);
 
         let base = pal.input_fill.with_alpha(255);
         let section_rgba = if is_dark {
@@ -368,6 +376,30 @@ pub fn notify_settings(state: &Rc<RefCell<AppState>>, cx: &mut App) {
     cx.notify(entity_id);
 }
 
+/// Refreshes all text inputs inside the open Settings window after a full config replacement
+/// (no-op with zero cost when closed).
+pub fn refresh_all_settings_inputs(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let view_opt = {
+        let controller = state.borrow().settings.clone();
+        let slot = controller.active.borrow();
+        slot.as_ref().map(|s| s.view.clone())
+    };
+    if let Some(view) = view_opt {
+        view.update(cx, |this, cx| {
+            for sec in [
+                SettingsSection::Appearance,
+                SettingsSection::SystemDisks,
+                SettingsSection::NetworkDns,
+                SettingsSection::MediaVisualizer,
+                SettingsSection::AppsGamesNotes,
+            ] {
+                this.refresh_section_inputs(sec, cx);
+            }
+            cx.notify();
+        });
+    }
+}
+
 pub struct SettingsView {
     state: Rc<RefCell<AppState>>,
     section: SettingsSection,
@@ -377,13 +409,20 @@ pub struct SettingsView {
     app_icon: Arc<Image>,
 
     // Live-synced inline text inputs (created once for the lifetime of the open window).
+    accent_hex_input: Entity<InlineTextInput>,
     drives_input: Entity<InlineTextInput>,
     dns_input: Entity<InlineTextInput>,
     media_target_input: Entity<InlineTextInput>,
     games_folder_input: Entity<InlineTextInput>,
     extra_game_folder_input: Entity<InlineTextInput>,
 
+    // Slider track bounds (persisted across renders for click/drag math).
+    opacity_track_bounds: Rc<Cell<(f32, f32)>>,
+    radius_track_bounds: Rc<Cell<(f32, f32)>>,
+
     // Inline feedback messages strictly scoped to Settings controls.
+    accent_hex_error: Option<String>,
+    accent_preview_rgb: Option<(u8, u8, u8)>,
     drives_note: Option<(String, bool)>,
     dns_input_error: Option<String>,
     media_target_note: Option<String>,
@@ -398,10 +437,11 @@ pub struct SettingsView {
 
 impl SettingsView {
     fn new(state: Rc<RefCell<AppState>>, cx: &mut Context<Self>) -> Self {
-        let (colors, drives_str, media_target, games_folder, resolved_games) = {
+        let (colors, accent_hex, drives_str, media_target, games_folder, resolved_games) = {
             let st = state.borrow();
             (
                 SettingsPalette::from_state(&st).colors,
+                st.cfg.custom_accent_hex.clone().unwrap_or_default(),
                 st.cfg.disk_drives.join(", "),
                 st.cfg.media_launch_target.clone(),
                 st.cfg.games_folder.clone(),
@@ -428,6 +468,24 @@ impl SettingsView {
             })
         };
 
+        let accent_hex_input = cx.new(|cx| {
+            InlineTextInput::new(
+                "settings-accent-hex-input",
+                "#RRGGBB",
+                TextInputOptions {
+                    show_clear_button: false,
+                    clear_on_right_click: true,
+                    height_px: 28.0,
+                    font_px: 12.0,
+                    leading_search_icon: false,
+                },
+                colors,
+                1.0,
+                cx,
+            )
+        });
+        accent_hex_input.update(cx, |inp, cx| inp.set_text(accent_hex, cx));
+
         let drives_input = make_input("settings-drives-input", "C, D, E", cx);
         drives_input.update(cx, |inp, cx| inp.set_text(drives_str, cx));
 
@@ -449,6 +507,32 @@ impl SettingsView {
 
         let extra_game_folder_input =
             make_input("settings-extra-folder-input", r"D:\MoreGames", cx);
+
+        // Wire custom accent hex live validation, Enter commit, and valid-blur commit.
+        {
+            let weak_chg = cx.entity().downgrade();
+            let weak_sub = cx.entity().downgrade();
+            let weak_foc = cx.entity().downgrade();
+            accent_hex_input.update(cx, |inp, _| {
+                inp.set_callbacks(
+                    Some(Rc::new(move |raw, cx| {
+                        let _ = weak_chg.update(cx, |this, cx| this.on_accent_hex_change(&raw, cx));
+                    })),
+                    Some(Rc::new(move |raw, _window, cx| {
+                        let _ = weak_sub.update(cx, |this, cx| this.apply_accent_hex(&raw, cx));
+                    })),
+                    None,
+                    Some(Rc::new(move |focused, cx| {
+                        if !focused {
+                            let weak = weak_foc.clone();
+                            cx.defer(move |cx| {
+                                let _ = weak.update(cx, |this, cx| this.commit_accent_hex_if_valid(cx));
+                            });
+                        }
+                    })),
+                );
+            });
+        }
 
         // Wire Enter-to-submit callbacks.
         {
@@ -531,11 +615,16 @@ impl SettingsView {
             root_focus_handle: cx.focus_handle(),
             initial_focus_pending: true,
             app_icon: Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_64_PNG.to_vec())),
+            accent_hex_input,
             drives_input,
             dns_input,
             media_target_input,
             games_folder_input,
             extra_game_folder_input,
+            opacity_track_bounds: Rc::new(Cell::new((0.0, 0.0))),
+            radius_track_bounds: Rc::new(Cell::new((0.0, 0.0))),
+            accent_hex_error: None,
+            accent_preview_rgb: None,
             drives_note: None,
             dns_input_error: None,
             media_target_note: None,
@@ -551,6 +640,7 @@ impl SettingsView {
 
     fn sync_input_themes(&self, colors: ThemeColors, cx: &mut Context<Self>) {
         for inp in [
+            &self.accent_hex_input,
             &self.drives_input,
             &self.dns_input,
             &self.media_target_input,
@@ -559,6 +649,85 @@ impl SettingsView {
         ] {
             inp.update(cx, |i, _| i.set_theme(colors, 1.0));
         }
+    }
+
+    fn on_accent_hex_change(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.accent_hex_error = None;
+            self.accent_preview_rgb = None;
+            self.accent_hex_input.update(cx, |inp, _| inp.set_invalid(false));
+        } else {
+            match parse_accent_hex(trimmed) {
+                Ok(rgb) => {
+                    self.accent_hex_error = None;
+                    self.accent_preview_rgb = Some(rgb);
+                    self.accent_hex_input.update(cx, |inp, _| inp.set_invalid(false));
+                }
+                Err(err) => {
+                    self.accent_hex_error = Some(err);
+                    self.accent_preview_rgb = None;
+                    self.accent_hex_input.update(cx, |inp, _| inp.set_invalid(true));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_accent_hex(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.clear_accent_hex(cx);
+            return;
+        }
+        let Some(norm) = normalize_accent_hex(trimmed) else {
+            self.accent_hex_error = Some("Use 6 hex digits (#RRGGBB)".to_string());
+            self.accent_preview_rgb = None;
+            self.accent_hex_input.update(cx, |inp, _| inp.set_invalid(true));
+            cx.notify();
+            return;
+        };
+        let st = Rc::clone(&self.state);
+        let norm_apply = norm.clone();
+        mutate_config(&st, cx, |c| {
+            c.custom_accent_hex = Some(norm_apply);
+        });
+        self.accent_hex_error = None;
+        self.accent_preview_rgb = None;
+        self.accent_hex_input.update(cx, |inp, cx| {
+            inp.set_invalid(false);
+            inp.set_text(norm, cx);
+        });
+        cx.notify();
+    }
+
+    fn commit_accent_hex_if_valid(&mut self, cx: &mut Context<Self>) {
+        let raw = self.accent_hex_input.read(cx).text().to_string();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(norm) = normalize_accent_hex(trimmed) else {
+            return;
+        };
+        let already = self.state.borrow().cfg.custom_accent_hex.as_deref() == Some(norm.as_str());
+        if !already {
+            self.apply_accent_hex(&norm, cx);
+        }
+    }
+
+    fn clear_accent_hex(&mut self, cx: &mut Context<Self>) {
+        let st = Rc::clone(&self.state);
+        mutate_config(&st, cx, |c| {
+            c.custom_accent_hex = None;
+        });
+        self.accent_hex_error = None;
+        self.accent_preview_rgb = None;
+        self.accent_hex_input.update(cx, |inp, cx| {
+            inp.set_invalid(false);
+            inp.set_text("", cx);
+        });
+        cx.notify();
     }
 
     fn apply_drives_text(&mut self, raw: &str, cx: &mut Context<Self>) {
@@ -712,6 +881,21 @@ impl SettingsView {
 
     fn refresh_section_inputs(&mut self, sec: SettingsSection, cx: &mut Context<Self>) {
         match sec {
+            SettingsSection::Appearance => {
+                let hex = self
+                    .state
+                    .borrow()
+                    .cfg
+                    .custom_accent_hex
+                    .clone()
+                    .unwrap_or_default();
+                self.accent_hex_input.update(cx, |inp, cx| {
+                    inp.set_invalid(false);
+                    inp.set_text(hex, cx);
+                });
+                self.accent_hex_error = None;
+                self.accent_preview_rgb = None;
+            }
             SettingsSection::SystemDisks => {
                 let drives_str = self.state.borrow().cfg.disk_drives.join(", ");
                 self.drives_input
@@ -736,9 +920,7 @@ impl SettingsView {
                     .update(cx, |inp, cx| inp.set_text("", cx));
                 self.games_folder_note = None;
             }
-            SettingsSection::Appearance
-            | SettingsSection::LayoutDisplay
-            | SettingsSection::AppStartup => {}
+            SettingsSection::LayoutDisplay | SettingsSection::AppStartup => {}
         }
     }
 
@@ -769,6 +951,7 @@ impl SettingsView {
         let st = Rc::clone(&self.state);
         reset_config_to_defaults(&st, cx);
         for sec in [
+            SettingsSection::Appearance,
             SettingsSection::SystemDisks,
             SettingsSection::NetworkDns,
             SettingsSection::MediaVisualizer,
@@ -798,10 +981,14 @@ impl SettingsView {
     // Section builders
     // -----------------------------------------------------------------------
 
-    fn render_appearance(&self, pal: SettingsPalette) -> gpui::Div {
+    fn render_appearance(&self, pal: SettingsPalette, cx: &mut Context<Self>) -> gpui::Div {
         let (
             theme,
             opacity,
+            opacity_override,
+            effective_opacity_pct,
+            card_radius,
+            custom_accent_hex,
             ui_scale,
             card_style,
             animations,
@@ -815,6 +1002,10 @@ impl SettingsView {
             (
                 st.cfg.theme,
                 st.cfg.opacity_preset,
+                st.cfg.card_opacity_override,
+                st.cfg.effective_card_opacity_pct(),
+                st.cfg.card_corner_radius,
+                st.cfg.custom_accent_hex.clone(),
                 st.cfg.ui_scale,
                 st.cfg.stat_card_style,
                 st.cfg.ui_animations,
@@ -833,7 +1024,6 @@ impl SettingsView {
         let mut presets_row = div().w_full().flex().flex_row().gap(px(8.0));
         for (idx, &preset) in QuickPreset::ALL.iter().enumerate() {
             let active = matched_presets[idx];
-            let st_p = Rc::clone(&self.state);
             presets_row = presets_row.child(
                 div()
                     .id(("settings-quick-preset", idx))
@@ -852,7 +1042,7 @@ impl SettingsView {
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
-                        FontWeight::MEDIUM
+                        FontWeight::NORMAL
                     })
                     .text_color(if active { pal.accent } else { pal.text_body })
                     .whitespace_nowrap()
@@ -865,10 +1055,15 @@ impl SettingsView {
                             pal.control_hover
                         })
                     })
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        cx.stop_propagation();
-                        mutate_config(&st_p, cx, |c| c.apply_preset(preset));
-                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            let st_p = Rc::clone(&this.state);
+                            mutate_config(&st_p, cx, |c| c.apply_preset(preset));
+                            this.refresh_section_inputs(SettingsSection::Appearance, cx);
+                        }),
+                    )
                     .child(preset.label()),
             );
         }
@@ -988,6 +1183,12 @@ impl SettingsView {
         }
 
         let st_op = Rc::clone(&self.state);
+        let st_op_set = Rc::clone(&self.state);
+        let st_op_dec = Rc::clone(&self.state);
+        let st_op_inc = Rc::clone(&self.state);
+        let st_rad_set = Rc::clone(&self.state);
+        let st_rad_dec = Rc::clone(&self.state);
+        let st_rad_inc = Rc::clone(&self.state);
         let st_sc = Rc::clone(&self.state);
         let st_cs = Rc::clone(&self.state);
         let st_an = Rc::clone(&self.state);
@@ -999,17 +1200,157 @@ impl SettingsView {
         let opacity_seg = segmented_control(
             "settings-opacity",
             &[
-                ("Dark", opacity == OpacityPreset::Dark, OpacityPreset::Dark),
+                (
+                    "Dark",
+                    opacity_override.is_none() && opacity == OpacityPreset::Dark,
+                    OpacityPreset::Dark,
+                ),
                 (
                     "Translucent",
-                    opacity == OpacityPreset::Translucent,
+                    opacity_override.is_none() && opacity == OpacityPreset::Translucent,
                     OpacityPreset::Translucent,
                 ),
-                ("Glass", opacity == OpacityPreset::Glass, OpacityPreset::Glass),
+                (
+                    "Glass",
+                    opacity_override.is_none() && opacity == OpacityPreset::Glass,
+                    OpacityPreset::Glass,
+                ),
             ],
             pal,
-            move |val, cx| mutate_config(&st_op, cx, |c| c.opacity_preset = val),
+            move |val, cx| {
+                mutate_config(&st_op, cx, |c| {
+                    c.opacity_preset = val;
+                    c.card_opacity_override = None;
+                });
+            },
         );
+        let preset_name = match opacity {
+            OpacityPreset::Dark => "Dark",
+            OpacityPreset::Translucent => "Translucent",
+            OpacityPreset::Glass => "Glass",
+        };
+        let daylight_hint = if theme == ThemeId::Daylight {
+            " Daylight applies a readable light-surface floor."
+        } else {
+            ""
+        };
+        let opacity_desc = match opacity_override {
+            Some(pct) => format!("Custom override ({pct}%). Click a preset pill to revert.{daylight_hint}"),
+            None => format!("Using {preset_name} preset ({effective_opacity_pct}%). Adjust slider for custom opacity.{daylight_hint}"),
+        };
+        let opacity_norm = ((f32::from(effective_opacity_pct) - f32::from(MIN_CARD_OPACITY_PCT))
+            / f32::from(MAX_CARD_OPACITY_PCT - MIN_CARD_OPACITY_PCT))
+        .clamp(0.0, 1.0);
+        let opacity_slider = slider_control(
+            "settings-card-opacity",
+            opacity_norm,
+            &format!("{effective_opacity_pct}%"),
+            opacity_override.is_some(),
+            Rc::clone(&self.opacity_track_bounds),
+            pal,
+            move |norm, cx| {
+                let pct = (f32::from(MIN_CARD_OPACITY_PCT)
+                    + norm * f32::from(MAX_CARD_OPACITY_PCT - MIN_CARD_OPACITY_PCT))
+                .round() as u8;
+                mutate_config(&st_op_set, cx, |c| {
+                    c.card_opacity_override = Some(pct.clamp(MIN_CARD_OPACITY_PCT, MAX_CARD_OPACITY_PCT));
+                });
+            },
+            move |cx| {
+                mutate_config(&st_op_dec, cx, |c| {
+                    let cur = c.effective_card_opacity_pct();
+                    c.card_opacity_override = Some(cur.saturating_sub(5).max(MIN_CARD_OPACITY_PCT));
+                });
+            },
+            move |cx| {
+                mutate_config(&st_op_inc, cx, |c| {
+                    let cur = c.effective_card_opacity_pct();
+                    c.card_opacity_override = Some(
+                        cur.saturating_add(5)
+                            .clamp(MIN_CARD_OPACITY_PCT, MAX_CARD_OPACITY_PCT),
+                    );
+                });
+            },
+        );
+
+        let radius_norm =
+            (f32::from(card_radius) / f32::from(MAX_CARD_CORNER_RADIUS)).clamp(0.0, 1.0);
+        let radius_slider = slider_control(
+            "settings-card-radius",
+            radius_norm,
+            &format!("{card_radius} px"),
+            true,
+            Rc::clone(&self.radius_track_bounds),
+            pal,
+            move |norm, cx| {
+                let r = (norm * f32::from(MAX_CARD_CORNER_RADIUS)).round() as u8;
+                mutate_config(&st_rad_set, cx, |c| {
+                    c.card_corner_radius = r.min(MAX_CARD_CORNER_RADIUS);
+                });
+            },
+            move |cx| {
+                mutate_config(&st_rad_dec, cx, |c| {
+                    c.card_corner_radius = c.card_corner_radius.saturating_sub(1);
+                });
+            },
+            move |cx| {
+                mutate_config(&st_rad_inc, cx, |c| {
+                    c.card_corner_radius = (c.card_corner_radius + 1).min(MAX_CARD_CORNER_RADIUS);
+                });
+            },
+        );
+
+        let swatch_color = self
+            .accent_preview_rgb
+            .map(|(r, g, b)| to_hsla(CoreRgba::new(r, g, b, 255)))
+            .unwrap_or(pal.accent);
+        let has_accent_override = custom_accent_hex.is_some();
+        let accent_desc = if let Some(ref hex) = custom_accent_hex {
+            format!("Override active ({hex}); overrides theme & Windows Accent Sync.")
+        } else {
+            "Enter #RRGGBB and press Enter to override theme accent.".to_string()
+        };
+        let accent_controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(5.0))
+                    .bg(swatch_color)
+                    .border_1()
+                    .border_color(pal.border),
+            )
+            .child(div().w(px(108.0)).child(self.accent_hex_input.clone()))
+            .when(has_accent_override, |d| {
+                d.child(action_button(
+                    "settings-accent-hex-clear",
+                    "Clear",
+                    false,
+                    pal,
+                    cx.listener(|this, _, _, cx| this.clear_accent_hex(cx)),
+                ))
+            });
+
+        let mut accent_row_block = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(setting_row(pal, "Custom accent color", &accent_desc, accent_controls));
+        if let Some(ref err) = self.accent_hex_error {
+            accent_row_block = accent_row_block.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(with_alpha(pal.crit, 0.90))
+                    .child(err.clone()),
+            );
+        }
+
         let scale_seg = segmented_control(
             "settings-scale",
             &[
@@ -1045,17 +1386,30 @@ impl SettingsView {
             .flex_col()
             .gap(px(12.0))
             .child(section_card(pal, "Quick Presets").child(presets_row))
-            .child(
-                section_card(pal, "Theme")
-                    .child(grid),
-            )
+            .child(section_card(pal, "Theme").child(grid))
             .child(
                 section_card(pal, "Surface & Typography")
+                    .child(accent_row_block)
+                    .child(hairline(pal))
                     .child(setting_row(
                         pal,
                         "Opacity preset",
                         "Pure alpha-blended card backgrounds (no DWM blur/acrylic).",
                         opacity_seg,
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Card opacity",
+                        &opacity_desc,
+                        opacity_slider,
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
+                        "Card corner radius",
+                        "Desktop card rounding (0 px sharp to 24 px pill corners).",
+                        radius_slider,
                     ))
                     .child(hairline(pal))
                     .child(setting_row(
@@ -2409,11 +2763,32 @@ impl SettingsView {
     }
 
     fn render_app_startup(&self, pal: SettingsPalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let (cfg_path, privacy) = {
+        let (
+            cfg_path,
+            privacy,
+            poll_ms,
+            slow_on_batt,
+            on_battery,
+            effective_poll_ms,
+            dialog_open,
+            backup_status,
+        ) = {
             let st = self.state.borrow();
-            (st.cfg_path.clone(), st.cfg.privacy_mode)
+            let on_batt = st.battery.has_battery && !st.battery.on_ac;
+            (
+                st.cfg_path.clone(),
+                st.cfg.privacy_mode,
+                st.cfg.telemetry_poll_ms,
+                st.cfg.slow_poll_on_battery,
+                on_batt,
+                st.cfg.effective_telemetry_poll_ms(on_batt),
+                st.config_dialog_open.load(Ordering::Acquire),
+                st.config_backup_status.clone(),
+            )
         };
         let st_pv = Rc::clone(&self.state);
+        let st_poll = Rc::clone(&self.state);
+        let st_slow = Rc::clone(&self.state);
         let cfg_folder = cfg_path
             .parent()
             .map(PathBuf::from)
@@ -2421,7 +2796,54 @@ impl SettingsView {
         let cfg_folder_display = cfg_folder.display().to_string();
         let cfg_path_display = cfg_path.display().to_string();
         let st_open_cfg = Rc::clone(&self.state);
+        let st_export = Rc::clone(&self.state);
+        let st_import = Rc::clone(&self.state);
         let folder_for_btn = cfg_folder.clone();
+
+        let poll_desc = if slow_on_batt && on_battery {
+            format!(
+                "How often system telemetry updates. Active: {} ({} on battery).",
+                format_poll_interval(poll_ms),
+                format_poll_interval(effective_poll_ms)
+            )
+        } else {
+            format!(
+                "How often system telemetry updates. Active: {}.",
+                format_poll_interval(poll_ms)
+            )
+        };
+        let poll_seg = segmented_control(
+            "settings-poll-ms",
+            &[
+                ("0.5s", poll_ms == 500, 500u32),
+                ("1s", poll_ms == 1000, 1000),
+                ("2s", poll_ms == 2000, 2000),
+                ("3s", poll_ms == 3000, 3000),
+                ("5s", poll_ms == 5000, 5000),
+            ],
+            pal,
+            move |val, cx| {
+                mutate_config(&st_poll, cx, |c| c.telemetry_poll_ms = val);
+            },
+        );
+        let perf_card = section_card(pal, "Performance & Power")
+            .child(setting_row(
+                pal,
+                "Telemetry refresh rate",
+                &poll_desc,
+                poll_seg,
+            ))
+            .child(hairline(pal))
+            .child(setting_row(
+                pal,
+                "Slow-poll on battery",
+                "Reduces telemetry polling to 3\u{2013}5s when unplugged to save battery.",
+                toggle_switch("settings-slow-poll-battery", slow_on_batt, pal, move |cx| {
+                    mutate_config(&st_slow, cx, |c| {
+                        c.slow_poll_on_battery = !c.slow_poll_on_battery;
+                    });
+                }),
+            ));
 
         let shortcut_badge = if self.shortcut_installed_cached {
             "Installed"
@@ -2533,50 +2955,112 @@ impl SettingsView {
             .into_any_element()
         };
 
+        let backup_buttons = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(action_button_disabled(
+                "settings-export-json",
+                if dialog_open {
+                    "Export JSON\u{2026}"
+                } else {
+                    "Export JSON"
+                },
+                dialog_open,
+                pal,
+                move |_, _, cx| {
+                    if st_export.borrow().spawn_config_export_dialog() {
+                        notify_settings(&st_export, cx);
+                    }
+                },
+            ))
+            .child(action_button_disabled(
+                "settings-import-json",
+                if dialog_open {
+                    "Import JSON\u{2026}"
+                } else {
+                    "Import JSON"
+                },
+                dialog_open,
+                pal,
+                move |_, _, cx| {
+                    if st_import.borrow().spawn_config_import_dialog() {
+                        notify_settings(&st_import, cx);
+                    }
+                },
+            ));
+
+        let mut config_card = section_card(pal, "Configuration & Files")
+            .child(setting_row(
+                pal,
+                "Config folder",
+                &cfg_folder_display,
+                action_button(
+                    "settings-open-cfg-dir",
+                    "Open Config Folder",
+                    false,
+                    pal,
+                    move |_, _, _| {
+                        let _ = open_folder(&folder_for_btn);
+                    },
+                ),
+            ))
+            .child(hairline(pal))
+            .child(setting_row(
+                pal,
+                "Configuration file",
+                &cfg_path_display,
+                action_button(
+                    "settings-open-cfg-file",
+                    "Open config.toml",
+                    false,
+                    pal,
+                    move |_, _, _| {
+                        st_open_cfg.borrow().open_config_file();
+                    },
+                ),
+            ))
+            .child(hairline(pal))
+            .child(setting_row(
+                pal,
+                "Config Backup",
+                "Export or import a portable JSON backup of your SlateHUD settings.",
+                backup_buttons,
+            ));
+
+        if dialog_open {
+            config_card = config_card.child(
+                div()
+                    .min_w_0()
+                    .text_size(px(11.0))
+                    .text_color(pal.text_muted)
+                    .child("Waiting for file dialog\u{2026}"),
+            );
+        } else if let Some((ref msg, is_err)) = backup_status {
+            config_card = config_card.child(
+                div()
+                    .min_w_0()
+                    .text_size(px(11.0))
+                    .text_color(if is_err { pal.crit } else { pal.accent })
+                    .child(msg.clone()),
+            );
+        }
+
+        config_card = config_card.child(hairline(pal)).child(setting_row(
+            pal,
+            "Factory Reset",
+            "Resets config.toml to defaults. Keeps your Tasks, pinned Apps/Games, and icon caches.",
+            factory_reset_control,
+        ));
+
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
             .child(integration_card)
-            .child(
-                section_card(pal, "Configuration & Files")
-                    .child(setting_row(
-                        pal,
-                        "Config folder",
-                        &cfg_folder_display,
-                        action_button(
-                            "settings-open-cfg-dir",
-                            "Open Config Folder",
-                            false,
-                            pal,
-                            move |_, _, _| {
-                                let _ = open_folder(&folder_for_btn);
-                            },
-                        ),
-                    ))
-                    .child(hairline(pal))
-                    .child(setting_row(
-                        pal,
-                        "Configuration file",
-                        &cfg_path_display,
-                        action_button(
-                            "settings-open-cfg-file",
-                            "Open config.toml",
-                            false,
-                            pal,
-                            move |_, _, _| {
-                                st_open_cfg.borrow().open_config_file();
-                            },
-                        ),
-                    ))
-                    .child(hairline(pal))
-                    .child(setting_row(
-                        pal,
-                        "Factory Reset",
-                        "Resets config.toml to defaults. Keeps your Tasks, pinned Apps/Games, and icon caches.",
-                        factory_reset_control,
-                    )),
-            )
+            .child(perf_card)
+            .child(config_card)
             .child(
                 section_card(pal, "About")
                     .child(info_row(pal, "Application", "SlateHUD Native Desktop Suite"))
@@ -2743,7 +3227,7 @@ impl Render for SettingsView {
             .child(nav);
 
         let body: gpui::AnyElement = match self.section {
-            SettingsSection::Appearance => self.render_appearance(pal).into_any_element(),
+            SettingsSection::Appearance => self.render_appearance(pal, cx).into_any_element(),
             SettingsSection::LayoutDisplay => self.render_layout(pal, cx).into_any_element(),
             SettingsSection::SystemDisks => self.render_system_disks(pal, cx).into_any_element(),
             SettingsSection::NetworkDns => self.render_network_dns(pal, cx).into_any_element(),
@@ -3071,6 +3555,51 @@ fn segmented_control<T: Copy + 'static>(
     row
 }
 
+fn format_poll_interval(ms: u32) -> String {
+    if ms.is_multiple_of(1000) {
+        format!("{}s", ms / 1000)
+    } else if ms.is_multiple_of(100) {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+fn action_button_disabled(
+    id: impl Into<gpui::ElementId>,
+    label: &str,
+    disabled: bool,
+    pal: SettingsPalette,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let base = div()
+        .id(id)
+        .px(px(12.0))
+        .h(px(28.0))
+        .rounded(px(6.0))
+        .bg(pal.control_bg)
+        .border_1()
+        .border_color(pal.border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if disabled { pal.text_muted } else { pal.text_body })
+        .whitespace_nowrap()
+        .child(label.to_string());
+    if disabled {
+        base.opacity(0.6).cursor_default()
+    } else {
+        base.cursor_pointer()
+            .hover(move |s| s.bg(pal.control_hover))
+            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                cx.stop_propagation();
+                on_click(ev, window, cx);
+            })
+    }
+}
+
 fn action_button(
     id: impl Into<gpui::ElementId>,
     label: &str,
@@ -3163,6 +3692,188 @@ fn stepper_control(
             div()
                 .id(gpui::SharedString::from(format!("{id_prefix}-inc")))
                 .w(px(24.0))
+                .h(px(22.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.0))
+                .text_color(pal.text_body)
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.control_hover))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    on_inc(cx);
+                })
+                .child("+"),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slider_control(
+    id_prefix: &'static str,
+    normalized: f32,
+    value_label: &str,
+    accent_active: bool,
+    track_bounds: Rc<Cell<(f32, f32)>>,
+    pal: SettingsPalette,
+    on_set: impl Fn(f32, &mut App) + 'static,
+    on_dec: impl Fn(&mut App) + 'static,
+    on_inc: impl Fn(&mut App) + 'static,
+) -> gpui::Div {
+    let norm = normalized.clamp(0.0, 1.0);
+    let fill_color = if accent_active {
+        pal.accent
+    } else {
+        with_alpha(pal.text_muted, 0.72)
+    };
+    let thumb_color = if accent_active {
+        pal.accent
+    } else {
+        pal.text_body
+    };
+    let track_bg = pal.border;
+    let on_set_click = Rc::new(on_set);
+    let on_set_drag = Rc::clone(&on_set_click);
+    let bounds_paint = Rc::clone(&track_bounds);
+    let bounds_click = Rc::clone(&track_bounds);
+    let bounds_drag = track_bounds;
+
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .p(px(2.0))
+        .rounded(px(7.0))
+        .bg(pal.control_bg)
+        .border_1()
+        .border_color(pal.border)
+        .child(
+            div()
+                .id(gpui::SharedString::from(format!("{id_prefix}-dec")))
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.0))
+                .text_color(pal.text_body)
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.control_hover))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    on_dec(cx);
+                })
+                .child("\u{2212}"),
+        )
+        .child(
+            div()
+                .id(gpui::SharedString::from(format!("{id_prefix}-track")))
+                .w(px(116.0))
+                .h(px(22.0))
+                .px(px(5.0))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let (ox, w) = bounds_click.get();
+                    if w > 1.0 {
+                        let x: f32 = ev.position.x.into();
+                        let t = ((x - ox) / w).clamp(0.0, 1.0);
+                        on_set_click(t, cx);
+                    }
+                })
+                .on_mouse_move(move |ev: &MouseMoveEvent, _, cx| {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        return;
+                    }
+                    let (ox, w) = bounds_drag.get();
+                    if w > 1.0 {
+                        let x: f32 = ev.position.x.into();
+                        let t = ((x - ox) / w).clamp(0.0, 1.0);
+                        on_set_drag(t, cx);
+                    }
+                })
+                .child(
+                    canvas(
+                        move |bounds: Bounds<Pixels>, _, _| {
+                            let ox: f32 = bounds.origin.x.into();
+                            let w: f32 = bounds.size.width.into();
+                            bounds_paint.set((ox, w));
+                            bounds
+                        },
+                        move |bounds, _, window, _| {
+                            let w = bounds.size.width.as_f32();
+                            let cy = bounds.origin.y.as_f32() + bounds.size.height.as_f32() * 0.5;
+                            let track_h = 4.0;
+                            let track_y = cy - track_h * 0.5;
+                            window.paint_quad(
+                                fill(
+                                    Bounds::new(
+                                        point(bounds.origin.x, px(track_y)),
+                                        size(bounds.size.width, px(track_h)),
+                                    ),
+                                    track_bg,
+                                )
+                                .corner_radii(px(track_h * 0.5)),
+                            );
+                            let fill_w = (w * norm).clamp(0.0, w);
+                            if fill_w > 0.5 {
+                                window.paint_quad(
+                                    fill(
+                                        Bounds::new(
+                                            point(bounds.origin.x, px(track_y)),
+                                            size(px(fill_w), px(track_h)),
+                                        ),
+                                        fill_color,
+                                    )
+                                    .corner_radii(px(track_h * 0.5)),
+                                );
+                            }
+                            let thumb_d = 12.0;
+                            let thumb_cx = bounds.origin.x.as_f32() + fill_w;
+                            let thumb_x = (thumb_cx - thumb_d * 0.5)
+                                .clamp(bounds.origin.x.as_f32() - thumb_d * 0.35, bounds.origin.x.as_f32() + w - thumb_d * 0.65);
+                            let thumb_y = cy - thumb_d * 0.5;
+                            window.paint_quad(
+                                fill(
+                                    Bounds::new(
+                                        point(px(thumb_x), px(thumb_y)),
+                                        size(px(thumb_d), px(thumb_d)),
+                                    ),
+                                    thumb_color,
+                                )
+                                .corner_radii(px(thumb_d * 0.5)),
+                            );
+                        },
+                    )
+                    .w_full()
+                    .h_full(),
+                ),
+        )
+        .child(
+            div()
+                .min_w(px(40.0))
+                .px(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if accent_active {
+                    pal.text_primary
+                } else {
+                    pal.text_muted
+                })
+                .child(value_label.to_string()),
+        )
+        .child(
+            div()
+                .id(gpui::SharedString::from(format!("{id_prefix}-inc")))
+                .w(px(22.0))
                 .h(px(22.0))
                 .rounded(px(5.0))
                 .flex()

@@ -180,7 +180,7 @@ fn cover_thumb(
         .flex_shrink_0()
         .w(px(size_px * scale))
         .h(px(size_px * scale))
-        .rounded(px(7.0 * scale))
+        .rounded(px(colors.inner_radius(7.0, 12.0) * scale))
         .bg(colors.pill)
         .border_1()
         .border_color(colors.divider)
@@ -618,7 +618,7 @@ impl Render for NowPlayingCardView {
                                                     .flex_shrink_0()
                                                     .px(px(4.0 * scale))
                                                     .h(px(14.0 * scale))
-                                                    .rounded(px(4.0 * scale))
+                                                    .rounded(px(colors.inner_radius(4.0, 6.0) * scale))
                                                     .bg(if media.locked {
                                                         with_alpha(active_accent, 0.22)
                                                     } else {

@@ -309,7 +309,7 @@ fn app_icon(
         .next()
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_else(|| "?".to_string());
-    let radius = (size_px * 0.16).clamp(4.0, 8.0);
+    let radius = colors.inner_radius((size_px * 0.16).clamp(4.0, 8.0), 10.0);
     let fallback = move || {
         div()
             .size_full()
@@ -484,7 +484,7 @@ impl Render for AppsCardView {
                                 .flex_1()
                                 .min_w_0()
                                 .h_full()
-                                .rounded(px(8.0 * scale))
+                                .rounded(px(colors.inner_radius(8.0, 12.0) * scale))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -657,7 +657,7 @@ impl Render for AppsCardView {
                                     .min_w_0()
                                     .h_full()
                                     .px(px(7.0 * scale))
-                                    .rounded(px(6.0 * scale))
+                                    .rounded(px(colors.inner_radius(6.0, 10.0) * scale))
                                     .bg(colors.tile_surface(false))
                                     .border_1()
                                     .border_color(colors.divider)
@@ -711,7 +711,7 @@ impl Render for AppsCardView {
                                                 .flex_shrink_0()
                                                 .w(px(15.0 * scale))
                                                 .h(px(15.0 * scale))
-                                                .rounded(px(3.0 * scale))
+                                                .rounded(px(colors.inner_radius(3.0, 5.0) * scale))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
@@ -747,7 +747,7 @@ impl Render for AppsCardView {
                                     .px(px(3.0 * scale))
                                     .pt(px(3.5 * scale))
                                     .pb(px(2.0 * scale))
-                                    .rounded(px(8.0 * scale))
+                                    .rounded(px(colors.inner_radius(8.0, 12.0) * scale))
                                     .flex()
                                     .flex_col()
                                     .items_center()
@@ -799,7 +799,7 @@ impl Render for AppsCardView {
                                                 .right(px(3.0 * scale))
                                                 .w(px(14.0 * scale))
                                                 .h(px(14.0 * scale))
-                                                .rounded(px(4.0 * scale))
+                                                .rounded(px(colors.inner_radius(4.0, 6.0) * scale))
                                                 .bg(with_alpha(colors.input_fill, 0.9))
                                                 .border_1()
                                                 .border_color(colors.divider)
@@ -947,7 +947,7 @@ impl Render for AppsCardView {
                                     .id("apps-refresh-btn")
                                     .px(px(6.0 * scale))
                                     .h(px(16.0 * scale))
-                                    .rounded(px(4.0 * scale))
+                                    .rounded(px(colors.inner_radius(4.0, 6.0) * scale))
                                     .bg(colors.pill)
                                     .border_1()
                                     .border_color(if scanning {

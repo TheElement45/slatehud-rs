@@ -103,10 +103,37 @@ pub struct FullscreenState {
     pub pending_transition: Option<bool>,
     pub reason: Option<FullscreenReason>,
     pub monitor_device: Option<String>,
+    /// Per-monitor debounced coverage entries `(device_name, strongest_reason)`.
+    /// Populated by `DisplayProbe` via `EnumWindows` so simultaneous maximized
+    /// windows on multiple monitors never mask the home monitor.
+    pub covered_monitors: Vec<(String, FullscreenReason)>,
     pub foreground_class: String,
     pub foreground_process: String,
     pub foreground_title: String,
     pub ignored_overlay: Option<CaptureOverlayInfo>,
+}
+
+impl FullscreenState {
+    /// Returns the stabilized fullscreen/maximized reason covering `device_name`, if any.
+    /// Falls back to `(monitor_device, reason)` when `covered_monitors` is empty.
+    pub fn reason_for_monitor(&self, device_name: &str) -> Option<FullscreenReason> {
+        if !self.covered_monitors.is_empty() {
+            return self
+                .covered_monitors
+                .iter()
+                .find(|(dev, _)| dev.eq_ignore_ascii_case(device_name))
+                .map(|(_, reason)| *reason);
+        }
+        if self.stable_fullscreen
+            && self
+                .monitor_device
+                .as_deref()
+                .is_some_and(|dev| dev.eq_ignore_ascii_case(device_name))
+        {
+            return self.reason;
+        }
+        None
+    }
 }
 
 /// Combined state snapshot used by `Card B`.
@@ -206,6 +233,46 @@ pub fn frame_covers_monitor(
         return Some(FullscreenReason::CoversMonitor);
     }
 
+    None
+}
+
+/// Fraction (`0.0..=1.0`) of `monitor_bounds` covered by `frame`.
+pub fn frame_coverage_ratio(frame: &PixelRect, monitor_bounds: &PixelRect) -> f64 {
+    let mw = i64::from(monitor_bounds.width());
+    let mh = i64::from(monitor_bounds.height());
+    if mw <= 0 || mh <= 0 || frame.width() <= 0 || frame.height() <= 0 {
+        return 0.0;
+    }
+    let inter = frame.intersection_area(monitor_bounds);
+    inter as f64 / (mw as f64 * mh as f64)
+}
+
+/// Minimum visible-bounds area ratio treated as borderless fullscreen coverage.
+pub const FULLSCREEN_COVERAGE_THRESHOLD: f64 = 0.95;
+
+/// Multi-window monitor coverage classifier used by `DisplayProbe`'s `EnumWindows` scan.
+///
+/// - Checks `is_maximized` (`IsZoomed`) first: maximized windows always classify as
+///   `FullscreenReason::MaximizedAutoHideTaskbar`, even when an auto-hide taskbar lets them
+///   cover 99.8%–100% of `monitor.bounds`, so `layout_move_on_maximized = false` is honored
+///   and fullscreen Visualizer hiding is not falsely triggered.
+/// - Non-maximized windows covering `>= 95%` of `monitor.bounds` classify as
+///   `FullscreenReason::CoversMonitor`.
+pub fn window_covers_monitor(
+    frame: &PixelRect,
+    monitor: &MonitorInfo,
+    is_maximized: bool,
+    _taskbar_autohide: bool,
+) -> Option<FullscreenReason> {
+    if frame.width() <= 0 || frame.height() <= 0 {
+        return None;
+    }
+    if is_maximized {
+        return Some(FullscreenReason::MaximizedAutoHideTaskbar);
+    }
+    if frame_coverage_ratio(frame, &monitor.bounds) >= FULLSCREEN_COVERAGE_THRESHOLD {
+        return Some(FullscreenReason::CoversMonitor);
+    }
     None
 }
 
@@ -357,6 +424,58 @@ mod tests {
         assert_eq!(
             pick_monitor_for_rect(&monitors, &mostly_m2).map(|m| m.device_name.as_str()),
             Some(r"\\.\DISPLAY2")
+        );
+    }
+
+    #[test]
+    fn window_covers_monitor_handles_maximized_and_95_pct_borderless() {
+        let monitor = sample_monitor(
+            PixelRect::new(0, 0, 1920, 1080),
+            PixelRect::new(0, 0, 1920, 1032),
+        );
+
+        // Standard maximized window with visible taskbar classifies as MaximizedAutoHideTaskbar.
+        let work_maximized = PixelRect::new(0, 0, 1920, 1032);
+        assert_eq!(
+            window_covers_monitor(&work_maximized, &monitor, true, false),
+            Some(FullscreenReason::MaximizedAutoHideTaskbar)
+        );
+
+        // Maximized window covering 100% of monitor (auto-hide taskbar) must NOT become CoversMonitor.
+        let full = PixelRect::new(0, 0, 1920, 1080);
+        assert_eq!(
+            window_covers_monitor(&full, &monitor, true, true),
+            Some(FullscreenReason::MaximizedAutoHideTaskbar)
+        );
+        assert_eq!(
+            window_covers_monitor(&full, &monitor, true, false),
+            Some(FullscreenReason::MaximizedAutoHideTaskbar)
+        );
+
+        // Non-maximized borderless fullscreen covering 100% triggers CoversMonitor.
+        assert_eq!(
+            window_covers_monitor(&full, &monitor, false, false),
+            Some(FullscreenReason::CoversMonitor)
+        );
+
+        // Small floating window does not cover monitor.
+        let floating = PixelRect::new(100, 100, 1100, 800);
+        assert_eq!(window_covers_monitor(&floating, &monitor, false, false), None);
+
+        // Borderless window covering ~96% of monitor triggers CoversMonitor.
+        let borderless_96 = PixelRect::new(10, 10, 1900, 1056);
+        assert!(frame_coverage_ratio(&borderless_96, &monitor.bounds) >= 0.95);
+        assert_eq!(
+            window_covers_monitor(&borderless_96, &monitor, false, false),
+            Some(FullscreenReason::CoversMonitor)
+        );
+
+        // Non-maximized window covering 90% does not trigger.
+        let large_window_90 = PixelRect::new(0, 0, 1920, 972);
+        assert!(frame_coverage_ratio(&large_window_90, &monitor.bounds) < 0.95);
+        assert_eq!(
+            window_covers_monitor(&large_window_90, &monitor, false, false),
+            None
         );
     }
 
