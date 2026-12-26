@@ -8,7 +8,7 @@ use gpui::{
     AsyncApp, Bounds, Context, FontWeight, Hsla, MouseButton, Render, Window, canvas, div, fill,
     point, prelude::*, px, size,
 };
-use slate_core::{CardId, PowerMode, StatCardStyle};
+use slate_core::{BatterySnapshot, CardId, PowerMode, StatCardStyle};
 use slate_win32::launch_app_or_uri;
 
 use crate::state::{AppState, WorkerCommand, dismiss_menu, open_suite_menu};
@@ -17,6 +17,40 @@ use crate::theme::{
     WARN_BATT_WEAR_PCT, card_container, format_duration_hm, format_watts_signed, pill_badge,
     progress_bar, tabular_features,
 };
+
+/// Compact rendered-value signature for `BatteryCardView` (zero heap allocations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BatteryRenderSig {
+    has_battery: bool,
+    percent: Option<u8>,
+    on_ac: bool,
+    charging: bool,
+    remaining_mins: Option<u32>,
+    design_mwh: Option<u32>,
+    full_charge_mwh: Option<u32>,
+    health_pct: Option<u8>,
+    wear_pct: Option<u8>,
+    rate_tenth_w: Option<i32>,
+    power_mode: PowerMode,
+}
+
+pub(crate) fn compute_battery_render_sig(b: &BatterySnapshot) -> BatteryRenderSig {
+    BatteryRenderSig {
+        has_battery: b.has_battery,
+        percent: b.percent,
+        on_ac: b.on_ac,
+        charging: b.charging,
+        remaining_mins: b.remaining_secs.map(|r| r / 60),
+        design_mwh: b.design_mwh,
+        full_charge_mwh: b.full_charge_mwh,
+        health_pct: b.health_pct,
+        wear_pct: b.wear_pct,
+        rate_tenth_w: b.rate_mw.and_then(|m| {
+            (m.unsigned_abs() >= 100).then(|| (f64::from(m) / 100.0).round() as i32)
+        }),
+        power_mode: b.power_mode,
+    }
+}
 
 pub struct BatteryCardView {
     state: Rc<RefCell<AppState>>,
@@ -548,5 +582,54 @@ impl Render for BatteryCardView {
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn battery_render_sig_rounds_watts_like_display_and_tracks_capacity() {
+        let mut b = BatterySnapshot {
+            has_battery: true,
+            percent: Some(80),
+            on_ac: true,
+            charging: true,
+            remaining_secs: Some(3600),
+            design_mwh: Some(60_000),
+            full_charge_mwh: Some(54_000),
+            health_pct: Some(90),
+            wear_pct: Some(10),
+            rate_mw: Some(140),
+            power_mode: PowerMode::Balanced,
+        };
+
+        // 140 mW ("+0.1 W") vs 160 mW ("+0.2 W") round to different tenths of a watt.
+        let s_140 = compute_battery_render_sig(&b);
+        b.rate_mw = Some(160);
+        let s_160 = compute_battery_render_sig(&b);
+        assert_ne!(s_140, s_160);
+
+        // Negative discharge rounding (-140 mW -> "-0.1 W" vs -160 mW -> "-0.2 W").
+        b.rate_mw = Some(-140);
+        let s_n140 = compute_battery_render_sig(&b);
+        b.rate_mw = Some(-160);
+        let s_n160 = compute_battery_render_sig(&b);
+        assert_ne!(s_n140, s_n160);
+
+        // Below 100 mW deadband matches `format_watts_signed` returning `None`.
+        b.rate_mw = Some(80);
+        let s_low_pos = compute_battery_render_sig(&b);
+        b.rate_mw = Some(-80);
+        let s_low_neg = compute_battery_render_sig(&b);
+        assert_eq!(s_low_pos, s_low_neg);
+
+        // Capacity tooltip fields (`design_mwh` / `full_charge_mwh`) invalidate signature.
+        b.full_charge_mwh = Some(53_500);
+        assert_ne!(s_low_neg, compute_battery_render_sig(&b));
+        b.full_charge_mwh = Some(54_000);
+        b.design_mwh = Some(61_000);
+        assert_ne!(s_low_neg, compute_battery_render_sig(&b));
     }
 }

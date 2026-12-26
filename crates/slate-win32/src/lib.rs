@@ -162,7 +162,7 @@ pub(crate) unsafe fn pwstr_to_string(ptr: *const u16) -> String {
         return String::new();
     }
     let mut len = 0usize;
-    while len < 512 && unsafe { *ptr.add(len) } != 0 {
+    while len < 32_768 && unsafe { *ptr.add(len) } != 0 {
         len += 1;
     }
     String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })

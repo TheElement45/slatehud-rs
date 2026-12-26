@@ -923,7 +923,10 @@ fn extract_vdf_kv_pair(line: &str) -> Option<(String, String)> {
         i += 1;
         let start = i;
         while i < bytes.len() && bytes[i] != b'"' {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+            if bytes[i] == b'\\'
+                && i + 1 < bytes.len()
+                && matches!(bytes[i + 1], b'\\' | b'"')
+            {
                 i += 2;
             } else {
                 i += 1;
@@ -1067,6 +1070,7 @@ pub fn parse_epic_catalog_cache_json(bytes: &[u8]) -> Result<BTreeMap<String, St
 }
 
 /// Parses Epic v2 `installations.jsonl` where later records supersede earlier ones by key.
+/// Individual malformed or incomplete/tombstone lines are skipped rather than aborting the library.
 pub fn parse_epic_v2_installations_jsonl(
     text: &str,
     catalog_titles: &BTreeMap<String, String>,
@@ -1077,11 +1081,12 @@ pub fn parse_epic_v2_installations_jsonl(
         if trimmed.is_empty() {
             continue;
         }
-        let entry: Value =
-            serde_json::from_str(trimmed).context("parsing Epic v2 installations.jsonl line")?;
-        let obj = entry
-            .as_object()
-            .context("Epic v2 installations.jsonl line is not a JSON object")?;
+        let Ok(entry) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
         let has_entries = obj.contains_key("entries");
         let inst_id = obj.get("installationId").and_then(Value::as_str).unwrap_or("");
         let ns = obj.get("namespace").and_then(Value::as_str).unwrap_or("");
@@ -1096,7 +1101,7 @@ pub fn parse_epic_v2_installations_jsonl(
         } else if !ns.is_empty() && !item_id.is_empty() && !artifact.is_empty() {
             format!("{ns}:{item_id}:{artifact}")
         } else {
-            bail!("invalid Epic v2 manifest entry in installations.jsonl");
+            continue;
         };
         latest.insert(key, entry);
     }
@@ -1112,30 +1117,38 @@ pub fn parse_epic_v2_installations_jsonl(
         }
         if let Some(platform) = entry.get("platform").and_then(Value::as_str)
             && !platform.is_empty()
-            && platform != "Windows"
+            && !platform.eq_ignore_ascii_case("Windows")
         {
             continue;
         }
-        let dir = entry
+        let Some(dir) = entry
             .get("dir")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .context("Epic v2 entry missing dir")?;
-        let ns = entry
+        else {
+            continue;
+        };
+        let Some(ns) = entry
             .get("namespace")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .context("Epic v2 entry missing namespace")?;
-        let item_id = entry
+        else {
+            continue;
+        };
+        let Some(item_id) = entry
             .get("itemId")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .context("Epic v2 entry missing itemId")?;
-        let artifact = entry
+        else {
+            continue;
+        };
+        let Some(artifact) = entry
             .get("artifactId")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .context("Epic v2 entry missing artifactId")?;
+        else {
+            continue;
+        };
 
         let display_name = if let Some(title) = catalog_titles.get(item_id).filter(|s| !s.is_empty())
         {
@@ -1410,8 +1423,12 @@ pub fn parse_riot_uninstall_product(
     let clean_patchline = patchline
         .map(|pl| pl.trim().to_ascii_lowercase())
         .filter(|pl| !pl.is_empty());
+    let id = match clean_patchline.as_deref() {
+        None | Some("live") => format!("riot:{prod}"),
+        Some(pl) => format!("riot:{prod}:{pl}"),
+    };
     Some(RiotProductInfo {
-        id: format!("riot:{prod}"),
+        id,
         product: prod,
         patchline: clean_patchline,
     })
@@ -1649,8 +1666,11 @@ fn find_xml_tag_occurrences(xml: &str, tag_name: &str) -> Vec<Vec<(String, Strin
             i = after_lt;
             continue;
         }
-        let cand = &xml[after_lt..after_lt + tag_bytes.len()];
         let after_tag = after_lt + tag_bytes.len();
+        let Some(cand) = xml.get(after_lt..after_tag) else {
+            i = after_lt;
+            continue;
+        };
         let boundary_ok = after_tag < bytes.len()
             && (bytes[after_tag].is_ascii_whitespace()
                 || matches!(bytes[after_tag], b'>' | b'/'));
@@ -1903,11 +1923,18 @@ pub fn parse_launcher_ini_target(ini_text: &str) -> Option<String> {
             continue;
         }
         let val = v.trim();
-        let prefix = "<app_path>\\";
-        if val.len() <= prefix.len() || !val[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        const PREFIX: &str = "<app_path>\\";
+        let Some(rest) = val
+            .get(..PREFIX.len())
+            .filter(|p| p.eq_ignore_ascii_case(PREFIX))
+            .and_then(|_| val.get(PREFIX.len()..))
+        else {
+            continue;
+        };
+        let rel = rest.trim().trim_matches('"');
+        if rel.is_empty() {
             continue;
         }
-        let rel = val[prefix.len()..].trim().trim_matches('"');
         let leaf = rel.rsplit(['\\', '/']).next().unwrap_or(rel).to_ascii_lowercase();
         if leaf.starts_with("hvg.")
             || leaf.starts_with("vbs.")
@@ -3587,5 +3614,88 @@ steam:730 | CS2 Bare ID | ACTION |
         ]);
         let ids: Vec<&str> = filtered.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["platform:steam", "platform:riot", "platform:games_folder"]);
+    }
+
+    #[test]
+    fn steam_vdf_parses_trailing_escaped_backslash_paths() {
+        let vdf = r#"
+"libraryfolders"
+{
+    "0"
+    {
+        "path" "E:\\"
+    }
+    "1"
+    {
+        "path" "D:\\SteamLibrary\\"
+    }
+}
+"#;
+        let libs = parse_steam_library_folders_vdf(vdf);
+        assert_eq!(libs, vec![r"E:\", r"D:\SteamLibrary\"]);
+
+        let acf = r#"
+"AppState"
+{
+    "appid" "524220"
+    "name" "NieR:Automata \"YoRHa\"\\"
+    "installdir" "NieRAutomata\\"
+}
+"#;
+        let parsed = parse_steam_appmanifest_acf(acf).unwrap();
+        assert_eq!(parsed.app_id, "524220");
+        assert_eq!(parsed.name, r#"NieR:Automata "YoRHa"\\"#);
+        assert_eq!(parsed.install_dir, r"NieRAutomata\\");
+    }
+
+    #[test]
+    fn xml_and_launcher_ini_parsers_handle_non_ascii_utf8_boundaries() {
+        // Multi-byte `™` inside an unrelated XML tag crossing `tag_name.len()` must not panic.
+        let xml = r#"<Game><NieR™Tag foo="bar"/><Identity Name="NieR.Automata" /><ShellVisuals DefaultDisplayName="NieR:Automata™" /><Executable Name="NieRAutomata.exe" Id="Game" /></Game>"#;
+        let cfg = parse_microsoft_game_config(xml, "NieRAutomata").unwrap();
+        assert_eq!(cfg.identity_name, "NieR.Automata");
+        assert_eq!(cfg.default_display_name.as_deref(), Some("NieR:Automata™"));
+        assert_eq!(cfg.executable_name.as_deref(), Some("NieRAutomata.exe"));
+
+        // Non-ASCII `Button.Launch` path crossing byte index 11 must not panic.
+        let ini_non_ascii = "Button.Launch=中文游戏目录\\Game.exe\n";
+        assert_eq!(parse_launcher_ini_target(ini_non_ascii), None);
+        let ini_ok = "Button.Launch=<APP_PATH>\\NieR™\\Game.exe\n";
+        assert_eq!(
+            parse_launcher_ini_target(ini_ok).as_deref(),
+            Some("NieR™\\Game.exe")
+        );
+    }
+
+    #[test]
+    fn riot_live_and_pbe_patchlines_produce_distinct_ids() {
+        let live = parse_riot_uninstall_product("Riot Game league_of_legends.live", "").unwrap();
+        let pbe = parse_riot_uninstall_product("Riot Game league_of_legends.pbe", "").unwrap();
+        let unknown = parse_riot_uninstall_product("Riot Game league_of_legends", "").unwrap();
+
+        assert_eq!(live.id, "riot:league_of_legends");
+        assert_eq!(pbe.id, "riot:league_of_legends:pbe");
+        assert_eq!(unknown.id, "riot:league_of_legends");
+        assert_ne!(live.id, pbe.id);
+    }
+
+    #[test]
+    fn epic_v2_skips_malformed_and_tombstone_lines_and_matches_platform_case_insensitively() {
+        let mut titles = BTreeMap::new();
+        titles.insert("item1".to_string(), "Hades II".to_string());
+        let jsonl = r#"{"entries":[]}
+{truncated corrupted json line
+[1, 2, 3]
+{"tombstone":true}
+{"installationId":"bad_complete","namespace":"ns","itemId":"x","artifactId":"A","complete":true}
+{"installationId":"i1","namespace":"ns1","itemId":"item1","artifactId":"HadesII","dir":"D:\\Games\\HadesII","complete":true,"platform":"windows"}
+{"installationId":"i2","namespace":"ns2","itemId":"item2","artifactId":"MacGame","dir":"D:\\Games\\Mac","complete":true,"platform":"Mac"}
+{"installationId":"i3","namespace":"ns3","itemId":"item3","artifactId":"RemovedGame","dir":"D:\\Games\\Rem","complete":true,"platform":"WINDOWS"}
+{"installationId":"i3","removed":true}
+"#;
+        let manifests = parse_epic_v2_installations_jsonl(jsonl, &titles).unwrap();
+        assert_eq!(manifests.len(), 1);
+        assert_eq!(manifests[0].title, "Hades II");
+        assert_eq!(manifests[0].install_dir, r"D:\Games\HadesII");
     }
 }

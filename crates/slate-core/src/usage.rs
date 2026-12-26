@@ -458,7 +458,7 @@ impl UsageTracker {
             self.net_rate_rx = 0.0;
             self.net_rate_tx = 0.0;
             self.force_flush_pending = true;
-        } else if (boot_unix - self.state.saved_boot_unix).abs() > 120 {
+        } else if boot_unix.abs_diff(self.state.saved_boot_unix) > 120 {
             // Reboot detected: reset raw baselines and session totals while preserving daily totals.
             self.state.saved_boot_unix = boot_unix;
             self.state.last_raw_disk.clear();
@@ -485,10 +485,11 @@ impl UsageTracker {
             self.state.session_disk_write = 0;
             self.state.session_net_rx = 0;
             self.state.session_net_tx = 0;
-            self.disk_rate_r = dr as f64 / dt;
-            self.disk_rate_w = dw as f64 / dt;
-            self.net_rate_rx = nrx as f64 / dt;
-            self.net_rate_tx = ntx as f64 / dt;
+            // Never divide cumulative post-boot counters by `dt` (prevents multi-GiB/s spikes).
+            self.disk_rate_r = 0.0;
+            self.disk_rate_w = 0.0;
+            self.net_rate_rx = 0.0;
+            self.net_rate_tx = 0.0;
             self.force_flush_pending = true;
         } else {
             let max_disk = (MAX_DISK_BYTES_PER_SEC * dt).max(MAX_DISK_BYTES_PER_SEC) as u64;
@@ -796,6 +797,20 @@ mod tests {
         assert_eq!(s_after.day_disk_write, 26_000);
         assert_eq!(s_after.session_disk_read, 0);
         assert_eq!(s_after.day_net_rx, 10_500);
+        // First tick after reboot zeroes rates rather than dividing full boot counters by dt.
+        assert_eq!(s_after.disk_rate_read_bps, 0.0);
+        assert_eq!(s_after.disk_rate_write_bps, 0.0);
+        assert_eq!(s_after.net_rate_rx_bps, 0.0);
+        assert_eq!(s_after.net_rate_tx_bps, 0.0);
+
+        // Next normal tick computes real throughput delta cleanly.
+        let d_next = BTreeMap::from([("C:".to_string(), [7_000, 3_000])]);
+        let n_next = BTreeMap::from([("eth0".to_string(), [1_500, 750])]);
+        let s_next = tracker.step(10_602, 10_550, &t0, &d_next, &n_next, 2.0);
+        assert_eq!(s_next.disk_rate_read_bps, 2_000.0);
+        assert_eq!(s_next.disk_rate_write_bps, 1_000.0);
+        assert_eq!(s_next.net_rate_rx_bps, 500.0);
+        assert_eq!(s_next.net_rate_tx_bps, 250.0);
 
         let _ = fs::remove_dir_all(&dir);
     }

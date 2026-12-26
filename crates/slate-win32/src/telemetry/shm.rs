@@ -7,8 +7,8 @@ use slate_core::{
     parse_hwinfo_buffer_diag, peek_afterburner_timestamp, peek_hwinfo_timestamp,
 };
 use windows::Win32::System::Memory::{
-    FILE_MAP_READ, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
-    OpenFileMappingW, UnmapViewOfFile, VirtualQuery,
+    FILE_MAP_READ, MEM_COMMIT, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+    OpenFileMappingW, PAGE_GUARD, PAGE_NOACCESS, UnmapViewOfFile, VirtualQuery,
 };
 use windows::core::HSTRING;
 
@@ -79,11 +79,15 @@ impl MappedView {
                     std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
                 )
             };
-            if queried == 0 || mbi.RegionSize == 0 {
+            if queried == 0
+                || mbi.RegionSize == 0
+                || mbi.State != MEM_COMMIT
+                || (mbi.Protect.0 & (PAGE_NOACCESS.0 | PAGE_GUARD.0)) != 0
+            {
                 if collect_diag {
                     errors.push(format!(
-                        "{name}: VirtualQuery failed ({})",
-                        std::io::Error::last_os_error()
+                        "{name}: VirtualQuery rejected region (queried={queried} size={} state={:#x} protect={:#x})",
+                        mbi.RegionSize, mbi.State.0, mbi.Protect.0
                     ));
                 }
                 unsafe {
@@ -210,7 +214,7 @@ impl CachedShm {
         now: Instant,
         now_unix: i64,
         collect_diag: bool,
-        peek_ts: impl FnOnce(&[u8]) -> Option<i64>,
+        peek_ts: impl Fn(&[u8]) -> Option<i64>,
         parse: impl FnOnce(&[u8], bool) -> (ExternalTelemetry, ShmParseDiag),
     ) -> (ExternalTelemetry, String) {
         if self.mapping.is_none() {
@@ -264,9 +268,9 @@ impl CachedShm {
 
         // Fast-path: peek only the 24-byte header directly in the mapped view before copying up
         // to 4 MiB; if the producer timestamp is unchanged and still fresh, skip copy & parse.
-        let mut hdr = [0u8; HEADER_PEEK_BYTES];
-        let hdr_len = map.peek_header(&mut hdr);
-        if let Some((cached, ts)) = self.cache.try_hit(&hdr[..hdr_len], now_unix, peek_ts) {
+        let mut pre_hdr = [0u8; HEADER_PEEK_BYTES];
+        let mut pre_len = map.peek_header(&mut pre_hdr);
+        if let Some((cached, ts)) = self.cache.try_hit(&pre_hdr[..pre_len], now_unix, &peek_ts) {
             let status = if collect_diag {
                 let age_text = if now_unix > 0 {
                     format!("{}s", now_unix - ts)
@@ -280,19 +284,39 @@ impl CachedShm {
             return (cached, status);
         }
 
-        if !map.copy_capped(MAX_SHM_BYTES, &mut self.scratch) {
-            self.mapping = None;
-            self.cache.clear();
-            self.next_retry = Some(now + RETRY_INTERVAL);
-            if collect_diag {
-                self.last_open_error =
-                    format!("{mapped_name}: empty mapped region ({region_size} B)");
-                return (
-                    ExternalTelemetry::default(),
-                    format!("{}: {}", self.label, self.last_open_error),
-                );
+        // Copy with post-copy header re-peek (retry once on mismatch) so torn reads during a
+        // concurrent producer update are never cached.
+        let mut consistent_ts: Option<i64> = None;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                pre_len = map.peek_header(&mut pre_hdr);
             }
-            return (ExternalTelemetry::default(), String::new());
+            let pre_ts = peek_ts(&pre_hdr[..pre_len]);
+            if !map.copy_capped(MAX_SHM_BYTES, &mut self.scratch) {
+                self.mapping = None;
+                self.cache.clear();
+                self.next_retry = Some(now + RETRY_INTERVAL);
+                if collect_diag {
+                    self.last_open_error =
+                        format!("{mapped_name}: empty mapped region ({region_size} B)");
+                    return (
+                        ExternalTelemetry::default(),
+                        format!("{}: {}", self.label, self.last_open_error),
+                    );
+                }
+                return (ExternalTelemetry::default(), String::new());
+            }
+            let scratch_ts = peek_ts(&self.scratch);
+            let mut post_hdr = [0u8; HEADER_PEEK_BYTES];
+            let post_len = map.peek_header(&mut post_hdr);
+            let post_ts = peek_ts(&post_hdr[..post_len]);
+            if let (Some(a), Some(b), Some(c)) = (pre_ts, scratch_ts, post_ts)
+                && a == b
+                && b == c
+            {
+                consistent_ts = Some(b);
+                break;
+            }
         }
 
         let (parsed, diag) = parse(&self.scratch, collect_diag);
@@ -314,7 +338,13 @@ impl CachedShm {
             return (parsed, String::new());
         }
 
-        self.cache.store(diag.timestamp, &parsed);
+        if let Some(ts) = consistent_ts
+            && ts == diag.timestamp
+        {
+            self.cache.store(ts, &parsed);
+        } else {
+            self.cache.clear();
+        }
 
         let status = if collect_diag {
             let age_text = diag

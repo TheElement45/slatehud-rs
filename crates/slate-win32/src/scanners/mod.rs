@@ -25,7 +25,7 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
 };
 use windows::Win32::System::Registry::{
-    HKEY, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+    HKEY, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
     RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
     RegSetValueExW,
 };
@@ -87,7 +87,7 @@ impl Drop for OwnedPropVariant {
 
 /// Reads a `.lnk` file natively via COM without `WScript.Shell` or `Shell.Application`.
 pub fn read_lnk_shortcut(path: &Path) -> Result<LnkShortcutInfo> {
-    let _com = ComInitGuard::init_mta();
+    let _com = ComInitGuard::init_sta();
 
     // SAFETY: COM smart pointers release `IShellLinkW`, `IPersistFile`, and `IPropertyStore` on drop.
     let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
@@ -277,6 +277,7 @@ pub(crate) fn list_reg_subkeys(root: HKEY, subkey: &str) -> Vec<String> {
 
 /// Reads a `REG_SZ` or `REG_EXPAND_SZ` string value safely.
 pub(crate) fn read_reg_string(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
+    const MAX_REG_STRING_BYTES: u32 = 65_536;
     let sub_w = HSTRING::from(subkey);
     let mut hkey = HKEY::default();
     // SAFETY: `hkey` is wrapped in `OwnedHKey` when open succeeds.
@@ -290,11 +291,14 @@ pub(crate) fn read_reg_string(root: HKEY, subkey: &str, value_name: Option<&str>
     let mut byte_len = 0u32;
     if unsafe { RegQueryValueExW(key.0, name_ptr, None, Some(&mut kind), None, Some(&mut byte_len)) }
         != ERROR_SUCCESS
+        || !matches!(kind, REG_SZ | REG_EXPAND_SZ)
         || byte_len == 0
+        || byte_len > MAX_REG_STRING_BYTES
     {
         return None;
     }
     let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+    let mut actual_len = (buf.len() * 2) as u32;
     if unsafe {
         RegQueryValueExW(
             key.0,
@@ -302,14 +306,21 @@ pub(crate) fn read_reg_string(root: HKEY, subkey: &str, value_name: Option<&str>
             None,
             Some(&mut kind),
             Some(buf.as_mut_ptr().cast()),
-            Some(&mut byte_len),
+            Some(&mut actual_len),
         )
     } != ERROR_SUCCESS
+        || !matches!(kind, REG_SZ | REG_EXPAND_SZ)
+        || actual_len == 0
     {
         return None;
     }
-    let _ = REG_SZ;
-    Some(expand_env_vars(&utf16_nul_to_string(&buf)))
+    let units = (actual_len as usize / 2).min(buf.len());
+    let raw = utf16_nul_to_string(&buf[..units]);
+    if kind == REG_EXPAND_SZ {
+        Some(expand_env_vars(&raw))
+    } else {
+        Some(raw)
+    }
 }
 
 /// Reads a `REG_DWORD` value safely (`None` if key or value is absent).

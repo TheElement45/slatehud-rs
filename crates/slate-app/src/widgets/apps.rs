@@ -188,9 +188,7 @@ impl AppsCardView {
             let key = entry.key.clone();
             items.push(MenuItem::action("Restore app", false, move |cx| {
                 st.borrow_mut().update_app_hidden(&key, false);
-                if let Some(v) = st.borrow().apps_view.clone() {
-                    v.update(cx, |_, cx| cx.notify());
-                }
+                notify_card(&st, CardId::Apps, cx);
             }));
             if entry.is_manual {
                 items.push(MenuItem::separator());
@@ -227,9 +225,7 @@ impl AppsCardView {
                     return;
                 }
                 st.borrow_mut().toggle_app_favorite(&key);
-                if let Some(v) = st.borrow().apps_view.clone() {
-                    v.update(cx, |_, cx| cx.notify());
-                }
+                notify_card(&st, CardId::Apps, cx);
             }));
         }
 
@@ -264,9 +260,7 @@ impl AppsCardView {
                 entry.category == cat,
                 move |cx| {
                     st.borrow_mut().update_app_category(&key, cat);
-                    if let Some(v) = st.borrow().apps_view.clone() {
-                        v.update(cx, |_, cx| cx.notify());
-                    }
+                    notify_card(&st, CardId::Apps, cx);
                 },
             ));
         }
@@ -278,9 +272,7 @@ impl AppsCardView {
                 let key = entry.key.clone();
                 items.push(MenuItem::action("Move favorite left", false, move |cx| {
                     st.borrow_mut().move_app_favorite(&key, -1);
-                    if let Some(v) = st.borrow().apps_view.clone() {
-                        v.update(cx, |_, cx| cx.notify());
-                    }
+                    notify_card(&st, CardId::Apps, cx);
                 }));
             }
             if pos + 1 < fav_count {
@@ -288,9 +280,7 @@ impl AppsCardView {
                 let key = entry.key.clone();
                 items.push(MenuItem::action("Move favorite right", false, move |cx| {
                     st.borrow_mut().move_app_favorite(&key, 1);
-                    if let Some(v) = st.borrow().apps_view.clone() {
-                        v.update(cx, |_, cx| cx.notify());
-                    }
+                    notify_card(&st, CardId::Apps, cx);
                 }));
             }
         }
@@ -301,9 +291,7 @@ impl AppsCardView {
             let key = entry.key.clone();
             items.push(MenuItem::action("Hide app", false, move |cx| {
                 st.borrow_mut().update_app_hidden(&key, true);
-                if let Some(v) = st.borrow().apps_view.clone() {
-                    v.update(cx, |_, cx| cx.notify());
-                }
+                notify_card(&st, CardId::Apps, cx);
             }));
         }
         if entry.is_manual {

@@ -10,8 +10,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -39,17 +39,19 @@ use slate_win32::{
 
 use crate::menu::ContextMenuController;
 use crate::settings::{
-    SettingsController, close_settings_window, notify_settings, open_settings_window,
-    refresh_all_settings_inputs,
+    SettingsController, apply_shortcut_result, close_settings_window, notify_settings,
+    open_settings_window,
 };
 use crate::state::{
-    AppState, ConfigDialogKind, ConfigDialogResult, TelemetryTick, WorkerCommand,
-    apply_config_replacement, dismiss_menu, legacy_rainmeter_skin_dir, notify_all_cards,
-    notify_card, refresh_cards_after_uncover, seed_file_from_legacy_once, sync_all_viewports,
+    AppState, ConfigDialogOutcome, ConfigDialogResult, GamePickResult, ShortcutTaskResult,
+    TelemetryTick, WorkerCommand, apply_config_replacement, apply_hot_reloaded_config,
+    dismiss_menu, legacy_rainmeter_skin_dir, notify_all_cards, notify_card,
+    refresh_cards_after_uncover, reset_visualizer_if_hidden, seed_file_from_legacy_once,
+    sync_all_viewports,
 };
 use crate::widgets::{
     AppsCardView, BatteryCardView, DisksCardView, GamesCardView, NetworkCardView, NotesCardView,
-    NowPlayingCardView, SystemCardView, VisualizerCardView,
+    NowPlayingCardView, SystemCardView, VisualizerCardView, compute_battery_render_sig,
 };
 
 enum ShellEvent {
@@ -64,9 +66,10 @@ enum ShellEvent {
     Telemetry(Box<TelemetryTick>),
     ConfigReloaded(Config),
     DnsFeedback(String),
+    ShortcutUpdated(ShortcutTaskResult),
     ConfigDialog(ConfigDialogResult),
     AppPicked(Result<Option<std::path::PathBuf>, String>),
-    ManualGamePicked(Result<Option<std::path::PathBuf>, String>),
+    GamePicked(GamePickResult),
 }
 
 fn extract_win32_hwnd(window: &Window) -> Option<isize> {
@@ -121,6 +124,7 @@ fn run_telemetry_worker(
     slow_batt_atomic: Arc<AtomicBool>,
     visibility_mask: Arc<AtomicU32>,
     on_battery_atomic: Arc<AtomicBool>,
+    worker_stop: Arc<AtomicBool>,
 ) {
     let mut cfg = initial_cfg;
     let mut cfg_loader = ConfigLoader::new(cfg_path).ok();
@@ -168,7 +172,11 @@ fn run_telemetry_worker(
             .unwrap_or(1.0);
         *last_usage_tick = Some(poll_now);
 
-        let poll_battery = mask.battery_poll_needed(slow_poll_on_battery, cfg.sys_gpu_battery_saver);
+        let poll_battery = mask.battery_poll_needed(
+            slow_poll_on_battery,
+            cfg.sys_gpu_battery_saver,
+            cfg.visualizer_battery_saver,
+        );
         let batt = if poll_battery {
             let b = battery_mon.poll();
             *last_batt = b.clone();
@@ -267,11 +275,23 @@ fn run_telemetry_worker(
     let mut next_tick = Instant::now() + last_interval;
 
     loop {
+        if worker_stop.load(Ordering::SeqCst) {
+            let _ = usage.flush(true, now_unix_secs());
+            break;
+        }
         let now = Instant::now();
         let timeout = next_tick.saturating_duration_since(now);
         let mut force_wan = false;
 
         match cmd_rx.recv_timeout(timeout) {
+            Ok(WorkerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                let _ = usage.flush(true, now_unix_secs());
+                break;
+            }
+            _ if worker_stop.load(Ordering::SeqCst) => {
+                let _ = usage.flush(true, now_unix_secs());
+                break;
+            }
             Ok(WorkerCommand::UpdateConfig(next)) => {
                 cfg = next;
                 poll_ms_atomic.store(cfg.telemetry_poll_ms, Ordering::Release);
@@ -318,10 +338,6 @@ fn run_telemetry_worker(
             Ok(WorkerCommand::CyclePowerMode) => {
                 let _ = cycle_power_mode();
                 continue;
-            }
-            Ok(WorkerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
-                let _ = usage.flush(true, now_unix_secs());
-                break;
             }
             Err(RecvTimeoutError::Timeout) => {
                 let interval =
@@ -525,17 +541,21 @@ pub fn run_shell(debug_desktop: bool) {
     let (tick_tx, tick_rx) = bounded::<Box<TelemetryTick>>(8);
     let (cfg_tx, cfg_rx) = bounded::<Config>(8);
     let (dns_fb_tx, dns_fb_rx) = bounded::<String>(8);
+    let (shortcut_tx, shortcut_rx) = bounded::<ShortcutTaskResult>(4);
     let (config_dialog_tx, config_dialog_rx) = bounded::<ConfigDialogResult>(4);
     let (app_pick_tx, app_pick_rx) = bounded::<Result<Option<std::path::PathBuf>, String>>(4);
-    let (game_pick_tx, game_pick_rx) = bounded::<Result<Option<std::path::PathBuf>, String>>(4);
+    let (game_pick_tx, game_pick_rx) = bounded::<GamePickResult>(4);
     let (apps_scan_tx, apps_scan_rx) = bounded::<AppScanReport>(4);
     let (games_scan_tx, games_scan_rx) = bounded::<GameScanReport>(4);
 
     let telemetry_poll_ms_atomic = Arc::new(AtomicU32::new(cfg.telemetry_poll_ms));
     let slow_poll_on_battery_atomic = Arc::new(AtomicBool::new(cfg.slow_poll_on_battery));
+    let dns_applying = Arc::new(AtomicBool::new(false));
+    let shortcut_busy = Arc::new(AtomicBool::new(false));
     let config_dialog_open = Arc::new(AtomicBool::new(false));
     let app_dialog_open = Arc::new(AtomicBool::new(false));
     let game_dialog_open = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::new(AtomicBool::new(false));
 
     let worker_handle = {
         let cfg_clone = cfg.clone();
@@ -546,6 +566,7 @@ pub fn run_shell(debug_desktop: bool) {
         let slow_batt_worker = Arc::clone(&slow_poll_on_battery_atomic);
         let vis_mask_worker = Arc::clone(&visibility_mask);
         let on_batt_worker = Arc::clone(&on_battery_atomic);
+        let stop_worker = Arc::clone(&worker_stop);
         thread::Builder::new()
             .name("slate-telemetry-worker".to_string())
             .spawn(move || {
@@ -562,6 +583,7 @@ pub fn run_shell(debug_desktop: bool) {
                     slow_batt_worker,
                     vis_mask_worker,
                     on_batt_worker,
+                    stop_worker,
                 );
             })
             .expect("failed to spawn slate-telemetry-worker thread")
@@ -651,6 +673,10 @@ pub fn run_shell(debug_desktop: bool) {
                         Ok(s) => ShellEvent::DnsFeedback(s),
                         Err(_) => break,
                     },
+                    recv(shortcut_rx) -> msg => match msg {
+                        Ok(r) => ShellEvent::ShortcutUpdated(r),
+                        Err(_) => break,
+                    },
                     recv(config_dialog_rx) -> msg => match msg {
                         Ok(r) => ShellEvent::ConfigDialog(r),
                         Err(_) => break,
@@ -660,7 +686,7 @@ pub fn run_shell(debug_desktop: bool) {
                         Err(_) => break,
                     },
                     recv(game_pick_rx) -> msg => match msg {
-                        Ok(r) => ShellEvent::ManualGamePicked(r),
+                        Ok(r) => ShellEvent::GamePicked(r),
                         Err(_) => break,
                     },
                 };
@@ -721,10 +747,16 @@ pub fn run_shell(debug_desktop: bool) {
                 last_wan_v6_at: "Never".to_string(),
                 last_manual_refresh: None,
                 dns_status_note: None,
+                dns_applying: Arc::clone(&dns_applying),
+                shortcut_busy: Arc::clone(&shortcut_busy),
                 config_backup_status: None,
                 config_dialog_open: Arc::clone(&config_dialog_open),
                 app_dialog_open: Arc::clone(&app_dialog_open),
                 game_dialog_open: Arc::clone(&game_dialog_open),
+                config_save_gen: Arc::new(AtomicU64::new(0)),
+                config_written_gen: Arc::new(AtomicU64::new(0)),
+                config_save_pending: false,
+                config_save_lock: Arc::new(Mutex::new(())),
                 telemetry_poll_ms_atomic: Arc::clone(&telemetry_poll_ms_atomic),
                 slow_poll_on_battery_atomic: Arc::clone(&slow_poll_on_battery_atomic),
                 visibility_mask: Arc::clone(&visibility_mask),
@@ -734,8 +766,10 @@ pub fn run_shell(debug_desktop: bool) {
                 notes_store,
                 apps_catalog,
                 apps_scanning: false,
+                apps_rescan_pending: false,
                 games_catalog,
                 games_scanning: false,
+                games_rescan_pending: false,
                 cpu_history: Default::default(),
                 gpu_history: Default::default(),
                 net_down_history: Default::default(),
@@ -748,6 +782,7 @@ pub fn run_shell(debug_desktop: bool) {
                 settings: SettingsController::default(),
                 worker_tx: worker_tx.clone(),
                 dns_feedback_tx: dns_fb_tx.clone(),
+                shortcut_tx: shortcut_tx.clone(),
                 config_dialog_tx: config_dialog_tx.clone(),
                 app_pick_tx: app_pick_tx.clone(),
                 game_pick_tx: game_pick_tx.clone(),
@@ -778,16 +813,19 @@ pub fn run_shell(debug_desktop: bool) {
                 });
             }
 
-            // Cleanly flush UsageTracker, stop worker, dismiss menu, and unpin HWNDs on UI thread.
+            // Cleanly flush config + UsageTracker, stop worker, dismiss menu, and unpin HWNDs on UI thread.
             let state_quit = Rc::clone(&state);
             let worker_tx_quit = worker_tx.clone();
+            let worker_stop_quit = Arc::clone(&worker_stop);
             let worker_handle_quit = Rc::clone(&worker_handle);
             let accent_keep = Rc::clone(&accent_watcher);
             cx.on_app_quit(move |cx| {
                 let _ = &accent_keep;
                 close_settings_window(&state_quit, cx);
                 dismiss_menu(&state_quit, cx);
-                let _ = worker_tx_quit.try_send(WorkerCommand::Shutdown);
+                state_quit.borrow_mut().flush_config_save_sync(false);
+                worker_stop_quit.store(true, Ordering::SeqCst);
+                let _ = worker_tx_quit.send(WorkerCommand::Shutdown);
                 if let Some(h) = worker_handle_quit.borrow_mut().take() {
                     let _ = h.join();
                 }
@@ -963,12 +1001,12 @@ pub fn run_shell(debug_desktop: bool) {
                 }
 
                 cx.update(|cx| {
-                    {
+                    let uncovered = {
                         let mut st = state_after_open.borrow_mut();
                         for (id, h) in opened {
                             st.windows.insert(id, h);
                         }
-                        st.apply_layout();
+                        let uncovered = st.apply_layout();
                         // Trigger initial async scans when no cached catalog exists or cache version bumped.
                         if apps_needs_scan {
                             st.spawn_apps_scan();
@@ -976,9 +1014,14 @@ pub fn run_shell(debug_desktop: bool) {
                         if games_needs_scan {
                             st.spawn_games_scan();
                         }
-                    }
+                        uncovered
+                    };
                     sync_all_viewports(&state_after_open, cx);
-                    notify_all_cards(&state_after_open, cx);
+                    if uncovered {
+                        refresh_cards_after_uncover(&state_after_open, cx);
+                    } else {
+                        notify_all_cards(&state_after_open, cx);
+                    }
                 });
                 if debug_desktop {
                     eprintln!("[slate-app] all 9 SlateHUD cards opened, sized, and pinned");
@@ -1018,25 +1061,43 @@ pub fn run_shell(debug_desktop: bool) {
                         ShellEvent::Display(display_ev) => {
                             let st = Rc::clone(&state_ev);
                             cx.update(|cx| {
-                                let (changed, uncovered, hud_covered) = {
+                                let (changed, uncovered, hud_covered, vis_hidden) = {
                                     let mut s = st.borrow_mut();
                                     match display_ev {
                                         DisplayEvent::MonitorsChanged(monitors) => {
                                             s.monitors = monitors;
                                             let (chg, unc) = s.apply_layout_if_changed();
-                                            (chg, unc, s.hud_covered_by_fullscreen)
+                                            (
+                                                chg,
+                                                unc,
+                                                s.hud_covered_by_fullscreen,
+                                                s.visualizer_hidden || !s.cfg.show_visualizer,
+                                            )
                                         }
                                         DisplayEvent::FullscreenStableChanged(fs) => {
                                             s.fullscreen = fs;
                                             let (chg, unc) = s.apply_layout_if_changed();
-                                            (chg, unc, s.hud_covered_by_fullscreen)
+                                            (
+                                                chg,
+                                                unc,
+                                                s.hud_covered_by_fullscreen,
+                                                s.visualizer_hidden || !s.cfg.show_visualizer,
+                                            )
                                         }
                                         DisplayEvent::FullscreenRawChanged(fs) => {
                                             s.fullscreen = fs;
-                                            (false, false, s.hud_covered_by_fullscreen)
+                                            (
+                                                false,
+                                                false,
+                                                s.hud_covered_by_fullscreen,
+                                                s.visualizer_hidden || !s.cfg.show_visualizer,
+                                            )
                                         }
                                     }
                                 };
+                                if vis_hidden {
+                                    reset_visualizer_if_hidden(&st, cx);
+                                }
                                 if changed {
                                     sync_all_viewports(&st, cx);
                                     if uncovered {
@@ -1059,9 +1120,13 @@ pub fn run_shell(debug_desktop: bool) {
                                     let _ = repin_all_widgets("tray_reload");
                                     st.borrow().probe.request_refresh();
                                     cx.update(|cx| {
-                                        st.borrow_mut().apply_layout();
+                                        let uncovered = st.borrow_mut().apply_layout();
                                         sync_all_viewports(&st, cx);
-                                        notify_all_cards(&st, cx);
+                                        if uncovered {
+                                            refresh_cards_after_uncover(&st, cx);
+                                        } else {
+                                            notify_all_cards(&st, cx);
+                                        }
                                         notify_settings(&st, cx);
                                     });
                                 }
@@ -1108,32 +1173,47 @@ pub fn run_shell(debug_desktop: bool) {
                         ShellEvent::Visualizer(snap) => {
                             let st = Rc::clone(&state_ev);
                             cx.update(|cx| {
-                                let (vis_v, relayout, should_process) = {
+                                let (vis_v, hidden_or_suspended, relayout, uncovered) = {
                                     let mut s = st.borrow_mut();
-                                    if !s.cfg.show_visualizer || s.visualizer_hidden {
-                                        s.visualizer = snap;
-                                        (None, false, false)
+                                    let prev_vis = s.visualizer_effective_visible();
+                                    let prev_caps = s.vis_caps_active;
+                                    s.visualizer = snap;
+                                    if !s.cfg.show_visualizer
+                                        || s.visualizer_hidden
+                                        || s.visualizer.mode == VisualizerMode::Suspended
+                                    {
+                                        s.vis_caps_active = false;
+                                        let next_vis = s.visualizer_effective_visible();
+                                        let r = s.cfg.visualizer_auto_hide
+                                            && (prev_vis != next_vis || prev_caps);
+                                        let uncovered = if r { s.apply_layout() } else { false };
+                                        (s.visualizer_view.clone(), true, r, uncovered)
                                     } else {
-                                        let prev_vis = s.visualizer_effective_visible();
-                                        s.visualizer = snap;
                                         let next_vis = s.visualizer_effective_visible();
                                         // If PeakCaps is still decaying when auto-hide would hide,
                                         // VisualizerCardView handles hiding after caps hit 0.
                                         let r = s.cfg.visualizer_auto_hide
                                             && prev_vis != next_vis
                                             && !s.vis_caps_active;
-                                        if r {
-                                            s.apply_layout();
-                                        }
-                                        (s.visualizer_view.clone(), r, true)
+                                        let uncovered = if r { s.apply_layout() } else { false };
+                                        (s.visualizer_view.clone(), false, r, uncovered)
                                     }
                                 };
-                                if should_process {
-                                    if let Some(v) = vis_v {
+                                if let Some(v) = vis_v {
+                                    if hidden_or_suspended {
+                                        v.update(cx, |view, cx| {
+                                            view.reset_hidden_state();
+                                            cx.notify();
+                                        });
+                                    } else {
                                         v.update(cx, |view, cx| view.on_visualizer_snapshot(cx));
                                     }
-                                    if relayout {
-                                        sync_all_viewports(&st, cx);
+                                }
+                                if relayout {
+                                    sync_all_viewports(&st, cx);
+                                    if uncovered {
+                                        refresh_cards_after_uncover(&st, cx);
+                                    } else {
                                         notify_card(&st, CardId::Apps, cx);
                                         notify_card(&st, CardId::Visualizer, cx);
                                     }
@@ -1143,7 +1223,7 @@ pub fn run_shell(debug_desktop: bool) {
                         ShellEvent::Media(snap) => {
                             let st = Rc::clone(&state_ev);
                             cx.update(|cx| {
-                                let (relayout, accent_changed, covered) = {
+                                let (relayout, uncovered, accent_changed, covered) = {
                                     let mut s = st.borrow_mut();
                                     let prev_idle = s.media_is_idle();
                                     let prev_accent = s.effective_media_accent();
@@ -1157,28 +1237,32 @@ pub fn run_shell(debug_desktop: bool) {
                                     }
                                     s.media = *snap;
                                     if s.hud_covered_by_fullscreen {
-                                        (false, false, true)
+                                        (false, false, false, true)
                                     } else {
                                         let next_idle = s.media_is_idle();
                                         let next_accent = s.effective_media_accent();
                                         let r = s.cfg.show_now_playing
                                             && s.cfg.media_compact_idle
                                             && prev_idle != next_idle;
-                                        if r {
-                                            s.apply_layout();
-                                        }
-                                        (r, prev_accent != next_accent, false)
+                                        let uncovered = if r { s.apply_layout() } else { false };
+                                        (r, uncovered, prev_accent != next_accent, false)
                                     }
                                 };
                                 if !covered {
                                     if relayout {
                                         sync_all_viewports(&st, cx);
-                                        notify_card(&st, CardId::Apps, cx);
-                                        notify_card(&st, CardId::Visualizer, cx);
+                                        if uncovered {
+                                            refresh_cards_after_uncover(&st, cx);
+                                        } else {
+                                            notify_card(&st, CardId::Apps, cx);
+                                            notify_card(&st, CardId::Visualizer, cx);
+                                        }
                                     }
-                                    notify_card(&st, CardId::NowPlaying, cx);
-                                    if accent_changed && !relayout {
-                                        notify_card(&st, CardId::Visualizer, cx);
+                                    if !uncovered {
+                                        notify_card(&st, CardId::NowPlaying, cx);
+                                        if accent_changed && !relayout {
+                                            notify_card(&st, CardId::Visualizer, cx);
+                                        }
                                     }
                                 }
                             });
@@ -1216,6 +1300,9 @@ pub fn run_shell(debug_desktop: bool) {
                                         s.apps_catalog.apps = report.apps;
                                         s.apps_catalog.warnings = report.warnings.len();
                                     }
+                                    if s.apps_rescan_pending {
+                                        s.spawn_apps_scan();
+                                    }
                                 }
                                 notify_card(&st, CardId::Apps, cx);
                                 notify_settings(&st, cx);
@@ -1238,6 +1325,9 @@ pub fn run_shell(debug_desktop: bool) {
                                         s.games_catalog.recents = report.recents;
                                         s.games_catalog.warnings = report.warnings;
                                     }
+                                    if s.games_rescan_pending {
+                                        s.spawn_games_scan();
+                                    }
                                 }
                                 notify_card(&st, CardId::Games, cx);
                                 notify_settings(&st, cx);
@@ -1248,6 +1338,7 @@ pub fn run_shell(debug_desktop: bool) {
                             cx.update(|cx| {
                                 let (
                                     batt_vis_changed,
+                                    uncovered,
                                     batt_changed,
                                     power_changed,
                                     on_battery,
@@ -1260,17 +1351,7 @@ pub fn run_shell(debug_desktop: bool) {
                                     let mut s = st.borrow_mut();
                                     let prev_has_batt = s.battery.has_battery;
                                     let prev_on_ac = s.battery.on_ac;
-                                    let prev_batt_sig = (
-                                        s.battery.has_battery,
-                                        s.battery.percent,
-                                        s.battery.on_ac,
-                                        s.battery.charging,
-                                        s.battery.remaining_secs.map(|r| r / 60),
-                                        s.battery.health_pct,
-                                        s.battery.wear_pct,
-                                        s.battery.rate_mw.map(|m| m / 100),
-                                        s.battery.power_mode,
-                                    );
+                                    let prev_batt_sig = compute_battery_render_sig(&s.battery);
 
                                     s.cpu = tick.cpu;
                                     s.gpu = tick.gpu;
@@ -1306,25 +1387,18 @@ pub fn run_shell(debug_desktop: bool) {
                                         s.update_net_peaks();
                                     }
 
-                                    let next_batt_sig = (
-                                        s.battery.has_battery,
-                                        s.battery.percent,
-                                        s.battery.on_ac,
-                                        s.battery.charging,
-                                        s.battery.remaining_secs.map(|r| r / 60),
-                                        s.battery.health_pct,
-                                        s.battery.wear_pct,
-                                        s.battery.rate_mw.map(|m| m / 100),
-                                        s.battery.power_mode,
-                                    );
+                                    let next_batt_sig = compute_battery_render_sig(&s.battery);
                                     let covered = s.hud_covered_by_fullscreen;
                                     let batt_vis =
                                         prev_has_batt != s.battery.has_battery && s.cfg.show_battery;
-                                    if batt_vis && !covered {
-                                        s.apply_layout();
-                                    }
+                                    let uncovered = if batt_vis && !covered {
+                                        s.apply_layout()
+                                    } else {
+                                        false
+                                    };
                                     (
                                         batt_vis && !covered,
+                                        uncovered,
                                         prev_batt_sig != next_batt_sig,
                                         prev_on_ac != s.battery.on_ac,
                                         s.battery.has_battery && !s.battery.on_ac,
@@ -1352,86 +1426,62 @@ pub fn run_shell(debug_desktop: bool) {
                                     vis_engine.set_power_state(on_battery, saver);
                                     notify_settings(&st, cx);
                                 }
-                                if let Some(v) = sys_v {
-                                    v.update(cx, |view, cx| view.on_telemetry_tick(cx));
-                                }
-                                if let Some(v) = disks_v {
-                                    v.update(cx, |view, cx| view.on_telemetry_tick(cx));
-                                }
-                                if let Some(v) = net_v {
-                                    v.update(cx, |view, cx| view.on_telemetry_tick(cx));
-                                }
-                                if (batt_changed || batt_vis_changed)
-                                    && let Some(v) = batt_v
-                                {
-                                    v.update(cx, |view, cx| view.on_telemetry_tick(cx));
+                                if uncovered {
+                                    refresh_cards_after_uncover(&st, cx);
+                                } else {
+                                    if let Some(v) = sys_v {
+                                        v.update(cx, |view, cx| view.on_telemetry_tick(cx));
+                                    }
+                                    if let Some(v) = disks_v {
+                                        v.update(cx, |view, cx| view.on_telemetry_tick(cx));
+                                    }
+                                    if let Some(v) = net_v {
+                                        v.update(cx, |view, cx| view.on_telemetry_tick(cx));
+                                    }
+                                    if (batt_changed || batt_vis_changed)
+                                        && let Some(v) = batt_v
+                                    {
+                                        v.update(cx, |view, cx| view.on_telemetry_tick(cx));
+                                    }
                                 }
                             });
                         }
                         ShellEvent::ConfigReloaded(next_cfg) => {
                             let st = Rc::clone(&state_ev);
                             cx.update(|cx| {
-                                {
-                                    let mut s = st.borrow_mut();
-                                    s.notes_store.set_reset_hour(next_cfg.daily_reset_hour);
-                                    s.tray.set_privacy_mode(next_cfg.privacy_mode);
-                                    s.vis_engine.set_decay(next_cfg.visualizer_decay);
-                                    s.telemetry_poll_ms_atomic
-                                        .store(next_cfg.telemetry_poll_ms, Ordering::Release);
-                                    s.slow_poll_on_battery_atomic
-                                        .store(next_cfg.slow_poll_on_battery, Ordering::Release);
-                                    s.cfg = next_cfg;
-                                    s.sync_visibility_mask();
-                                    s.apply_layout();
-                                    s.update_net_peaks();
-                                }
-                                sync_all_viewports(&st, cx);
-                                notify_all_cards(&st, cx);
-                                notify_settings(&st, cx);
+                                apply_hot_reloaded_config(&st, next_cfg, cx);
+                            });
+                        }
+                        ShellEvent::ShortcutUpdated(res) => {
+                            let st = Rc::clone(&state_ev);
+                            cx.update(|cx| {
+                                apply_shortcut_result(&st, res, cx);
                             });
                         }
                         ShellEvent::ConfigDialog(result) => {
                             let st = Rc::clone(&state_ev);
-                            cx.update(|cx| match (result.kind, result.path) {
-                                (_, Ok(None)) => {
+                            cx.update(|cx| match result.outcome {
+                                Ok(ConfigDialogOutcome::Cancelled) => {
                                     notify_settings(&st, cx);
                                 }
-                                (ConfigDialogKind::Export, Ok(Some(path))) => {
-                                    let res = st.borrow().cfg.export_json_atomic(&path);
-                                    let status = match res {
-                                        Ok(()) => (
-                                            format!("Exported backup to {}", path.display()),
-                                            false,
-                                        ),
-                                        Err(err) => (format!("Export failed: {err:#}"), true),
-                                    };
-                                    st.borrow_mut().config_backup_status = Some(status);
+                                Ok(ConfigDialogOutcome::Exported(path)) => {
+                                    st.borrow_mut().config_backup_status = Some((
+                                        format!("Exported backup to {}", path.display()),
+                                        false,
+                                    ));
                                     notify_settings(&st, cx);
                                 }
-                                (ConfigDialogKind::Import, Ok(Some(path))) => {
-                                    match Config::import_json_file(&path) {
-                                        Ok(imported) => {
-                                            apply_config_replacement(&st, imported, cx);
-                                            st.borrow_mut().config_backup_status = Some((
-                                                format!("Imported backup from {}", path.display()),
-                                                false,
-                                            ));
-                                            refresh_all_settings_inputs(&st, cx);
-                                        }
-                                        Err(err) => {
-                                            st.borrow_mut().config_backup_status =
-                                                Some((format!("Import failed: {err:#}"), true));
-                                            notify_settings(&st, cx);
-                                        }
-                                    }
+                                Ok(ConfigDialogOutcome::Imported { path, config }) => {
+                                    apply_config_replacement(&st, *config, cx);
+                                    st.borrow_mut().config_backup_status = Some((
+                                        format!("Imported backup from {}", path.display()),
+                                        false,
+                                    ));
+                                    notify_settings(&st, cx);
                                 }
-                                (kind, Err(err)) => {
-                                    let verb = match kind {
-                                        ConfigDialogKind::Export => "Export",
-                                        ConfigDialogKind::Import => "Import",
-                                    };
-                                    st.borrow_mut().config_backup_status =
-                                        Some((format!("{verb} dialog failed: {err}"), true));
+                                Err(err) => {
+                                    let _ = result.kind;
+                                    st.borrow_mut().config_backup_status = Some((err, true));
                                     notify_settings(&st, cx);
                                 }
                             });
@@ -1451,16 +1501,30 @@ pub fn run_shell(debug_desktop: bool) {
                                 notify_card(&st, CardId::Apps, cx);
                             });
                         }
-                        ShellEvent::ManualGamePicked(res) => {
+                        ShellEvent::GamePicked(pick) => {
                             let st = Rc::clone(&state_ev);
                             cx.update(|cx| {
-                                match res {
-                                    Ok(Some(path)) => {
+                                match pick {
+                                    GamePickResult::Manual(Ok(Some(path))) => {
                                         st.borrow_mut().add_manual_game_from_path(path);
                                     }
-                                    Ok(None) => {}
-                                    Err(err) => {
+                                    GamePickResult::Manual(Ok(None)) => {}
+                                    GamePickResult::Manual(Err(err)) => {
                                         eprintln!("[games] game picker failed: {err}");
+                                    }
+                                    GamePickResult::OverrideTarget {
+                                        game,
+                                        result: Ok(Some(chosen)),
+                                    } => {
+                                        st.borrow_mut().apply_game_target_override(&game, chosen);
+                                    }
+                                    GamePickResult::OverrideTarget {
+                                        result: Ok(None), ..
+                                    } => {}
+                                    GamePickResult::OverrideTarget {
+                                        result: Err(err), ..
+                                    } => {
+                                        eprintln!("[games] target picker failed: {err}");
                                     }
                                 }
                                 notify_card(&st, CardId::Games, cx);

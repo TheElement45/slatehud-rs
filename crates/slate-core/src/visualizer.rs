@@ -107,12 +107,16 @@ impl VisualizerStateMachine {
         battery_saver: bool,
         fullscreen_hidden: bool,
     ) -> VisualizerMode {
+        let peak = if peak.is_finite() { peak } else { 0.0 };
         if fullscreen_hidden {
             if self.mode != VisualizerMode::Suspended {
                 self.pre_suspend_mode = self.mode;
                 self.mode = VisualizerMode::Suspended;
                 self.silent_since_secs = None;
             }
+            return self.mode;
+        }
+        if !now_secs.is_finite() {
             return self.mode;
         }
 
@@ -561,7 +565,11 @@ impl VisualizerPeakState {
         decay: VisualizerDecay,
     ) -> bool {
         let n = bar_count.min(VIS_MAX_BAR_COUNT);
-        let dt = dt_secs.clamp(0.0, 0.25);
+        let dt = if dt_secs.is_finite() {
+            dt_secs.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
         let hold_dur = decay.peak_hold_secs();
         let fall = decay.peak_fall_per_sec() * dt;
         let mut any_active = false;
@@ -773,5 +781,27 @@ mod tests {
             smooth.decay_only(24, 0.04, VisualizerDecay::Smooth);
         }
         assert!(fast.cap(0) < smooth.cap(0));
+    }
+
+    #[test]
+    fn visualizer_state_machine_and_peaks_guard_non_finite_inputs() {
+        let mut sm = VisualizerStateMachine::new(VisualizerMode::Idle);
+        // NaN/Inf peak must never wake Idle or stall Active silence timeout.
+        assert_eq!(sm.update(1.0, f32::NAN, false, true, false), VisualizerMode::Idle);
+        assert_eq!(sm.update(1.5, f32::INFINITY, false, true, false), VisualizerMode::Idle);
+        assert_eq!(sm.update(2.0, 0.2, false, true, false), VisualizerMode::Active);
+        assert_eq!(sm.update(2.5, f32::NAN, false, true, false), VisualizerMode::Active);
+        assert_eq!(sm.update(4.6, f32::NAN, false, true, false), VisualizerMode::Idle);
+
+        // NaN/Inf dt_secs must never poison peak caps.
+        let mut peaks = VisualizerPeakState::default();
+        let mut levels = [0.0f32; VIS_MAX_BAR_COUNT];
+        levels[0] = 0.8;
+        assert!(peaks.update(&levels, 36, 0.04, VisualizerDecay::Balanced));
+        assert!(peaks.update(&levels, 36, f32::NAN, VisualizerDecay::Balanced));
+        assert!(peaks.cap(0).is_finite());
+        assert!((peaks.cap(0) - 0.8).abs() < 1e-4);
+        assert!(peaks.decay_only(36, f32::INFINITY, VisualizerDecay::Balanced));
+        assert!(peaks.cap(0).is_finite());
     }
 }

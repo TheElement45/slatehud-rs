@@ -1,10 +1,12 @@
 //! Build script for `slate-app`:
-//! 1. Generates multi-resolution `assets/slatehud.ico` (16, 24, 32, 48, 64, 128, 256 px)
-//!    from `assets/icon.png` with automatic uniform-background squircle cutout and
-//!    anti-aliased edge decontamination (plus a 64 px transparent PNG in `OUT_DIR` for UI headers).
-//! 2. Compiles `assets/slatehud.rc` with Windows SDK `rc.exe` and links the `.res` file
-//!    into `slate-app.exe` so Explorer, Task Manager, Start Menu, and Alt+Tab show the icon
-//!    and `VERSIONINFO` metadata.
+//! 1. Generates multi-resolution `OUT_DIR/slatehud.ico` (16, 24, 32, 48, 64, 128, 256 px)
+//!    and `OUT_DIR/app_icon_64.png` from `assets/icon.png` with automatic uniform-background
+//!    squircle cutout and anti-aliased edge decontamination (never mutating tracked `assets/`).
+//! 2. Compiles `assets/slatehud.rc` with Windows SDK `rc.exe` (`/i <OUT_DIR>`) and links the
+//!    `.res` file into `slate-app.exe` so Explorer, Task Manager, Start Menu, and Alt+Tab show
+//!    the icon and `VERSIONINFO` metadata.
+
+#![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
 use std::env;
@@ -27,17 +29,20 @@ fn main() {
         .expect("workspace root");
     let assets_dir = workspace_root.join("assets");
     let icon_src = assets_dir.join("icon.png");
-    let ico_dst = assets_dir.join("slatehud.ico");
     let rc_src = assets_dir.join("slatehud.rc");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let ico_dst = out_dir.join("slatehud.ico");
     let preview_png = out_dir.join("app_icon_64.png");
 
     println!("cargo:rerun-if-changed={}", icon_src.display());
     println!("cargo:rerun-if-changed={}", rc_src.display());
-    println!("cargo:rerun-if-changed={}", ico_dst.display());
 
-    let need_ico = icon_src.is_file() && is_stale(&icon_src, &ico_dst);
-    let need_preview = icon_src.is_file() && is_stale(&icon_src, &preview_png);
+    if !icon_src.is_file() {
+        panic!("missing required icon source: {}", icon_src.display());
+    }
+
+    let need_ico = is_stale(&icon_src, &ico_dst);
+    let need_preview = is_stale(&icon_src, &preview_png);
 
     if need_ico || need_preview {
         let prepared = prepare_squircle_icon(&icon_src);
@@ -52,9 +57,19 @@ fn main() {
     }
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os == "windows" && rc_src.is_file() && ico_dst.is_file() {
+    if target_os == "windows" {
+        if !rc_src.is_file() {
+            panic!("missing required Windows resource script: {}", rc_src.display());
+        }
+        if !ico_dst.is_file() {
+            panic!(
+                "missing generated icon {} (expected from {})",
+                ico_dst.display(),
+                icon_src.display()
+            );
+        }
         let rc_exe = find_rc_exe().expect(
-            "Windows SDK rc.exe not found; ensure Windows SDK 10.0.26100.0 or rc.exe in PATH",
+            "Windows SDK rc.exe not found; ensure a Windows 10/11 SDK or rc.exe is in PATH",
         );
         let out_res = out_dir.join("slatehud.res");
         let status = Command::new(&rc_exe)
@@ -63,7 +78,7 @@ fn main() {
             .arg("/fo")
             .arg(&out_res)
             .arg("/i")
-            .arg(&assets_dir)
+            .arg(&out_dir)
             .arg(&rc_src)
             .status()
             .unwrap_or_else(|err| panic!("failed to invoke {}: {err}", rc_exe.display()));
@@ -505,29 +520,31 @@ fn find_rc_exe() -> Option<PathBuf> {
         }
     }
 
-    // 3. Probe standard Windows Kits install roots (prefer 10.0.26100.0, then newest 10.*).
+    // 3. Probe standard Windows Kits install roots and pick the numerically newest 10.* SDK.
     let kits_root = env::var_os("ProgramFiles(x86)")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"))
         .join(r"Windows Kits\10\bin");
 
-    let preferred = kits_root.join(r"10.0.26100.0\x64\rc.exe");
-    if preferred.is_file() {
-        return Some(preferred);
-    }
-
-    let mut versions = Vec::new();
+    let mut versions: Vec<(Vec<u32>, PathBuf)> = Vec::new();
     if let Ok(entries) = fs::read_dir(&kits_root) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("10.") {
+            if let Some(parsed) = parse_sdk_version(&name) {
                 let candidate = entry.path().join(r"x64\rc.exe");
                 if candidate.is_file() {
-                    versions.push((name, candidate));
+                    versions.push((parsed, candidate));
                 }
             }
         }
     }
     versions.sort_by(|a, b| b.0.cmp(&a.0));
     versions.into_iter().next().map(|(_, path)| path)
+}
+
+fn parse_sdk_version(name: &str) -> Option<Vec<u32>> {
+    if !name.starts_with("10.") {
+        return None;
+    }
+    name.split('.').map(|part| part.parse::<u32>().ok()).collect()
 }

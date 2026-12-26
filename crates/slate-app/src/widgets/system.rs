@@ -16,11 +16,11 @@ use slate_win32::launch_app_or_uri;
 use crate::menu::MenuItem;
 use crate::state::{
     AppState, dismiss_menu, mutate_config, notify_all_cards, open_suite_menu, open_theme_picker,
-    sync_all_viewports,
+    refresh_cards_after_uncover, sync_all_viewports,
 };
 use crate::theme::{
-    FONT_ICON, SmoothBarState, TextTooltip, ThemeColors, card_container, dual_sparkline,
-    progress_bar, tabular_features,
+    CRIT_MEM_PCT, CRIT_USAGE_PCT, FONT_ICON, SmoothBarState, TextTooltip, ThemeColors,
+    WARN_MEM_PCT, WARN_USAGE_PCT, card_container, dual_sparkline, progress_bar, tabular_features,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,11 +29,13 @@ enum GpuRenderSig {
     Active {
         usage_pct_disp: u16,
         temp_disp: Option<i16>,
+        temp_level: Option<bool>,
         power_disp: Option<i16>,
         fan_value: Option<u32>,
         fan_unit: &'static str,
         source: Option<SensorSource>,
         vram_pct_disp: Option<u16>,
+        vram_level: Option<bool>,
         vram_used_tenth_gb: Option<u32>,
         vram_total_tenth_gb: Option<u32>,
     },
@@ -44,18 +46,23 @@ enum GpuRenderSig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SystemRenderSig {
     cpu_pct_disp: u16,
+    cpu_usage_level: Option<bool>,
     cpu_temp_disp: Option<i16>,
+    cpu_temp_level: Option<bool>,
     cpu_power_disp: Option<i16>,
     cpu_temp_source: Option<SensorSource>,
     cpu_power_source: Option<SensorSource>,
+    cpu_sensor_names_hash: u64,
     gpu: Option<GpuRenderSig>,
     ram_pct_tenth: u16,
+    ram_level: Option<bool>,
     ram_used_tenth_gb: u32,
     ram_total_tenth_gb: u32,
-    pagefile: Option<(u16, u32, u32)>,
+    pagefile: Option<(u16, Option<bool>, u32, u32)>,
     history_hash: Option<u64>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_system_render_sig(
     cpu: &CpuSnapshot,
     gpu: Option<&GpuSnapshot>,
@@ -64,36 +71,54 @@ pub(crate) fn compute_system_render_sig(
     sys_history: bool,
     cpu_history: &HistoryRing,
     gpu_history: &HistoryRing,
+    warn_enabled: bool,
+    temp_warn_c: f64,
+    temp_crit_c: f64,
 ) -> SystemRenderSig {
     let gpu_sig = gpu.map(|g| {
         if g.paused_on_battery {
             GpuRenderSig::Paused
         } else {
-            let (vram_pct_disp, vram_used_tenth_gb, vram_total_tenth_gb) =
+            let (vram_pct_disp, vram_level, vram_used_tenth_gb, vram_total_tenth_gb) =
                 match (g.vram_used_mib, g.vram_total_mib) {
                     (Some(used), Some(total)) if total > 0 => {
                         let pct = (used as f64 / total as f64) * 100.0;
                         (
                             Some(pct.clamp(0.0, 100.0).round() as u16),
+                            ThemeColors::threshold_level(
+                                pct,
+                                warn_enabled,
+                                WARN_MEM_PCT,
+                                CRIT_MEM_PCT,
+                            ),
                             Some(((used as f64 / 1024.0) * 10.0).round() as u32),
                             Some(((total as f64 / 1024.0) * 10.0).round() as u32),
                         )
                     }
-                    _ => (None, None, None),
+                    _ => (None, None, None, None),
                 };
             GpuRenderSig::Active {
                 usage_pct_disp: g.usage_pct.clamp(0.0, 100.0).round() as u16,
                 temp_disp: g.temp_c.map(|t| t.round() as i16),
+                temp_level: g.temp_c.and_then(|t| {
+                    ThemeColors::threshold_level(t, warn_enabled, temp_warn_c, temp_crit_c)
+                }),
                 power_disp: g.power_w.filter(|&w| w >= 0.0).map(|w| w.round() as i16),
                 fan_value: g.fan_value,
                 fan_unit: g.fan_unit,
                 source: g.source,
                 vram_pct_disp,
+                vram_level,
                 vram_used_tenth_gb,
                 vram_total_tenth_gb,
             }
         }
     });
+
+    let mut names_h = DefaultHasher::new();
+    cpu.temp_name.as_deref().hash(&mut names_h);
+    cpu.power_name.as_deref().hash(&mut names_h);
+    let cpu_sensor_names_hash = names_h.finish();
 
     let history_hash = sys_history.then(|| {
         let mut h = DefaultHasher::new();
@@ -110,17 +135,29 @@ pub(crate) fn compute_system_render_sig(
 
     SystemRenderSig {
         cpu_pct_disp: cpu.usage_pct.clamp(0.0, 100.0).round() as u16,
+        cpu_usage_level: ThemeColors::threshold_level(
+            cpu.usage_pct,
+            warn_enabled,
+            WARN_USAGE_PCT,
+            CRIT_USAGE_PCT,
+        ),
         cpu_temp_disp: cpu.temp_c.map(|t| t.round() as i16),
+        cpu_temp_level: cpu.temp_c.and_then(|t| {
+            ThemeColors::threshold_level(t, warn_enabled, temp_warn_c, temp_crit_c)
+        }),
         cpu_power_disp: cpu.power_w.filter(|&w| w >= 0.0).map(|w| w.round() as i16),
         cpu_temp_source: cpu.temp_source,
         cpu_power_source: cpu.power_source,
+        cpu_sensor_names_hash,
         gpu: gpu_sig,
         ram_pct_tenth: (ram.pct.clamp(0.0, 100.0) * 10.0).round() as u16,
+        ram_level: ThemeColors::threshold_level(ram.pct, warn_enabled, WARN_MEM_PCT, CRIT_MEM_PCT),
         ram_used_tenth_gb: ((ram.used_bytes as f64 / 1_073_741_824.0) * 10.0).round() as u32,
         ram_total_tenth_gb: ((ram.total_bytes as f64 / 1_073_741_824.0) * 10.0).round() as u32,
         pagefile: pagefile.map(|pf| {
             (
                 pf.pct.clamp(0.0, 100.0).round() as u16,
+                ThemeColors::threshold_level(pf.pct, warn_enabled, WARN_MEM_PCT, CRIT_MEM_PCT),
                 ((pf.used_bytes as f64 / 1_073_741_824.0) * 10.0).round() as u32,
                 ((pf.total_bytes as f64 / 1_073_741_824.0) * 10.0).round() as u32,
             )
@@ -174,6 +211,9 @@ impl SystemCardView {
             st.cfg.sys_history,
             &st.cpu_history,
             &st.gpu_history,
+            st.cfg.warning_colors_enabled,
+            f64::from(st.cfg.temp_warn_c),
+            f64::from(st.cfg.temp_crit_c),
         );
         (
             animate,
@@ -701,9 +741,13 @@ impl Render for SystemCardView {
                                     })
                                     .on_mouse_down(MouseButton::Right, move |_, _, cx| {
                                         cx.stop_propagation();
-                                        st_title_r.borrow_mut().apply_layout();
+                                        let uncovered = st_title_r.borrow_mut().apply_layout();
                                         sync_all_viewports(&st_title_r, cx);
-                                        notify_all_cards(&st_title_r, cx);
+                                        if uncovered {
+                                            refresh_cards_after_uncover(&st_title_r, cx);
+                                        } else {
+                                            notify_all_cards(&st_title_r, cx);
+                                        }
                                     })
                                     .child("SYSTEM"),
                             )
@@ -905,18 +949,88 @@ mod tests {
             total_bytes: 32 * 1_073_741_824,
             pct: 25.02,
         };
-        let s1 = compute_system_render_sig(&cpu, None, &ram, None, false, &hist, &hist);
+        let s1 = compute_system_render_sig(
+            &cpu, None, &ram, None, false, &hist, &hist, true, 75.0, 85.0,
+        );
 
         // Sub-display jitter (still renders "2%", "44°C", "12W", "25.0%") produces identical signature.
         cpu.usage_pct = 2.4;
         cpu.temp_c = Some(44.4);
         cpu.power_w = Some(12.1);
-        let s2 = compute_system_render_sig(&cpu, None, &ram, None, false, &hist, &hist);
+        let s2 = compute_system_render_sig(
+            &cpu, None, &ram, None, false, &hist, &hist, true, 75.0, 85.0,
+        );
         assert_eq!(s1, s2);
 
         // Crossing a visible display threshold ("2%" -> "3%") changes the signature.
         cpu.usage_pct = 2.6;
-        let s3 = compute_system_render_sig(&cpu, None, &ram, None, false, &hist, &hist);
+        let s3 = compute_system_render_sig(
+            &cpu, None, &ram, None, false, &hist, &hist, true, 75.0, 85.0,
+        );
         assert_ne!(s1, s3);
+    }
+
+    #[test]
+    fn system_render_sig_detects_threshold_crossings_and_sensor_name_changes() {
+        let hist = HistoryRing::default();
+        let ram = RamSnapshot {
+            used_bytes: 8 * 1_073_741_824,
+            total_bytes: 32 * 1_073_741_824,
+            pct: 25.0,
+        };
+        let mut cpu = CpuSnapshot {
+            usage_pct: 50.0,
+            temp_c: Some(74.6),
+            temp_name: Some("Tctl".to_string()),
+            power_w: Some(45.0),
+            power_name: Some("Package".to_string()),
+            ..Default::default()
+        };
+
+        // 74.6°C and 75.3°C both round to "75°C", but cross the 75°C warning threshold.
+        let below_warn = compute_system_render_sig(
+            &cpu, None, &ram, None, false, &hist, &hist, true, 75.0, 85.0,
+        );
+        cpu.temp_c = Some(75.3);
+        let above_warn = compute_system_render_sig(
+            &cpu, None, &ram, None, false, &hist, &hist, true, 75.0, 85.0,
+        );
+        assert_ne!(below_warn, above_warn);
+
+        // With warning colors disabled, 74.6°C vs 75.3°C keep the same signature.
+        cpu.temp_c = Some(74.6);
+        let off_a = compute_system_render_sig(
+            &cpu, None, &ram, None, false, &hist, &hist, false, 75.0, 85.0,
+        );
+        cpu.temp_c = Some(75.3);
+        let off_b = compute_system_render_sig(
+            &cpu, None, &ram, None, false, &hist, &hist, false, 75.0, 85.0,
+        );
+        assert_eq!(off_a, off_b);
+
+        // Changing CPU tooltip sensor names (`temp_name` / `power_name`) invalidates signature.
+        let named_a = compute_system_render_sig(
+            &cpu, None, &ram, None, false, &hist, &hist, true, 75.0, 85.0,
+        );
+        cpu.temp_name = Some("Core Max".to_string());
+        let named_b = compute_system_render_sig(
+            &cpu, None, &ram, None, false, &hist, &hist, true, 75.0, 85.0,
+        );
+        assert_ne!(named_a, named_b);
+
+        // GPU critical temperature crossing (84.6°C -> 85.2°C, both display "85°C").
+        let mut gpu = GpuSnapshot {
+            usage_pct: 60.0,
+            temp_c: Some(84.6),
+            ..Default::default()
+        };
+        let g_warn = compute_system_render_sig(
+            &cpu, Some(&gpu), &ram, None, false, &hist, &hist, true, 75.0, 85.0,
+        );
+        gpu.temp_c = Some(85.2);
+        let g_crit = compute_system_render_sig(
+            &cpu, Some(&gpu), &ram, None, false, &hist, &hist, true, 75.0, 85.0,
+        );
+        assert_ne!(g_warn, g_crit);
     }
 }

@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use anyhow::{Context as _, Result};
@@ -708,6 +709,7 @@ pub const DEFAULT_TELEMETRY_POLL_MS: u32 = 1000;
 pub const MIN_TELEMETRY_POLL_MS: u32 = 500;
 pub const MAX_TELEMETRY_POLL_MS: u32 = 5000;
 pub const MIN_BATTERY_SLOW_POLL_MS: u32 = 3000;
+pub const MAX_CONFIG_IMPORT_BYTES: u64 = 1024 * 1024; // 1 MiB
 
 fn default_card_corner_radius() -> u8 {
     DEFAULT_CARD_CORNER_RADIUS
@@ -1111,14 +1113,58 @@ impl Config {
         self.media_launch_target = self.media_launch_target.trim().to_string();
         self.games_folder = self.games_folder.trim().to_string();
         self.xxmi_launcher = self.xxmi_launcher.trim().to_string();
-        self.net_custom_dns.retain(|e| !e.primary.trim().is_empty());
+        self.net_custom_dns = self
+            .net_custom_dns
+            .into_iter()
+            .filter_map(|entry| {
+                let primary_raw = entry.primary.trim();
+                if primary_raw.is_empty() || primary_raw.contains('%') {
+                    return None;
+                }
+                let p_ip: std::net::IpAddr = primary_raw.parse().ok()?;
+                let secondary = match entry
+                    .secondary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(sec_raw) => {
+                        if sec_raw.contains('%') {
+                            return None;
+                        }
+                        let s_ip: std::net::IpAddr = sec_raw.parse().ok()?;
+                        if s_ip.is_ipv4() != p_ip.is_ipv4() {
+                            return None;
+                        }
+                        Some(s_ip.to_string())
+                    }
+                    None => None,
+                };
+                let name = {
+                    let trimmed = entry.name.trim();
+                    if trimmed.is_empty() {
+                        p_ip.to_string()
+                    } else {
+                        trimmed.to_string()
+                    }
+                };
+                Some(CustomDnsEntry {
+                    name,
+                    primary: p_ip.to_string(),
+                    secondary,
+                })
+            })
+            .collect();
         self.layout_external_id = self.layout_external_id.trim().to_string();
         self.layout_laptop_id = self.layout_laptop_id.trim().to_string();
         self.net_ping_host = self.net_ping_host.trim().to_string();
-        if self.net_ping_host.is_empty() {
+        self.net_ping_custom_host = self.net_ping_custom_host.trim().to_string();
+        if self.net_ping_host.is_empty()
+            || (self.net_ping_host.eq_ignore_ascii_case("custom")
+                && self.net_ping_custom_host.is_empty())
+        {
             self.net_ping_host = default_ping_host();
         }
-        self.net_ping_custom_host = self.net_ping_custom_host.trim().to_string();
         self.lhm_endpoint = self.lhm_endpoint.trim().to_string();
         if self.lhm_endpoint.is_empty() {
             self.lhm_endpoint = default_lhm_endpoint();
@@ -1260,6 +1306,8 @@ impl Config {
         self.layout_placement = d.layout_placement;
         self.layout_wrap = d.layout_wrap;
         self.layout_move_on_maximized = d.layout_move_on_maximized;
+        self.layout_external_id = d.layout_external_id;
+        self.layout_laptop_id = d.layout_laptop_id;
         self.show_system = d.show_system;
         self.show_disks = d.show_disks;
         self.show_network = d.show_network;
@@ -1278,11 +1326,14 @@ impl Config {
         self.sys_sensor_provider = d.sys_sensor_provider;
         self.sys_external_sensors_enabled = d.sys_external_sensors_enabled;
         self.sys_lhm_enabled = d.sys_lhm_enabled;
+        self.sys_gpu_battery_saver = d.sys_gpu_battery_saver;
+        self.lhm_endpoint = d.lhm_endpoint;
         self.sys_history = d.sys_history;
         self.disk_drives = d.disk_drives;
         self.disk_binary_units = d.disk_binary_units;
         self.disk_display_mode = d.disk_display_mode;
         self.disk_io_scale = d.disk_io_scale;
+        self.disk_activity_max_bps = d.disk_activity_max_bps;
         self.warning_colors_enabled = d.warning_colors_enabled;
         self.temp_warn_c = d.temp_warn_c;
         self.temp_crit_c = d.temp_crit_c;
@@ -1294,6 +1345,8 @@ impl Config {
     pub fn reset_network(&mut self) {
         let d = Self::default();
         self.net_traffic_scale = d.net_traffic_scale;
+        self.net_max_download_bps = d.net_max_download_bps;
+        self.net_max_upload_bps = d.net_max_upload_bps;
         self.net_history = d.net_history;
         self.net_ping_enabled = d.net_ping_enabled;
         self.net_ping_host = d.net_ping_host;
@@ -1464,12 +1517,41 @@ impl Config {
         self.sys_lhm_enabled || self.sys_sensor_provider == SensorProvider::Lhm
     }
 
-    /// Returns the effective ping target host (custom host overrides preset).
+    /// Returns the active ping target host, honoring `"custom"` selection when a custom host
+    /// is configured without overriding explicit `"1.1.1.1"` / `"8.8.8.8"` selection.
     pub fn effective_ping_host(&self) -> &str {
-        if !self.net_ping_custom_host.is_empty() {
-            &self.net_ping_custom_host
+        let host = self.net_ping_host.trim();
+        let custom = self.net_ping_custom_host.trim();
+        if host.eq_ignore_ascii_case("custom") {
+            if !custom.is_empty() {
+                custom
+            } else {
+                "1.1.1.1"
+            }
+        } else if !host.is_empty() {
+            host
+        } else if !custom.is_empty() {
+            custom
         } else {
-            &self.net_ping_host
+            "1.1.1.1"
+        }
+    }
+
+    /// Rotates the active ping host cleanly through `"1.1.1.1" -> "8.8.8.8" -> custom -> "1.1.1.1"`
+    /// without clearing `net_ping_custom_host` or getting stuck on it.
+    pub fn cycle_ping_host(&mut self) {
+        let custom = self.net_ping_custom_host.trim().to_string();
+        let active = self.effective_ping_host().to_string();
+        if active == "1.1.1.1" {
+            self.net_ping_host = "8.8.8.8".to_string();
+        } else if active == "8.8.8.8"
+            && !custom.is_empty()
+            && custom != "1.1.1.1"
+            && custom != "8.8.8.8"
+        {
+            self.net_ping_host = custom;
+        } else {
+            self.net_ping_host = "1.1.1.1".to_string();
         }
     }
 
@@ -1501,9 +1583,30 @@ impl Config {
         write_bytes_atomic(path, json.as_bytes())
     }
 
-    /// Reads and validates a JSON backup file into a normalized `Config`.
+    /// Reads and validates a JSON backup file (capped at `MAX_CONFIG_IMPORT_BYTES`) into a normalized `Config`.
     pub fn import_json_file(path: &Path) -> Result<Self> {
-        let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        use std::io::Read;
+        let file = fs::File::open(path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        if let Ok(meta) = file.metadata()
+            && meta.len() > MAX_CONFIG_IMPORT_BYTES
+        {
+            anyhow::bail!(
+                "config backup exceeds {} byte limit ({} bytes)",
+                MAX_CONFIG_IMPORT_BYTES,
+                meta.len()
+            );
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_CONFIG_IMPORT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if bytes.len() as u64 > MAX_CONFIG_IMPORT_BYTES {
+            anyhow::bail!(
+                "config backup exceeds {} byte limit",
+                MAX_CONFIG_IMPORT_BYTES
+            );
+        }
         Self::from_json_bytes(&bytes)
     }
 
@@ -1540,19 +1643,32 @@ pub fn default_cache_dir() -> PathBuf {
     base.join("SlateHUD").join("Cache")
 }
 
-/// Writes bytes atomically using a sibling `.tmp` file + flush + rename.
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn atomic_temp_path(path: &Path) -> Result<PathBuf> {
+    let file_name = path
+        .file_name()
+        .with_context(|| format!("atomic target path has no file name: {}", path.display()))?;
+    let pid = std::process::id();
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = file_name.to_os_string();
+    tmp_name.push(format!(".{pid}.{seq}.tmp"));
+    Ok(match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    })
+}
+
+/// Writes bytes atomically using a unique sibling `.tmp` file + flush + rename.
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)
             .with_context(|| format!("creating directory {}", parent.display()))?;
     }
-    let tmp_path = path.with_extension(format!(
-        "{}.tmp",
-        path.extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("state")
-    ));
-    {
+    let tmp_path = atomic_temp_path(path)?;
+    let write_res = (|| -> Result<()> {
         use std::io::Write;
         let mut file = fs::File::create(&tmp_path)
             .with_context(|| format!("creating temp file {}", tmp_path.display()))?;
@@ -1560,9 +1676,18 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             .with_context(|| format!("writing temp file {}", tmp_path.display()))?;
         file.sync_all()
             .with_context(|| format!("syncing temp file {}", tmp_path.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    fs::rename(&tmp_path, path)
-        .with_context(|| format!("renaming {} -> {}", tmp_path.display(), path.display()))?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!("renaming {} -> {}", tmp_path.display(), path.display())
+        });
+    }
     Ok(())
 }
 
@@ -2224,5 +2349,254 @@ privacy_mode = true
         mod_cfg.reset_apps_games_notes();
         assert_eq!(mod_cfg.apps_source_mode, AppsSourceMode::Auto);
         assert!(mod_cfg.xxmi_launcher.is_empty());
+    }
+
+    #[test]
+    fn write_bytes_atomic_handles_bare_relative_path_and_unique_temp_names() {
+        struct CleanupFile(PathBuf);
+        impl Drop for CleanupFile {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        // Unique per-write `.{pid}.{counter}.tmp` names never collide across calls or extensions.
+        let p = Path::new("config.toml");
+        let t1 = atomic_temp_path(p).unwrap();
+        let t2 = atomic_temp_path(p).unwrap();
+        assert_ne!(t1, t2);
+        assert_eq!(t1.parent(), Some(Path::new("")));
+        let pid_tag = format!("config.toml.{}.", std::process::id());
+        assert!(t1.to_string_lossy().starts_with(&pid_tag));
+        assert!(t1.to_string_lossy().ends_with(".tmp"));
+
+        // Bare relative filename (`parent == Some("")`) succeeds without failing `create_dir_all("")`.
+        let rel_path = PathBuf::from(format!(
+            "_slatehud_atomic_rel_test_{}.txt",
+            std::process::id()
+        ));
+        let _cleanup = CleanupFile(rel_path.clone());
+        write_bytes_atomic(&rel_path, b"bare-relative-ok").unwrap();
+        assert_eq!(fs::read(&rel_path).unwrap(), b"bare-relative-ok");
+
+        // Concurrent atomic writes to sibling targets in a shared directory never collide on `.tmp`.
+        let dir = std::env::temp_dir().join(format!(
+            "slatehud_atomic_conc_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let target = dir.join(format!("slot_{i}.json"));
+                std::thread::spawn(move || {
+                    for iter in 0..8 {
+                        let payload = format!("{{\"worker\":{i},\"iter\":{iter}}}");
+                        write_bytes_atomic(&target, payload.as_bytes()).unwrap();
+                    }
+                    let final_text = fs::read_to_string(&target).unwrap();
+                    assert_eq!(final_text, format!("{{\"worker\":{i},\"iter\":7}}"));
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "leftover tmp files: {leftover_tmps:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cycle_ping_host_rotates_cleanly_with_and_without_custom_host() {
+        // Without a custom host: 1.1.1.1 -> 8.8.8.8 -> 1.1.1.1.
+        let mut cfg = Config::default();
+        assert_eq!(cfg.effective_ping_host(), "1.1.1.1");
+        cfg.cycle_ping_host();
+        assert_eq!(cfg.effective_ping_host(), "8.8.8.8");
+        cfg.cycle_ping_host();
+        assert_eq!(cfg.effective_ping_host(), "1.1.1.1");
+
+        // With a custom host: 1.1.1.1 -> 8.8.8.8 -> custom -> 1.1.1.1 (never wipes custom).
+        cfg.net_ping_custom_host = "9.9.9.9".to_string();
+        assert_eq!(cfg.effective_ping_host(), "1.1.1.1");
+        cfg.cycle_ping_host();
+        assert_eq!(cfg.effective_ping_host(), "8.8.8.8");
+        assert_eq!(cfg.net_ping_custom_host, "9.9.9.9");
+        cfg.cycle_ping_host();
+        assert_eq!(cfg.effective_ping_host(), "9.9.9.9");
+        assert_eq!(cfg.net_ping_custom_host, "9.9.9.9");
+        cfg.cycle_ping_host();
+        assert_eq!(cfg.effective_ping_host(), "1.1.1.1");
+        assert_eq!(cfg.net_ping_custom_host, "9.9.9.9");
+
+        // Explicit `"custom"` selector resolves to `net_ping_custom_host` and still cycles cleanly.
+        cfg.net_ping_host = "custom".to_string();
+        assert_eq!(cfg.effective_ping_host(), "9.9.9.9");
+        cfg.cycle_ping_host();
+        assert_eq!(cfg.effective_ping_host(), "1.1.1.1");
+        assert_eq!(cfg.net_ping_custom_host, "9.9.9.9");
+
+        // Custom host duplicating a built-in does not add a duplicate step.
+        cfg.net_ping_custom_host = "8.8.8.8".to_string();
+        cfg.cycle_ping_host();
+        assert_eq!(cfg.effective_ping_host(), "8.8.8.8");
+        cfg.cycle_ping_host();
+        assert_eq!(cfg.effective_ping_host(), "1.1.1.1");
+    }
+
+    #[test]
+    fn all_seven_section_resets_combined_restore_default_config_exhaustively() {
+        // Explicit full-struct literal (no `..Config::default()`) guarantees compile-time
+        // coverage if a new `Config` field is added later.
+        let mut cfg = Config {
+            ui_scale: UiScale::Compact,
+            opacity_preset: OpacityPreset::Glass,
+            layout_placement: LayoutPlacement::External,
+            layout_wrap: true,
+            layout_move_on_maximized: true,
+            layout_external_id: r"\\.\DISPLAY2".to_string(),
+            layout_laptop_id: r"\\.\DISPLAY1".to_string(),
+            stat_card_style: StatCardStyle::Classic,
+            theme: ThemeId::Cyberpunk,
+            ui_animations: true,
+            desktop_tidy: true,
+            visualizer_battery_saver: false,
+            daily_reset_hour: 7,
+            text_scale: 1.15,
+            secondary_contrast: SecondaryContrast::Max,
+            tabular_numbers: false,
+            custom_accent_hex: Some("#33AAFF".to_string()),
+            card_opacity_override: Some(65),
+            card_corner_radius: 18,
+            telemetry_poll_ms: 2500,
+            slow_poll_on_battery: true,
+            show_system: false,
+            show_disks: false,
+            show_network: false,
+            show_battery: false,
+            show_now_playing: false,
+            show_visualizer: false,
+            show_apps: false,
+            show_games: false,
+            show_notes: false,
+            visualizer_auto_hide: true,
+            warning_colors_enabled: false,
+            temp_warn_c: 68,
+            temp_crit_c: 91,
+            disk_warn_pct: 77,
+            disk_crit_pct: 95,
+            privacy_mode: true,
+            visualizer_style: VisualizerStyle::Mirrored,
+            visualizer_bar_count: 48,
+            visualizer_sensitivity: 1.75,
+            visualizer_decay: VisualizerDecay::Fast,
+            media_compact_idle: true,
+            media_cover_accent: true,
+            media_launch_target: r"C:\Music\player.exe".to_string(),
+            apps_source_mode: AppsSourceMode::Both,
+            apps_auto_import: true,
+            game_favorite_limit: 4,
+            games_folder: r"D:\Games".to_string(),
+            extra_games_folders: vec![r"E:\Extra".to_string()],
+            games_excluded_drives: vec!["Z".to_string()],
+            xxmi_launcher: r"D:\Tools\XXMI.exe".to_string(),
+            net_custom_dns: vec![CustomDnsEntry {
+                name: "Quad9".to_string(),
+                primary: "9.9.9.9".to_string(),
+                secondary: Some("149.112.112.112".to_string()),
+            }],
+            sys_history: true,
+            sys_external_sensors_enabled: false,
+            sys_lhm_enabled: true,
+            sys_sensor_provider: SensorProvider::Lhm,
+            sys_gpu_battery_saver: false,
+            lhm_endpoint: "http://127.0.0.1:9090/data.json".to_string(),
+            net_history: true,
+            net_ping_enabled: true,
+            net_ping_host: "8.8.8.8".to_string(),
+            net_ping_custom_host: "9.9.9.9".to_string(),
+            net_traffic_scale: TrafficScale::Fixed,
+            net_max_download_bps: 250_000_000,
+            net_max_upload_bps: 50_000_000,
+            disk_drives: vec!["C".to_string(), "F".to_string()],
+            disk_display_mode: DiskDisplayMode::FreeOnly,
+            disk_binary_units: false,
+            disk_io_scale: DiskIoScale::Linear,
+            disk_activity_max_bps: 1_000_000_000,
+        };
+        assert_ne!(cfg, Config::default());
+
+        cfg.reset_appearance();
+        cfg.reset_layout();
+        cfg.reset_system_disks();
+        cfg.reset_network();
+        cfg.reset_media_visualizer();
+        cfg.reset_apps_games_notes();
+        cfg.reset_app();
+
+        assert_eq!(cfg, Config::default());
+    }
+
+    #[test]
+    fn normalized_validates_net_custom_dns_and_import_enforces_1mib_cap() {
+        let cfg = Config {
+            net_custom_dns: vec![
+                CustomDnsEntry {
+                    name: "  CleanV4  ".to_string(),
+                    primary: " 1.1.1.1 ".to_string(),
+                    secondary: Some(" 1.0.0.1 ".to_string()),
+                },
+                CustomDnsEntry {
+                    name: "   ".to_string(),
+                    primary: "2606:4700:4700::1111".to_string(),
+                    secondary: Some("  ".to_string()),
+                },
+                CustomDnsEntry {
+                    name: "BadIp".to_string(),
+                    primary: "not-an-ip".to_string(),
+                    secondary: None,
+                },
+                CustomDnsEntry {
+                    name: "MixedFamily".to_string(),
+                    primary: "1.1.1.1".to_string(),
+                    secondary: Some("2606:4700:4700::1001".to_string()),
+                },
+                CustomDnsEntry {
+                    name: "ZonePrimary".to_string(),
+                    primary: "fe80::1%12".to_string(),
+                    secondary: None,
+                },
+                CustomDnsEntry {
+                    name: "ZoneSecondary".to_string(),
+                    primary: "2606:4700:4700::1111".to_string(),
+                    secondary: Some("fe80::1%12".to_string()),
+                },
+            ],
+            ..Config::default()
+        }
+        .normalized();
+
+        assert_eq!(cfg.net_custom_dns.len(), 2);
+        assert_eq!(cfg.net_custom_dns[0].name, "CleanV4");
+        assert_eq!(cfg.net_custom_dns[0].primary, "1.1.1.1");
+        assert_eq!(cfg.net_custom_dns[0].secondary.as_deref(), Some("1.0.0.1"));
+        assert_eq!(cfg.net_custom_dns[1].name, "2606:4700:4700::1111");
+        assert_eq!(cfg.net_custom_dns[1].secondary, None);
+
+        let oversized_path = std::env::temp_dir().join(format!(
+            "slatehud_cfg_oversized_test_{}.json",
+            std::process::id()
+        ));
+        let mut oversized = vec![b' '; (MAX_CONFIG_IMPORT_BYTES as usize) + 64];
+        oversized[0] = b'{';
+        *oversized.last_mut().unwrap() = b'}';
+        fs::write(&oversized_path, &oversized).unwrap();
+        let err = Config::import_json_file(&oversized_path).unwrap_err();
+        assert!(err.to_string().contains("byte limit"), "unexpected err: {err:#}");
+        let _ = fs::remove_file(&oversized_path);
     }
 }

@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use libloading::Library;
+use libloading::os::windows::Library as WinLibrary;
 use slate_core::{BatterySnapshot, PowerMode, compute_battery_health, next_power_mode};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
@@ -17,18 +18,20 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32;
 use windows::Win32::System::Power::{
     GetSystemPowerStatus, PowerGetActiveScheme, PowerSetActiveScheme, SYSTEM_POWER_STATUS,
 };
 use windows::core::{GUID, PCWSTR};
 
-use crate::{OwnedHandle, pwstr_to_string};
+use crate::{OwnedHandle, utf16_nul_to_string};
 
 const IOCTL_BATTERY_QUERY_TAG: u32 = 0x0029_4040;
 const IOCTL_BATTERY_QUERY_INFORMATION: u32 = 0x0029_4044;
 const IOCTL_BATTERY_QUERY_STATUS: u32 = 0x0029_404C;
 const BATTERY_UNKNOWN_RATE: i32 = i32::MIN;
 const BATTERY_CAPACITY_RELATIVE: u32 = 0x4000_0000;
+const BATTERY_FLAG_UNKNOWN: u8 = 255;
 const BATTERY_INFO_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 const GUID_DEVCLASS_BATTERY: GUID = GUID::from_u128(0x7263_1e54_78a4_11d0_bcf7_00aa_00b7_b32a);
@@ -55,9 +58,13 @@ static POWRPROF_API: OnceLock<Option<PowrProfApi>> = OnceLock::new();
 fn powrprof_api() -> Option<&'static PowrProfApi> {
     POWRPROF_API
         .get_or_init(|| {
-            // SAFETY: loading system `powrprof.dll` once for process lifetime; `_lib` stays
-            // alive inside this `'static` `OnceLock` so the cached function pointers remain valid.
-            let lib = unsafe { Library::new("powrprof.dll") }.ok()?;
+            // SAFETY: loading system `powrprof.dll` strictly from System32 once for process
+            // lifetime; `_lib` stays alive inside this `'static` `OnceLock`.
+            let lib: Library = unsafe {
+                WinLibrary::load_with_flags("powrprof.dll", LOAD_LIBRARY_SEARCH_SYSTEM32.0)
+            }
+            .ok()?
+            .into();
             let get_overlay = unsafe {
                 lib.get::<FnGetOverlay>(b"PowerGetEffectiveOverlayScheme\0")
                     .ok()
@@ -254,7 +261,8 @@ fn enumerate_battery_paths() -> Vec<String> {
                 None,
             )
         };
-        if req_size <= 4 || req_size > 8192 {
+        let header_size = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+        if (req_size as usize) < header_size || req_size > 8192 {
             continue;
         }
 
@@ -263,7 +271,7 @@ fn enumerate_battery_paths() -> Vec<String> {
         let mut buf = vec![0u32; word_count];
         let detail_ptr = buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
         unsafe {
-            (*detail_ptr).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+            (*detail_ptr).cbSize = header_size as u32;
             if SetupDiGetDeviceInterfaceDetailW(
                 dev_info.0,
                 &if_data,
@@ -274,7 +282,12 @@ fn enumerate_battery_paths() -> Vec<String> {
             )
             .is_ok()
             {
-                let path = pwstr_to_string((*detail_ptr).DevicePath.as_ptr());
+                // Project raw flexible-array pointer without forming `&[u16; 1]` and bound to `req_size`.
+                let path_ptr = std::ptr::addr_of!((*detail_ptr).DevicePath).cast::<u16>();
+                let offset = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+                let max_units = (req_size as usize).saturating_sub(offset) / 2;
+                let units = std::slice::from_raw_parts(path_ptr, max_units);
+                let path = utf16_nul_to_string(units);
                 if !path.is_empty() {
                     paths.push(path);
                 }
@@ -321,7 +334,8 @@ impl BatteryMonitor {
         } else {
             true
         };
-        let no_system_battery = status_ok && (status.BatteryFlag & 128) != 0;
+        let battery_flag_known = status_ok && status.BatteryFlag != BATTERY_FLAG_UNKNOWN;
+        let no_system_battery = battery_flag_known && (status.BatteryFlag & 128) != 0;
 
         // Desktop fast-path: once confirmed absent, skip SetupDi/CreateFile/IOCTL hardware queries
         // while `GetSystemPowerStatus` continues reporting no system battery.
@@ -345,7 +359,7 @@ impl BatteryMonitor {
             self.paths_expire = None;
         }
 
-        let charging = status_ok && (status.BatteryFlag & 8) != 0;
+        let charging = battery_flag_known && (status.BatteryFlag & 8) != 0;
         let percent = if status_ok && status.BatteryLifePercent <= 100 {
             Some(status.BatteryLifePercent)
         } else {
@@ -376,7 +390,7 @@ impl BatteryMonitor {
         let mut combined_caps = 0u32;
         let mut total_rate = 0i32;
         let mut has_rate = false;
-        let mut found_battery = status_ok && !no_system_battery;
+        let mut found_battery = (battery_flag_known && !no_system_battery) || percent.is_some();
 
         for idx in 0..self.paths.len() {
             let path_w = windows::core::HSTRING::from(&self.paths[idx]);
@@ -461,7 +475,7 @@ impl BatteryMonitor {
                         self.cached_info[idx] = Some(fresh);
                         Some(fresh)
                     } else {
-                        self.cached_info[idx]
+                        self.cached_info[idx].filter(|c| c.tag == tag)
                     }
                 }
             };

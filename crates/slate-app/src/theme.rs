@@ -56,7 +56,17 @@ impl SmoothBarState {
                 entry.active = false;
                 return false;
             }
+            let is_endpoint = target == 0.0 || target == 1.0;
             if (target - entry.target).abs() < BAR_START_DEADBAND {
+                if is_endpoint {
+                    if entry.active {
+                        entry.target = target;
+                    } else {
+                        entry.from = target;
+                        entry.current = target;
+                        entry.target = target;
+                    }
+                }
                 return false;
             }
             if (target - entry.current).abs() < BAR_START_DEADBAND {
@@ -600,7 +610,7 @@ pub fn format_duration_hm(secs: u32) -> String {
 }
 
 pub fn format_watts_signed(rate_mw: i32) -> Option<String> {
-    if rate_mw.abs() < 100 {
+    if rate_mw.unsigned_abs() < 100 {
         return None;
     }
     Some(format!("{:+.1} W", f64::from(rate_mw) / 1000.0))
@@ -996,6 +1006,42 @@ mod tests {
         // Crossing >= 0.5% delta from the settled target starts a real tween.
         assert!(bars.set_target("ram", 50.55, true, t0));
         assert!(bars.is_animating());
+    }
+
+    #[test]
+    fn smooth_bar_snaps_exact_zero_and_hundred_endpoints_within_deadband() {
+        let mut bars = SmoothBarState::default();
+        let t0 = Instant::now();
+
+        // Settled at 0.4% -> exact 0.0% snaps cleanly without starting a tween (0 FPS).
+        assert!(!bars.set_target("disk", 0.4, true, t0));
+        assert!(!bars.set_target("disk", 0.0, true, t0));
+        assert!(!bars.is_animating());
+        assert_eq!(bars.value_pct("disk", 99.0), 0.0);
+
+        // Settled at 99.6% -> exact 100.0% snaps cleanly without starting a tween (0 FPS).
+        assert!(!bars.set_target("cpu", 99.6, true, t0));
+        assert!(!bars.set_target("cpu", 100.0, true, t0));
+        assert!(!bars.is_animating());
+        assert_eq!(bars.value_pct("cpu", 0.0), 100.0);
+
+        // While animating toward 0.3% from 50%, updating to exact 0.0% retargets to 0.0%.
+        assert!(!bars.set_target("net", 50.0, true, t0));
+        assert!(bars.set_target("net", 0.3, true, t0));
+        assert!(bars.is_animating());
+        assert!(!bars.set_target("net", 0.0, true, t0 + Duration::from_millis(50)));
+        assert!(!bars.tick(t0 + BAR_TWEEN_DURATION));
+        assert!(!bars.is_animating());
+        assert_eq!(bars.value_pct("net", 99.0), 0.0);
+
+        // While animating toward 99.7% from 50%, updating to exact 100.0% retargets to 100.0%.
+        assert!(!bars.set_target("ram", 50.0, true, t0));
+        assert!(bars.set_target("ram", 99.7, true, t0));
+        assert!(bars.is_animating());
+        assert!(!bars.set_target("ram", 100.0, true, t0 + Duration::from_millis(50)));
+        assert!(!bars.tick(t0 + BAR_TWEEN_DURATION));
+        assert!(!bars.is_animating());
+        assert_eq!(bars.value_pct("ram", 0.0), 100.0);
     }
 
     #[test]

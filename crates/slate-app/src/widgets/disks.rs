@@ -1,6 +1,8 @@
 //! Disks widget card (configured drives `C:\`, `D:\`, `E:\`, Read/Write throughput, `S/D` written).
 
 use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -21,9 +23,10 @@ use crate::theme::{
     quantize_disk_size, quantize_rate_bps, quantize_usage_bytes, tabular_features,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct DriveRenderSig {
     used_pct_disp: u16,
+    severity: Option<bool>,
     free_q: (u8, u32),
     used_q: (u8, u32),
     total_q: (u8, u32),
@@ -46,10 +49,12 @@ pub(crate) struct DisksRenderSig {
     d7_r: (u8, u32),
     d30_w: (u8, u32),
     d30_r: (u8, u32),
-    drive_count: u8,
+    drive_count: u16,
     drives: [Option<DriveRenderSig>; 8],
+    extra_drives_hash: Option<u64>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_disks_render_sig(
     configured_drives: &[String],
     disks: &DiskIoSnapshot,
@@ -57,28 +62,44 @@ pub(crate) fn compute_disks_render_sig(
     binary: bool,
     log_scale: bool,
     max_bps: u64,
+    warn_enabled: bool,
+    disk_warn_pct: f64,
+    disk_crit_pct: f64,
 ) -> DisksRenderSig {
     let read_bar = disk_io_bar_pct(disks.total_read_rate_bps, log_scale, max_bps);
     let write_bar = disk_io_bar_pct(disks.total_write_rate_bps, log_scale, max_bps);
     let mut drives_arr = [None; 8];
-    let count = configured_drives.len().min(8);
-    for (idx, letter) in configured_drives.iter().take(count).enumerate() {
+    let mut extra_hasher = (configured_drives.len() > 8).then(DefaultHasher::new);
+    for (idx, letter) in configured_drives.iter().enumerate() {
         let ch = letter.as_bytes().first().copied().unwrap_or(0).to_ascii_uppercase();
         let found = disks.drives.iter().find(|d| {
             let b = d.letter.as_bytes();
             b.len() >= 2 && b[0].to_ascii_uppercase() == ch && b[1] == b':'
         });
-        if let Some(d) = found
-            && d.total_bytes > 0
-        {
+        let sig_opt = found.and_then(|d| {
+            if d.total_bytes == 0 {
+                return None;
+            }
             let used = d.total_bytes.saturating_sub(d.free_bytes);
             let used_pct = (used as f64 / d.total_bytes as f64) * 100.0;
-            drives_arr[idx] = Some(DriveRenderSig {
+            Some(DriveRenderSig {
                 used_pct_disp: used_pct.clamp(0.0, 100.0).round() as u16,
+                severity: ThemeColors::threshold_level(
+                    used_pct,
+                    warn_enabled,
+                    disk_warn_pct,
+                    disk_crit_pct,
+                ),
                 free_q: quantize_disk_size(d.free_bytes, binary),
                 used_q: quantize_disk_size(used, binary),
                 total_q: quantize_disk_size(d.total_bytes, binary),
-            });
+            })
+        });
+        if idx < drives_arr.len() {
+            drives_arr[idx] = sig_opt;
+        } else if let Some(h) = extra_hasher.as_mut() {
+            idx.hash(h);
+            sig_opt.hash(h);
         }
     }
     DisksRenderSig {
@@ -96,8 +117,9 @@ pub(crate) fn compute_disks_render_sig(
         d7_r: quantize_usage_bytes(usage.disk_7d_read, binary),
         d30_w: quantize_usage_bytes(usage.disk_30d_write, binary),
         d30_r: quantize_usage_bytes(usage.disk_30d_read, binary),
-        drive_count: count as u8,
+        drive_count: configured_drives.len().min(u16::MAX as usize) as u16,
         drives: drives_arr,
+        extra_drives_hash: extra_hasher.map(|h| h.finish()),
     }
 }
 
@@ -166,6 +188,9 @@ impl DisksCardView {
                 st.cfg.disk_binary_units,
                 log_scale,
                 max_bps,
+                st.cfg.warning_colors_enabled,
+                f64::from(st.cfg.disk_warn_pct),
+                f64::from(st.cfg.disk_crit_pct),
             );
             (log_scale, max_bps, read_rate, write_rate, targets, sig)
         };
@@ -182,6 +207,12 @@ impl DisksCardView {
         cx.notify();
     }
 
+    /// Immediately retargets throughput bars when `Log`/`Lin` or ceiling settings change.
+    pub fn on_scale_config_changed(&mut self, cx: &mut Context<Self>) {
+        self.last_sig = None;
+        self.on_telemetry_tick(cx);
+    }
+
     pub fn on_telemetry_tick(&mut self, cx: &mut Context<Self>) {
         let (next_sig, unchanged) = {
             let st = self.state.borrow();
@@ -195,6 +226,9 @@ impl DisksCardView {
                 st.cfg.disk_binary_units,
                 st.cfg.disk_io_scale == DiskIoScale::Log,
                 st.cfg.disk_activity_max_bps,
+                st.cfg.warning_colors_enabled,
+                f64::from(st.cfg.disk_warn_pct),
+                f64::from(st.cfg.disk_crit_pct),
             );
             (sig, self.last_sig.as_ref() == Some(&sig) && !self.anim_running)
         };
@@ -877,15 +911,69 @@ mod tests {
             total_write_rate_bps: 0.0,
         };
         let usage = UsageSnapshot::default();
-        let s1 = compute_disks_render_sig(&configured, &disks, &usage, true, true, 500_000_000);
+        let s1 = compute_disks_render_sig(
+            &configured, &disks, &usage, true, true, 500_000_000, true, 85.0, 92.0,
+        );
 
         // Tiny sub-0.1 KB/s noise that still displays 0.0 KB/s keeps signature identical when bar matches.
-        let s2 = compute_disks_render_sig(&configured, &disks, &usage, true, true, 500_000_000);
+        let s2 = compute_disks_render_sig(
+            &configured, &disks, &usage, true, true, 500_000_000, true, 85.0, 92.0,
+        );
         assert_eq!(s1, s2);
 
         // Real read throughput changes the signature.
         disks.total_read_rate_bps = 5_000_000.0;
-        let s3 = compute_disks_render_sig(&configured, &disks, &usage, true, true, 500_000_000);
+        let s3 = compute_disks_render_sig(
+            &configured, &disks, &usage, true, true, 500_000_000, true, 85.0, 92.0,
+        );
         assert_ne!(s1, s3);
+    }
+
+    #[test]
+    fn disks_render_sig_detects_threshold_crossings_and_extra_drives() {
+        let usage = UsageSnapshot::default();
+        let total: u64 = 100 * 1_073_741_824;
+        // 84.6% used vs 85.2% used: both round to "85%" used, but cross the 85% warn threshold.
+        let configured = vec!["C".to_string()];
+        let mut disks = DiskIoSnapshot {
+            drives: vec![DiskDriveSnapshot {
+                letter: "C:".to_string(),
+                total_bytes: total,
+                free_bytes: (total as f64 * (1.0 - 0.846)) as u64,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let below = compute_disks_render_sig(
+            &configured, &disks, &usage, true, true, 500_000_000, true, 85.0, 92.0,
+        );
+        disks.drives[0].free_bytes = (total as f64 * (1.0 - 0.852)) as u64;
+        let above = compute_disks_render_sig(
+            &configured, &disks, &usage, true, true, 500_000_000, true, 85.0, 92.0,
+        );
+        assert_ne!(below, above);
+
+        // Configured drives beyond index 8 are hashed rather than silently ignored.
+        let many: Vec<String> = ["C", "D", "E", "F", "G", "H", "I", "J", "K", "L"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        let mut many_disks = DiskIoSnapshot {
+            drives: vec![DiskDriveSnapshot {
+                letter: "K:".to_string(),
+                total_bytes: total,
+                free_bytes: 50 * 1_073_741_824,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let m1 = compute_disks_render_sig(
+            &many, &many_disks, &usage, true, true, 500_000_000, true, 85.0, 92.0,
+        );
+        many_disks.drives[0].free_bytes = 20 * 1_073_741_824;
+        let m2 = compute_disks_render_sig(
+            &many, &many_disks, &usage, true, true, 500_000_000, true, 85.0, 92.0,
+        );
+        assert_ne!(m1, m2);
     }
 }

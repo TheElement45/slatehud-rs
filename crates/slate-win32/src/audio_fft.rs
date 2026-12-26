@@ -8,7 +8,7 @@
 //!   every `250 ms` and cleanly recreates loopback capture on `peak >= 0.002`.
 //! - Rebinds automatically when the default audio render endpoint changes.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -311,19 +311,36 @@ impl Drop for ActiveLoopback {
     }
 }
 
-enum VisCmd {
-    Power {
-        on_battery: bool,
-        battery_saver: bool,
-    },
-    FullscreenHidden(bool),
-    Decay(VisualizerDecay),
-    Shutdown,
+fn decay_to_u8(decay: VisualizerDecay) -> u8 {
+    match decay {
+        VisualizerDecay::Fast => 0,
+        VisualizerDecay::Balanced => 1,
+        VisualizerDecay::Smooth => 2,
+    }
+}
+
+fn u8_to_decay(raw: u8) -> VisualizerDecay {
+    match raw {
+        0 => VisualizerDecay::Fast,
+        2 => VisualizerDecay::Smooth,
+        _ => VisualizerDecay::Balanced,
+    }
+}
+
+/// Lock-free latest-value control state shared between `VisualizerEngine` and its worker thread.
+/// State transitions are stored atomically and never lost even under channel saturation.
+struct VisControlState {
+    fullscreen_hidden: AtomicBool,
+    on_battery: AtomicBool,
+    battery_saver: AtomicBool,
+    decay: AtomicU8,
+    shutdown: AtomicBool,
 }
 
 /// Safe handle to the zero-idle WASAPI FFT Visualizer worker thread.
 pub struct VisualizerEngine {
-    cmd_tx: Sender<VisCmd>,
+    wake_tx: Option<Sender<()>>,
+    control: Arc<VisControlState>,
     events_rx: Receiver<VisualizerSnapshot>,
     snapshot: Arc<Mutex<VisualizerSnapshot>>,
     thread: Option<JoinHandle<()>>,
@@ -331,45 +348,61 @@ pub struct VisualizerEngine {
 
 impl VisualizerEngine {
     pub fn start(on_battery: bool, battery_saver: bool) -> Self {
-        let (cmd_tx, cmd_rx) = bounded::<VisCmd>(16);
+        let (wake_tx, wake_rx) = bounded::<()>(1);
         let (events_tx, events_rx) = bounded::<VisualizerSnapshot>(16);
         let snapshot = Arc::new(Mutex::new(VisualizerSnapshot::default()));
+        let control = Arc::new(VisControlState {
+            fullscreen_hidden: AtomicBool::new(false),
+            on_battery: AtomicBool::new(on_battery),
+            battery_saver: AtomicBool::new(battery_saver),
+            decay: AtomicU8::new(decay_to_u8(VisualizerDecay::default())),
+            shutdown: AtomicBool::new(false),
+        });
         let worker_snapshot = Arc::clone(&snapshot);
+        let worker_control = Arc::clone(&control);
 
         let thread = thread::Builder::new()
             .name("slate-wasapi-fft".to_string())
             .spawn(move || {
-                visualizer_worker(
-                    cmd_rx,
-                    events_tx,
-                    worker_snapshot,
-                    on_battery,
-                    battery_saver,
-                );
+                visualizer_worker(wake_rx, worker_control, events_tx, worker_snapshot);
             })
             .expect("failed to spawn slate-wasapi-fft thread");
 
         Self {
-            cmd_tx,
+            wake_tx: Some(wake_tx),
+            control,
             events_rx,
             snapshot,
             thread: Some(thread),
         }
     }
 
+    fn signal_wake(&self) {
+        if let Some(ref tx) = self.wake_tx {
+            let _ = tx.try_send(());
+        }
+    }
+
     pub fn set_power_state(&self, on_battery: bool, battery_saver: bool) {
-        let _ = self.cmd_tx.try_send(VisCmd::Power {
-            on_battery,
-            battery_saver,
-        });
+        self.control.on_battery.store(on_battery, Ordering::SeqCst);
+        self.control
+            .battery_saver
+            .store(battery_saver, Ordering::SeqCst);
+        self.signal_wake();
     }
 
     pub fn set_fullscreen_hidden(&self, hidden: bool) {
-        let _ = self.cmd_tx.try_send(VisCmd::FullscreenHidden(hidden));
+        self.control
+            .fullscreen_hidden
+            .store(hidden, Ordering::SeqCst);
+        self.signal_wake();
     }
 
     pub fn set_decay(&self, decay: VisualizerDecay) {
-        let _ = self.cmd_tx.try_send(VisCmd::Decay(decay));
+        self.control
+            .decay
+            .store(decay_to_u8(decay), Ordering::SeqCst);
+        self.signal_wake();
     }
 
     pub fn snapshot(&self) -> VisualizerSnapshot {
@@ -386,7 +419,11 @@ impl VisualizerEngine {
 
 impl Drop for VisualizerEngine {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(VisCmd::Shutdown);
+        self.control.shutdown.store(true, Ordering::SeqCst);
+        if let Some(tx) = self.wake_tx.take() {
+            let _ = tx.try_send(());
+            drop(tx);
+        }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -412,11 +449,10 @@ fn publish_snapshot(
 }
 
 fn visualizer_worker(
-    cmd_rx: Receiver<VisCmd>,
+    wake_rx: Receiver<()>,
+    control: Arc<VisControlState>,
     events_tx: Sender<VisualizerSnapshot>,
     shared: Arc<Mutex<VisualizerSnapshot>>,
-    mut on_battery: bool,
-    mut battery_saver: bool,
 ) {
     // `_com` declared first so it drops LAST after every COM object.
     let _com = ComInitGuard::init_mta();
@@ -439,7 +475,7 @@ fn visualizer_worker(
     let mut analyzer = SpectrumAnalyzer::new(48_000);
     let mut capture: Option<ActiveLoopback> = None;
     let mut mono_buf = Vec::<f32>::with_capacity(4096);
-    let mut fullscreen_hidden = false;
+    let mut last_decay = VisualizerDecay::default();
     let mut last_published_mode: Option<VisualizerMode> = None;
     let mut last_published_loopback = false;
     let mut last_published_device = String::new();
@@ -447,6 +483,18 @@ fn visualizer_worker(
     let start = Instant::now();
 
     loop {
+        if control.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let fullscreen_hidden = control.fullscreen_hidden.load(Ordering::SeqCst);
+        let on_battery = control.on_battery.load(Ordering::SeqCst);
+        let battery_saver = control.battery_saver.load(Ordering::SeqCst);
+        let decay = u8_to_decay(control.decay.load(Ordering::SeqCst));
+        if decay != last_decay {
+            last_decay = decay;
+            analyzer.set_decay(decay);
+        }
+
         let now_secs = start.elapsed().as_secs_f64();
 
         if device_changed.swap(false, Ordering::AcqRel) {
@@ -570,22 +618,18 @@ fn visualizer_worker(
         }
 
         if cur_mode == VisualizerMode::Suspended {
+            // Drain any stale wake token, then re-verify atomics before parking so a concurrent
+            // state change (`fullscreen_hidden = false` or `shutdown = true`) can never be missed.
+            while wake_rx.try_recv().is_ok() {}
+            if control.shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            if !control.fullscreen_hidden.load(Ordering::SeqCst) {
+                continue;
+            }
             // Strict zero-wakeup park while hidden or user-disabled (0 wakeups/sec).
-            match cmd_rx.recv() {
-                Ok(VisCmd::Power {
-                    on_battery: bat,
-                    battery_saver: saver,
-                }) => {
-                    on_battery = bat;
-                    battery_saver = saver;
-                }
-                Ok(VisCmd::FullscreenHidden(hidden)) => {
-                    fullscreen_hidden = hidden;
-                }
-                Ok(VisCmd::Decay(decay)) => {
-                    analyzer.set_decay(decay);
-                }
-                Ok(VisCmd::Shutdown) | Err(_) => break,
+            if wake_rx.recv().is_err() {
+                break;
             }
             continue;
         }
@@ -597,21 +641,10 @@ fn visualizer_worker(
             VisualizerMode::Economy => Duration::from_millis(67), // ~15 FPS
         };
 
-        match cmd_rx.recv_timeout(wait) {
-            Ok(VisCmd::Power {
-                on_battery: bat,
-                battery_saver: saver,
-            }) => {
-                on_battery = bat;
-                battery_saver = saver;
+        match wake_rx.recv_timeout(wait) {
+            Ok(()) => {
+                while wake_rx.try_recv().is_ok() {}
             }
-            Ok(VisCmd::FullscreenHidden(hidden)) => {
-                fullscreen_hidden = hidden;
-            }
-            Ok(VisCmd::Decay(decay)) => {
-                analyzer.set_decay(decay);
-            }
-            Ok(VisCmd::Shutdown) => break,
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         }

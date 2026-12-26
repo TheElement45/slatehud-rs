@@ -284,19 +284,21 @@ impl InlineTextInput {
             "enter" | "return" => {
                 cx.stop_propagation();
                 let val = self.text.clone();
-                let cb = self.on_submit.clone();
-                self.blur_now(window, cx);
-                if let Some(f) = cb {
-                    f(val, window, cx);
+                if let Some(f) = self.on_submit.clone() {
+                    window.defer(cx, move |window, cx| {
+                        f(val, window, cx);
+                    });
                 }
+                self.blur_now(window, cx);
             }
             "escape" => {
                 cx.stop_propagation();
-                let cb = self.on_cancel.clone();
-                self.blur_now(window, cx);
-                if let Some(f) = cb {
-                    f(window, cx);
+                if let Some(f) = self.on_cancel.clone() {
+                    window.defer(cx, move |window, cx| {
+                        f(window, cx);
+                    });
                 }
+                self.blur_now(window, cx);
             }
             "backspace" => {
                 cx.stop_propagation();

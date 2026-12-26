@@ -194,6 +194,39 @@ pub fn apply_dns_direct(
     Ok(())
 }
 
+fn quote_windows_arg(arg: &str) -> String {
+    let trailing_slashes = arg.bytes().rev().take_while(|&b| b == b'\\').count();
+    let mut out = String::with_capacity(arg.len() + trailing_slashes + 2);
+    out.push('"');
+    out.push_str(arg);
+    for _ in 0..trailing_slashes {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+fn build_elevated_dns_params(
+    adapter: &str,
+    mode_lower: &str,
+    validated_ips: Option<(IpAddr, Option<IpAddr>)>,
+) -> String {
+    let mut params = format!(
+        "--apply-dns {} {}",
+        quote_windows_arg(adapter.trim()),
+        mode_lower
+    );
+    if let Some((p_ip, s_ip)) = validated_ips {
+        params.push(' ');
+        params.push_str(&p_ip.to_string());
+        if let Some(sec) = s_ip {
+            params.push(' ');
+            params.push_str(&sec.to_string());
+        }
+    }
+    params
+}
+
 /// Applies DNS if already elevated, otherwise triggers a single `ShellExecuteExW("runas")`
 /// UAC prompt invoking this executable with `--apply-dns <adapter> <mode> [primary] [secondary]`.
 pub fn apply_dns_command(
@@ -203,24 +236,31 @@ pub fn apply_dns_command(
     secondary: Option<&str>,
 ) -> Result<(), DnsApplyError> {
     validate_adapter(adapter)?;
-    if mode.trim().eq_ignore_ascii_case("static") {
+    let mode_lower = mode.trim().to_ascii_lowercase();
+    let validated_ips = if mode_lower == "static" {
         let p = primary.ok_or_else(|| {
             DnsApplyError::InvalidArguments("static mode requires a primary IP".to_string())
         })?;
         let p_ip = validate_ip(p)?;
-        if let Some(s) = secondary.filter(|s| !s.trim().is_empty()) {
-            let s_ip = validate_ip(s)?;
-            if s_ip.is_ipv4() != p_ip.is_ipv4() {
+        let s_ip = if let Some(s) = secondary.filter(|s| !s.trim().is_empty()) {
+            let parsed = validate_ip(s)?;
+            if parsed.is_ipv4() != p_ip.is_ipv4() {
                 return Err(DnsApplyError::InvalidArguments(
                     "primary and secondary DNS must share IP family".to_string(),
                 ));
             }
-        }
-    } else if !matches!(mode.trim().to_ascii_lowercase().as_str(), "dhcp" | "auto") {
+            Some(parsed)
+        } else {
+            None
+        };
+        Some((p_ip, s_ip))
+    } else if matches!(mode_lower.as_str(), "dhcp" | "auto") {
+        None
+    } else {
         return Err(DnsApplyError::InvalidArguments(format!(
             "unknown mode '{mode}' (expected dhcp|auto|static)"
         )));
-    }
+    };
 
     if is_process_elevated() {
         return apply_dns_direct(adapter, mode, primary, secondary);
@@ -229,19 +269,7 @@ pub fn apply_dns_command(
     let exe_path = std::env::current_exe()
         .map_err(|e| DnsApplyError::LaunchFailed(format!("current_exe: {e}")))?;
     let exe_w = HSTRING::from(exe_path.as_os_str());
-    let mut params = format!(
-        "--apply-dns \"{}\" {}",
-        adapter.trim(),
-        mode.trim().to_ascii_lowercase()
-    );
-    if let Some(p) = primary.filter(|s| !s.trim().is_empty()) {
-        params.push(' ');
-        params.push_str(p.trim());
-    }
-    if let Some(s) = secondary.filter(|s| !s.trim().is_empty()) {
-        params.push(' ');
-        params.push_str(s.trim());
-    }
+    let params = build_elevated_dns_params(adapter, &mode_lower, validated_ips);
     let params_w = HSTRING::from(params);
 
     let mut sei = SHELLEXECUTEINFOW {
@@ -283,5 +311,28 @@ pub fn apply_dns_command(
         Err(DnsApplyError::CommandFailed(format!(
             "elevated helper exited with code {exit_code}"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elevated_dns_quoting_doubles_trailing_backslashes_and_only_appends_static_ips() {
+        assert_eq!(quote_windows_arg("Wi-Fi"), "\"Wi-Fi\"");
+        assert_eq!(quote_windows_arg(r"Wi-Fi\"), r#""Wi-Fi\\""#);
+        assert_eq!(quote_windows_arg(r"A\B\\"), r#""A\B\\\\""#);
+
+        let dhcp_params = build_elevated_dns_params(r"Wi-Fi\", "dhcp", None);
+        assert_eq!(dhcp_params, r#"--apply-dns "Wi-Fi\\" dhcp"#);
+
+        let p: IpAddr = "2606:4700:4700:0000:0000:0000:0000:1111".parse().unwrap();
+        let s: IpAddr = "2606:4700:4700::1001".parse().unwrap();
+        let static_params = build_elevated_dns_params("Ethernet", "static", Some((p, Some(s))));
+        assert_eq!(
+            static_params,
+            "--apply-dns \"Ethernet\" static 2606:4700:4700::1111 2606:4700:4700::1001"
+        );
     }
 }

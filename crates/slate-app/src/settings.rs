@@ -27,15 +27,16 @@ use slate_core::{
     parse_custom_dns_input,
 };
 use slate_win32::{
-    WindowIconGuard, apply_window_icon, bring_window_to_foreground, install_start_menu_shortcut,
-    is_autostart_enabled, is_start_menu_shortcut_installed, open_folder,
-    remove_start_menu_shortcut, repin_all_widgets, set_autostart_enabled,
+    WindowIconGuard, apply_window_icon, bring_window_to_foreground, is_autostart_enabled,
+    is_start_menu_shortcut_installed, open_folder, repin_all_widgets, set_autostart_enabled,
     set_window_immersive_dark_mode, start_menu_shortcut_path,
 };
 
 use crate::state::{
-    AppState, DNS_PRESETS, apply_desktop_tidy_async, mutate_config, notify_all_cards, notify_card,
-    reset_config_to_defaults, sync_all_viewports, toggle_apps_auto_import, toggle_desktop_tidy,
+    AppState, DNS_PRESETS, ShortcutTaskResult, apply_desktop_tidy_async, flush_pending_config_save,
+    mutate_config, mutate_config_deferred_save, notify_all_cards, notify_card,
+    refresh_cards_after_uncover, reset_config_to_defaults, sync_all_viewports,
+    toggle_apps_auto_import, toggle_desktop_tidy,
 };
 use crate::text_input::{InlineTextInput, TextInputOptions};
 use crate::theme::{FONT_ICON, FONT_TEXT, TextTooltip, ThemeColors, to_hsla, with_alpha};
@@ -121,6 +122,15 @@ struct OpenSettingsState {
 #[derive(Clone, Default)]
 pub struct SettingsController {
     active: Rc<RefCell<Option<OpenSettingsState>>>,
+    opening: Rc<Cell<bool>>,
+}
+
+struct SettingsOpeningGuard(Rc<Cell<bool>>);
+
+impl Drop for SettingsOpeningGuard {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 impl SettingsController {
@@ -252,6 +262,11 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
         return;
     }
 
+    if controller.opening.replace(true) {
+        return;
+    }
+    let opening_guard = SettingsOpeningGuard(Rc::clone(&controller.opening));
+
     let is_dark = state.borrow().cfg.theme != ThemeId::Daylight;
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::centered(
@@ -277,6 +292,10 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
 
     let st_open = Rc::clone(state);
     let active_slot_init = Rc::clone(&controller.active);
+    let this_handle_cell: Rc<Cell<Option<AnyWindowHandle>>> = Rc::new(Cell::new(None));
+    let this_handle_close = Rc::clone(&this_handle_cell);
+    let closed_early = Rc::new(Cell::new(false));
+    let closed_early_close = Rc::clone(&closed_early);
     let meta_cell: Rc<RefCell<Option<(Option<isize>, Option<WindowIconGuard>, Entity<SettingsView>)>>> =
         Rc::new(RefCell::new(None));
     let meta_cell_inner = Rc::clone(&meta_cell);
@@ -290,9 +309,17 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
         });
 
         let active_close = Rc::clone(&active_slot_init);
-        window.on_window_should_close(cx, move |_window, _cx| {
-            // Release icon guard & window reference so idle overhead returns to 0%.
-            let _ = active_close.borrow_mut().take();
+        let st_close = Rc::clone(&st_open);
+        window.on_window_should_close(cx, move |_window, cx| {
+            closed_early_close.set(true);
+            // Flush any pending debounced slider save and release window state (0% idle).
+            flush_pending_config_save(&st_close, cx);
+            let mut slot = active_close.borrow_mut();
+            if let Some(this_handle) = this_handle_close.get()
+                && slot.as_ref().is_some_and(|open| open.window == this_handle)
+            {
+                let _ = slot.take();
+            }
             true
         });
 
@@ -303,9 +330,13 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
 
     let active_slot_async = Rc::clone(&controller.active);
     cx.spawn(async move |cx: &mut AsyncApp| {
+        let _opening = opening_guard;
         let Ok(handle) = open_task.await else {
             return;
         };
+        if closed_early.get() {
+            return;
+        }
         let any_handle: AnyWindowHandle = handle.into();
         let meta = meta_cell.borrow_mut().take();
         let Some((hwnd, icon_guard, view)) = meta else {
@@ -314,6 +345,7 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
             });
             return;
         };
+        this_handle_cell.set(Some(any_handle));
         *active_slot_async.borrow_mut() = Some(OpenSettingsState {
             window: any_handle,
             view,
@@ -333,6 +365,7 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
 
 /// Cleanly closes and destroys the Settings window if open.
 pub fn close_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    flush_pending_config_save(state, cx);
     let controller = state.borrow().settings.clone();
     let open_opt = controller.active.borrow_mut().take();
     if let Some(open) = open_opt {
@@ -374,6 +407,26 @@ pub fn notify_settings(state: &Rc<RefCell<AppState>>, cx: &mut App) {
         set_window_immersive_dark_mode(hwnd, is_dark);
     }
     cx.notify(entity_id);
+}
+
+/// Applies the result of a background Start Menu shortcut install/remove to the open Settings window.
+pub fn apply_shortcut_result(
+    state: &Rc<RefCell<AppState>>,
+    res: ShortcutTaskResult,
+    cx: &mut App,
+) {
+    let view_opt = {
+        let controller = state.borrow().settings.clone();
+        let slot = controller.active.borrow();
+        slot.as_ref().map(|s| s.view.clone())
+    };
+    if let Some(view) = view_opt {
+        view.update(cx, |this, cx| {
+            this.shortcut_installed_cached = res.installed;
+            this.shortcut_status_note = Some((res.message, res.is_error));
+            cx.notify();
+        });
+    }
 }
 
 /// Refreshes all text inputs inside the open Settings window after a full config replacement
@@ -849,23 +902,9 @@ impl SettingsView {
     }
 
     fn toggle_start_menu_shortcut(&mut self, cx: &mut Context<Self>) {
-        let installed = is_start_menu_shortcut_installed();
-        let res = if installed {
-            remove_start_menu_shortcut().map(|_| (false, "Start Menu shortcut removed.".to_string()))
-        } else {
-            install_start_menu_shortcut()
-                .map(|p| (true, format!("Installed at {}", p.display())))
-        };
-        match res {
-            Ok((now_installed, msg)) => {
-                self.shortcut_installed_cached = now_installed;
-                self.shortcut_status_note = Some((msg, false));
-            }
-            Err(err) => {
-                self.shortcut_status_note = Some((format!("Shortcut error: {err:#}"), true));
-            }
+        if self.state.borrow().spawn_toggle_start_menu_shortcut() {
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn reload_layout(&self, cx: &mut Context<Self>) {
@@ -874,9 +913,13 @@ impl SettingsView {
             let st = self.state.borrow();
             st.probe.request_refresh();
         }
-        self.state.borrow_mut().apply_layout();
+        let uncovered = self.state.borrow_mut().apply_layout();
         sync_all_viewports(&self.state, cx);
-        notify_all_cards(&self.state, cx);
+        if uncovered {
+            refresh_cards_after_uncover(&self.state, cx);
+        } else {
+            notify_all_cards(&self.state, cx);
+        }
     }
 
     fn refresh_section_inputs(&mut self, sec: SettingsSection, cx: &mut Context<Self>) {
@@ -963,18 +1006,7 @@ impl SettingsView {
     }
 
     fn cycle_ping_host(&self, cx: &mut Context<Self>) {
-        mutate_config(&self.state, cx, |c| {
-            let custom = c.net_ping_custom_host.trim().to_string();
-            let active = c.effective_ping_host().to_string();
-            if active == "1.1.1.1" {
-                c.net_ping_host = "8.8.8.8".to_string();
-                c.net_ping_custom_host.clear();
-            } else if active == "8.8.8.8" && !custom.is_empty() {
-                c.net_ping_host = custom;
-            } else {
-                c.net_ping_host = "1.1.1.1".to_string();
-            }
-        });
+        mutate_config(&self.state, cx, |c| c.cycle_ping_host());
     }
 
     // -----------------------------------------------------------------------
@@ -1184,9 +1216,11 @@ impl SettingsView {
 
         let st_op = Rc::clone(&self.state);
         let st_op_set = Rc::clone(&self.state);
+        let st_op_rel = Rc::clone(&self.state);
         let st_op_dec = Rc::clone(&self.state);
         let st_op_inc = Rc::clone(&self.state);
         let st_rad_set = Rc::clone(&self.state);
+        let st_rad_rel = Rc::clone(&self.state);
         let st_rad_dec = Rc::clone(&self.state);
         let st_rad_inc = Rc::clone(&self.state);
         let st_sc = Rc::clone(&self.state);
@@ -1252,10 +1286,12 @@ impl SettingsView {
                 let pct = (f32::from(MIN_CARD_OPACITY_PCT)
                     + norm * f32::from(MAX_CARD_OPACITY_PCT - MIN_CARD_OPACITY_PCT))
                 .round() as u8;
-                mutate_config(&st_op_set, cx, |c| {
-                    c.card_opacity_override = Some(pct.clamp(MIN_CARD_OPACITY_PCT, MAX_CARD_OPACITY_PCT));
+                mutate_config_deferred_save(&st_op_set, cx, |c| {
+                    c.card_opacity_override =
+                        Some(pct.clamp(MIN_CARD_OPACITY_PCT, MAX_CARD_OPACITY_PCT));
                 });
             },
+            move |cx| flush_pending_config_save(&st_op_rel, cx),
             move |cx| {
                 mutate_config(&st_op_dec, cx, |c| {
                     let cur = c.effective_card_opacity_pct();
@@ -1284,10 +1320,11 @@ impl SettingsView {
             pal,
             move |norm, cx| {
                 let r = (norm * f32::from(MAX_CARD_CORNER_RADIUS)).round() as u8;
-                mutate_config(&st_rad_set, cx, |c| {
+                mutate_config_deferred_save(&st_rad_set, cx, |c| {
                     c.card_corner_radius = r.min(MAX_CARD_CORNER_RADIUS);
                 });
             },
+            move |cx| flush_pending_config_save(&st_rad_rel, cx),
             move |cx| {
                 mutate_config(&st_rad_dec, cx, |c| {
                     c.card_corner_radius = c.card_corner_radius.saturating_sub(1);
@@ -2811,6 +2848,7 @@ impl SettingsView {
             on_battery,
             effective_poll_ms,
             dialog_open,
+            shortcut_busy,
             backup_status,
         ) = {
             let st = self.state.borrow();
@@ -2823,6 +2861,7 @@ impl SettingsView {
                 on_batt,
                 st.cfg.effective_telemetry_poll_ms(on_batt),
                 st.config_dialog_open.load(Ordering::Acquire),
+                st.shortcut_busy.load(Ordering::Acquire),
                 st.config_backup_status.clone(),
             )
         };
@@ -2890,10 +2929,29 @@ impl SettingsView {
         } else {
             "Not installed"
         };
-        let shortcut_btn_label = if self.shortcut_installed_cached {
+        let shortcut_btn_label = if shortcut_busy {
+            "Updating\u{2026}"
+        } else if self.shortcut_installed_cached {
             "Remove Shortcut"
         } else {
             "Install Shortcut"
+        };
+        let shortcut_control = if shortcut_busy {
+            action_button_disabled(
+                "settings-start-menu-shortcut",
+                shortcut_btn_label,
+                true,
+                pal,
+                |_, _, _| {},
+            )
+        } else {
+            action_button(
+                "settings-start-menu-shortcut",
+                shortcut_btn_label,
+                !self.shortcut_installed_cached,
+                pal,
+                cx.listener(|this, _, _, cx| this.toggle_start_menu_shortcut(cx)),
+            )
         };
 
         let weak_auto = cx.entity().downgrade();
@@ -2920,13 +2978,7 @@ impl SettingsView {
                 pal,
                 &format!("Start Menu Shortcut ({shortcut_badge})"),
                 &self.shortcut_path_display,
-                action_button(
-                    "settings-start-menu-shortcut",
-                    shortcut_btn_label,
-                    !self.shortcut_installed_cached,
-                    pal,
-                    cx.listener(|this, _, _, cx| this.toggle_start_menu_shortcut(cx)),
-                ),
+                shortcut_control,
             ));
         if let Some((ref msg, is_err)) = self.shortcut_status_note {
             integration_card = integration_card.child(
@@ -3057,7 +3109,7 @@ impl SettingsView {
                     false,
                     pal,
                     move |_, _, _| {
-                        st_open_cfg.borrow().open_config_file();
+                        st_open_cfg.borrow_mut().open_config_file();
                     },
                 ),
             ))
@@ -3379,6 +3431,12 @@ impl Render for SettingsView {
             .flex()
             .flex_row()
             .overflow_hidden()
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    flush_pending_config_save(&this.state, cx);
+                }),
+            )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                 if ev.keystroke.key.eq_ignore_ascii_case("escape") {
                     if this.reset_confirm_pending {
@@ -3758,6 +3816,7 @@ fn slider_control(
     track_bounds: Rc<Cell<(f32, f32)>>,
     pal: SettingsPalette,
     on_set: impl Fn(f32, &mut App) + 'static,
+    on_release: impl Fn(&mut App) + 'static,
     on_dec: impl Fn(&mut App) + 'static,
     on_inc: impl Fn(&mut App) + 'static,
 ) -> gpui::Div {
@@ -3836,6 +3895,9 @@ fn slider_control(
                         let t = ((x - ox) / w).clamp(0.0, 1.0);
                         on_set_drag(t, cx);
                     }
+                })
+                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                    on_release(cx);
                 })
                 .child(
                     canvas(

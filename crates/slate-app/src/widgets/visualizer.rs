@@ -17,7 +17,10 @@ use slate_core::{
     resample_spectrum,
 };
 
-use crate::state::{AppState, dismiss_menu, notify_card, open_suite_menu, sync_all_viewports};
+use crate::state::{
+    AppState, dismiss_menu, notify_card, open_suite_menu, refresh_cards_after_uncover,
+    sync_all_viewports,
+};
 use crate::theme::{card_container, to_hsla, with_alpha};
 
 pub struct VisualizerCardView {
@@ -47,6 +50,24 @@ impl VisualizerCardView {
         }
     }
 
+    /// Clears peaks, cached bar levels, and `vis_caps_active` whenever Visualizer becomes
+    /// hidden or suspended (including fullscreen hide).
+    pub fn reset_hidden_state(&mut self) {
+        self.peaks.reset();
+        self.levels.fill(0.0);
+        self.levels_valid = false;
+        self.last_update = None;
+        self.decay_running = false;
+        self.state.borrow_mut().vis_caps_active = false;
+    }
+
+    /// Clears floating peak caps when switching away from `VisualizerStyle::PeakCaps`.
+    pub fn reset_peaks(&mut self) {
+        self.peaks.reset();
+        self.decay_running = false;
+        self.state.borrow_mut().vis_caps_active = false;
+    }
+
     pub fn on_visualizer_snapshot(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         let dt = self
@@ -55,9 +76,25 @@ impl VisualizerCardView {
             .unwrap_or(0.04);
         self.last_update = Some(now);
 
-        let (style, bar_count, sensitivity, decay, vis_mode, bands, on_battery, saver, auto_hide) = {
+        let (
+            prev_caps_active,
+            show_vis,
+            vis_hidden,
+            style,
+            bar_count,
+            sensitivity,
+            decay,
+            vis_mode,
+            bands,
+            on_battery,
+            saver,
+            auto_hide,
+        ) = {
             let st = self.state.borrow();
             (
+                st.vis_caps_active,
+                st.cfg.show_visualizer,
+                st.visualizer_hidden,
                 st.cfg.visualizer_style,
                 st.cfg.visualizer_bar_count,
                 st.cfg.visualizer_sensitivity,
@@ -70,6 +107,25 @@ impl VisualizerCardView {
             )
         };
 
+        if !show_vis || vis_hidden || vis_mode == VisualizerMode::Suspended {
+            self.reset_hidden_state();
+            if prev_caps_active && auto_hide {
+                let st = Rc::clone(&self.state);
+                cx.defer(move |cx| {
+                    let uncovered = st.borrow_mut().apply_layout();
+                    sync_all_viewports(&st, cx);
+                    if uncovered {
+                        refresh_cards_after_uncover(&st, cx);
+                    } else {
+                        notify_card(&st, CardId::Apps, cx);
+                        notify_card(&st, CardId::Visualizer, cx);
+                    }
+                });
+            }
+            cx.notify();
+            return;
+        }
+
         let count = resample_spectrum(&bands, &mut self.levels, bar_count, sensitivity);
         self.levels_count = count;
         self.cached_bar_count = bar_count;
@@ -81,10 +137,6 @@ impl VisualizerCardView {
             if capturing {
                 let active = self.peaks.update(&self.levels, count, dt, decay);
                 self.state.borrow_mut().vis_caps_active = active;
-            } else if vis_mode == VisualizerMode::Suspended {
-                self.peaks.reset();
-                self.levels.fill(0.0);
-                self.state.borrow_mut().vis_caps_active = false;
             } else {
                 // Entering Idle while peak caps may still be elevated: decay cleanly to 0, then stop (0 FPS).
                 let active = self.peaks.decay_only(count, dt, decay);
@@ -101,9 +153,19 @@ impl VisualizerCardView {
                             let step_dt = last.elapsed().as_secs_f32().clamp(0.01, 0.25);
                             last = Instant::now();
                             let keep = this.update(cx, |view, cx| {
-                                let (st_style, st_count, st_decay, st_mode, st_show, st_hide, st_auto) = {
+                                let (
+                                    prev_caps,
+                                    st_style,
+                                    st_count,
+                                    st_decay,
+                                    st_mode,
+                                    st_show,
+                                    st_hide,
+                                    st_auto,
+                                ) = {
                                     let st = view.state.borrow();
                                     (
+                                        st.vis_caps_active,
                                         st.cfg.visualizer_style,
                                         st.cfg.visualizer_bar_count,
                                         st.cfg.visualizer_decay,
@@ -113,10 +175,29 @@ impl VisualizerCardView {
                                         st.cfg.visualizer_auto_hide,
                                     )
                                 };
-                                if !st_show || st_hide || st_style != VisualizerStyle::PeakCaps {
-                                    view.peaks.reset();
-                                    view.decay_running = false;
-                                    view.state.borrow_mut().vis_caps_active = false;
+                                if !st_show
+                                    || st_hide
+                                    || st_mode == VisualizerMode::Suspended
+                                    || st_style != VisualizerStyle::PeakCaps
+                                {
+                                    if !st_show || st_hide || st_mode == VisualizerMode::Suspended {
+                                        view.reset_hidden_state();
+                                    } else {
+                                        view.reset_peaks();
+                                    }
+                                    if prev_caps && st_auto {
+                                        let st = Rc::clone(&view.state);
+                                        cx.defer(move |cx| {
+                                            let uncovered = st.borrow_mut().apply_layout();
+                                            sync_all_viewports(&st, cx);
+                                            if uncovered {
+                                                refresh_cards_after_uncover(&st, cx);
+                                            } else {
+                                                notify_card(&st, CardId::Apps, cx);
+                                                notify_card(&st, CardId::Visualizer, cx);
+                                            }
+                                        });
+                                    }
                                     return false;
                                 }
                                 if st_mode.captures_loopback() {
@@ -127,13 +208,17 @@ impl VisualizerCardView {
                                 view.state.borrow_mut().vis_caps_active = still;
                                 if !still {
                                     view.decay_running = false;
-                                    if st_auto {
+                                    if prev_caps && st_auto {
                                         let st = Rc::clone(&view.state);
                                         cx.defer(move |cx| {
-                                            st.borrow_mut().apply_layout();
+                                            let uncovered = st.borrow_mut().apply_layout();
                                             sync_all_viewports(&st, cx);
-                                            notify_card(&st, CardId::Apps, cx);
-                                            notify_card(&st, CardId::Visualizer, cx);
+                                            if uncovered {
+                                                refresh_cards_after_uncover(&st, cx);
+                                            } else {
+                                                notify_card(&st, CardId::Apps, cx);
+                                                notify_card(&st, CardId::Visualizer, cx);
+                                            }
                                         });
                                     }
                                 }
@@ -147,13 +232,6 @@ impl VisualizerCardView {
                         }
                     })
                     .detach();
-                } else if !active && auto_hide {
-                    let st = Rc::clone(&self.state);
-                    cx.defer(move |cx| {
-                        st.borrow_mut().apply_layout();
-                        sync_all_viewports(&st, cx);
-                        notify_card(&st, CardId::Apps, cx);
-                    });
                 }
             }
         } else {
@@ -162,6 +240,21 @@ impl VisualizerCardView {
             if !capturing {
                 self.levels.fill(0.0);
             }
+        }
+
+        let next_caps_active = self.state.borrow().vis_caps_active;
+        if prev_caps_active && !next_caps_active && auto_hide {
+            let st = Rc::clone(&self.state);
+            cx.defer(move |cx| {
+                let uncovered = st.borrow_mut().apply_layout();
+                sync_all_viewports(&st, cx);
+                if uncovered {
+                    refresh_cards_after_uncover(&st, cx);
+                } else {
+                    notify_card(&st, CardId::Apps, cx);
+                    notify_card(&st, CardId::Visualizer, cx);
+                }
+            });
         }
 
         cx.notify();

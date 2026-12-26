@@ -583,10 +583,12 @@ pub fn is_eligible_app_url_target(url: &str) -> bool {
 
 /// Returns `true` if `app_id` matches a UWP `PackageFamilyName!AppId` or `shell:AppsFolder\` URI.
 pub fn is_uwp_appsfolder_target(target: &str) -> bool {
+    const PREFIX: &str = "shell:AppsFolder\\";
     let trimmed = target.trim();
-    if trimmed.len() >= 17
-        && trimmed[..17].eq_ignore_ascii_case("shell:AppsFolder\\")
-        && trimmed.len() > 17
+    if trimmed.len() > PREFIX.len()
+        && trimmed
+            .get(..PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(PREFIX))
     {
         return true;
     }
@@ -1404,5 +1406,15 @@ mod tests {
         assert_eq!(everything.category, AppCategory::System);
         assert_eq!(entries[0].id, "App01");
         assert_eq!(entries[2].id, "App03");
+    }
+
+    #[test]
+    fn is_uwp_appsfolder_target_handles_non_ascii_utf8_boundaries() {
+        // Multi-byte UTF-8 sequences crossing byte index 17 must never panic.
+        assert!(!is_uwp_appsfolder_target("中文应用路径测试没有叹号"));
+        assert!(!is_uwp_appsfolder_target("🚀🎉✨🔥💻📦🎮"));
+        assert!(!is_uwp_appsfolder_target("shell:AppsFolder\\"));
+        assert!(is_uwp_appsfolder_target("SHELL:appsfolder\\App中文"));
+        assert!(is_uwp_appsfolder_target("Microsoft.WindowsStore_8wekyb3d8bbwe!App"));
     }
 }

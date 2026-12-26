@@ -5,13 +5,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
-use gpui::{AnyWindowHandle, App, Entity};
+use gpui::{AnyWindowHandle, App, AsyncApp, Entity};
 use slate_core::{
     APP_MAX_FAVORITES, AppCatalog, AppCategory, AppPrefEntry, AudioEndpointState, BatterySnapshot,
     CardId, CardVisibility, CardVisibilityMask, Config, CpuSnapshot, DiskIoSnapshot,
@@ -19,25 +19,29 @@ use slate_core::{
     GpuSnapshot, HistoryRing, LayoutInput, LayoutPlan, MEDIA_COMPACT_IDLE_H, ManualAppEntry,
     ManualGameEntry, MediaCommand, MediaSnapshot, MonitorInfo, NetworkSnapshot, NotesStore,
     PagefileSnapshot, PixelRect, PlaybackState, RamSnapshot, ThemeId, UsageResetKind, UsageScope,
-    UsageSnapshot, categorize_game_by_title, clamp_favorite_limit, enforce_app_favorite_cap,
-    format_game_override_rule, is_target_monitor_fullscreen_covered, load_manual_apps,
-    load_manual_games, monitor_dpi_scale, ordered_app_favorites, push_recent_game,
-    remove_manual_app as remove_manual_entry, remove_manual_game as remove_manual_game_entry,
-    resolve_monitor_layout, save_app_catalog, save_apps_preferences, save_game_catalog,
-    save_game_favorites, save_game_preferences, save_manual_apps, save_manual_games,
-    save_recent_games, upsert_manual_app, upsert_manual_game, write_bytes_atomic,
+    UsageSnapshot, VisualizerMode, VisualizerStyle, categorize_game_by_title, clamp_favorite_limit,
+    enforce_app_favorite_cap, format_game_override_rule, is_target_monitor_fullscreen_covered,
+    load_manual_apps, load_manual_games, monitor_dpi_scale, ordered_app_favorites,
+    push_recent_game, remove_manual_app as remove_manual_entry,
+    remove_manual_game as remove_manual_game_entry, resolve_monitor_layout, save_app_catalog,
+    save_apps_preferences, save_game_catalog, save_game_favorites, save_game_preferences,
+    save_manual_apps, save_manual_games, save_recent_games, upsert_manual_app, upsert_manual_game,
+    write_bytes_atomic,
 };
 use slate_win32::{
     AppScanOptions, AppScanReport, AudioController, DesktopWidgetPin, DisplayProbe,
     GameScanOptions, GameScanReport, MediaEngine, SystemTray, VisualizerEngine,
     VisualizerSnapshot, apply_desktop_tidy, apply_dns_command, default_desktop_dir,
-    launch_app_or_uri, pick_app_target, pick_config_export_json, pick_config_import_json,
-    pick_game_target_exe, pick_manual_game_target, read_legacy_scan_settings, scan_apps,
+    install_start_menu_shortcut, is_start_menu_shortcut_installed, launch_app_or_uri,
+    pick_app_target, pick_config_export_json, pick_config_import_json, pick_game_target_exe,
+    pick_manual_game_target, read_legacy_scan_settings, remove_start_menu_shortcut, scan_apps,
     scan_games,
 };
 
 use crate::menu::{ContextMenuController, MenuItem, suite_menu_prefix};
-use crate::settings::{SettingsController, notify_settings, open_settings_window};
+use crate::settings::{
+    SettingsController, notify_settings, open_settings_window, refresh_all_settings_inputs,
+};
 use crate::theme::ThemeColors;
 use crate::widgets::{
     AppsCardView, BatteryCardView, DisksCardView, GamesCardView, NetworkCardView, NotesCardView,
@@ -61,17 +65,114 @@ pub enum ConfigDialogKind {
     Import,
 }
 
-/// Result delivered through `slate-event-bridge` when a native JSON file dialog finishes.
-pub struct ConfigDialogResult {
-    pub kind: ConfigDialogKind,
-    pub path: Result<Option<PathBuf>, String>,
+/// Completed outcome of an off-thread JSON config export or import dialog and file I/O.
+pub enum ConfigDialogOutcome {
+    Cancelled,
+    Exported(PathBuf),
+    Imported { path: PathBuf, config: Box<Config> },
 }
 
-struct DialogOpenGuard(Arc<AtomicBool>);
+/// Result delivered through `slate-event-bridge` when a native JSON file dialog and its
+/// associated disk I/O finish on a background thread.
+pub struct ConfigDialogResult {
+    pub kind: ConfigDialogKind,
+    pub outcome: Result<ConfigDialogOutcome, String>,
+}
 
-impl Drop for DialogOpenGuard {
+/// Result delivered when a Game Hub native file picker finishes on a background STA thread.
+pub enum GamePickResult {
+    Manual(Result<Option<PathBuf>, String>),
+    OverrideTarget {
+        game: Box<GameRecord>,
+        result: Result<Option<PathBuf>, String>,
+    },
+}
+
+/// Result delivered when background Start Menu `.lnk` creation/removal completes.
+pub struct ShortcutTaskResult {
+    pub installed: bool,
+    pub message: String,
+    pub is_error: bool,
+}
+
+const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+struct DialogOpenGuard<F: FnOnce()> {
+    flag: Arc<AtomicBool>,
+    on_abort: Option<F>,
+}
+
+impl<F: FnOnce()> DialogOpenGuard<F> {
+    fn new(flag: Arc<AtomicBool>, on_abort: F) -> Self {
+        Self {
+            flag,
+            on_abort: Some(on_abort),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.on_abort = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for DialogOpenGuard<F> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.flag.store(false, Ordering::Release);
+        if let Some(on_abort) = self.on_abort.take() {
+            on_abort();
+        }
+    }
+}
+
+struct AppsScanGuard {
+    tx: Option<Sender<AppScanReport>>,
+    shortcut_folder: PathBuf,
+    icon_cache_dir: PathBuf,
+}
+
+impl Drop for AppsScanGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(AppScanReport {
+                apps: Vec::new(),
+                shortcut_folder: std::mem::take(&mut self.shortcut_folder),
+                favorite_keys: Vec::new(),
+                counts_by_category: BTreeMap::new(),
+                imported_count: 0,
+                rolled_back: false,
+                icon_hits: 0,
+                icon_fallbacks: 0,
+                icon_cache_dir: std::mem::take(&mut self.icon_cache_dir),
+                warnings: vec!["Apps scan worker terminated unexpectedly".to_string()],
+                elapsed_ms: 0,
+            });
+        }
+    }
+}
+
+struct GamesScanGuard {
+    tx: Option<Sender<GameScanReport>>,
+    icon_cache_dir: PathBuf,
+}
+
+impl Drop for GamesScanGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(GameScanReport {
+                games: Vec::new(),
+                platforms: Vec::new(),
+                favorites: Vec::new(),
+                recents: Vec::new(),
+                counts_by_source: BTreeMap::new(),
+                counts_by_category: BTreeMap::new(),
+                overrides_applied: 0,
+                icon_hits: 0,
+                icon_fallbacks: 0,
+                icon_cache_dir: std::mem::take(&mut self.icon_cache_dir),
+                warnings: vec!["Games scan worker terminated unexpectedly".to_string()],
+                elapsed_ms: 0,
+            });
+        }
     }
 }
 
@@ -203,10 +304,16 @@ pub struct AppState {
     pub last_wan_v6_at: String,
     pub last_manual_refresh: Option<Instant>,
     pub dns_status_note: Option<String>,
+    pub dns_applying: Arc<AtomicBool>,
+    pub shortcut_busy: Arc<AtomicBool>,
     pub config_backup_status: Option<(String, bool)>,
     pub config_dialog_open: Arc<AtomicBool>,
     pub app_dialog_open: Arc<AtomicBool>,
     pub game_dialog_open: Arc<AtomicBool>,
+    pub config_save_gen: Arc<AtomicU64>,
+    pub config_written_gen: Arc<AtomicU64>,
+    pub config_save_pending: bool,
+    pub config_save_lock: Arc<Mutex<()>>,
     pub telemetry_poll_ms_atomic: Arc<AtomicU32>,
     pub slow_poll_on_battery_atomic: Arc<AtomicBool>,
     pub visibility_mask: Arc<AtomicU32>,
@@ -218,8 +325,10 @@ pub struct AppState {
     pub notes_store: NotesStore,
     pub apps_catalog: AppCatalog,
     pub apps_scanning: bool,
+    pub apps_rescan_pending: bool,
     pub games_catalog: GameCatalog,
     pub games_scanning: bool,
+    pub games_rescan_pending: bool,
 
     // History rings & decaying auto-peaks
     pub cpu_history: HistoryRing,
@@ -236,9 +345,10 @@ pub struct AppState {
     pub settings: SettingsController,
     pub worker_tx: Sender<WorkerCommand>,
     pub dns_feedback_tx: Sender<String>,
+    pub shortcut_tx: Sender<ShortcutTaskResult>,
     pub config_dialog_tx: Sender<ConfigDialogResult>,
     pub app_pick_tx: Sender<Result<Option<PathBuf>, String>>,
-    pub game_pick_tx: Sender<Result<Option<PathBuf>, String>>,
+    pub game_pick_tx: Sender<GamePickResult>,
     pub apps_scan_tx: Sender<AppScanReport>,
     pub games_scan_tx: Sender<GameScanReport>,
     pub tray: Rc<SystemTray>,
@@ -374,13 +484,14 @@ impl AppState {
     }
 
     /// Synchronizes the shared `AtomicU32` visibility bitmask with `self.cfg`, waking
-    /// `media_worker` immediately if `show_now_playing` or `media_cover_accent` flipped on.
-    pub fn sync_visibility_mask(&self) {
+    /// `media_worker` immediately if `show_now_playing` or `media_cover_accent` flipped on
+    /// relative to either the previous shared bitmask or `prev_media_active`.
+    pub fn sync_visibility_mask(&self, prev_media_active: bool) {
         let next = CardVisibilityMask::from_config(&self.cfg);
         let prev = CardVisibilityMask::from_bits(
             self.visibility_mask.swap(next.bits(), Ordering::AcqRel),
         );
-        if !prev.media_worker_active() && next.media_worker_active() {
+        if (!prev.media_worker_active() || !prev_media_active) && next.media_worker_active() {
             self.media_engine.wake();
         }
     }
@@ -495,6 +606,9 @@ impl AppState {
         }
 
         self.visualizer_hidden = next.visualizer_hidden;
+        if self.visualizer_hidden || !self.cfg.show_visualizer {
+            self.vis_caps_active = false;
+        }
         self.hud_covered_by_fullscreen = next.hud_covered;
         self.target_dpi_scale = next.dpi_scale;
         self.layout_plan = next.plan.clone();
@@ -512,23 +626,94 @@ impl AppState {
     }
 
     /// Recomputes `layout_plan` and unconditionally applies bounds + visibility to all 9 card HWNDs.
-    pub fn apply_layout(&mut self) {
-        let _ = self.apply_layout_internal(true);
+    /// Returns `true` if the HUD transitioned from fullscreen-covered to uncovered.
+    #[must_use]
+    pub fn apply_layout(&mut self) -> bool {
+        self.apply_layout_internal(true).1
     }
 
     /// Recomputes layout and applies only if target monitor, scale, visibility, card positions,
     /// `visualizer_hidden`, or `hud_covered_by_fullscreen` actually changed.
     /// Returns `(changed, uncovered_from_fullscreen)`.
+    #[must_use]
     pub fn apply_layout_if_changed(&mut self) -> (bool, bool) {
         self.apply_layout_internal(false)
     }
 
-    pub fn save_config(&self) {
-        if let Err(err) = self.cfg.save_atomic(&self.cfg_path) {
-            eprintln!(
-                "[config] failed to save {}: {err:#}",
-                self.cfg_path.display()
-            );
+    fn save_config_locked(
+        cfg: &Config,
+        cfg_path: &Path,
+        lock: &Mutex<()>,
+        latest_gen: &AtomicU64,
+        written_gen: &AtomicU64,
+        target_gen: u64,
+    ) {
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if latest_gen.load(Ordering::Acquire) != target_gen {
+            return;
+        }
+        match cfg.save_atomic(cfg_path) {
+            Ok(()) => {
+                written_gen.store(target_gen, Ordering::Release);
+            }
+            Err(err) => {
+                eprintln!("[config] failed to save {}: {err:#}", cfg_path.display());
+            }
+        }
+    }
+
+    /// Persists `self.cfg` off-thread on GPUI's background executor, serialized under
+    /// `config_save_lock` so `sync_all()` never blocks the UI thread and stale snapshots
+    /// never overwrite newer changes.
+    pub fn spawn_save_config_async(&mut self, cx: &App) {
+        self.config_save_pending = false;
+        let target_gen = self.config_save_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let cfg = self.cfg.clone();
+        let cfg_path = self.cfg_path.clone();
+        let lock = Arc::clone(&self.config_save_lock);
+        let latest_gen = Arc::clone(&self.config_save_gen);
+        let written_gen = Arc::clone(&self.config_written_gen);
+        cx.background_executor()
+            .spawn(async move {
+                Self::save_config_locked(
+                    &cfg,
+                    &cfg_path,
+                    &lock,
+                    &latest_gen,
+                    &written_gen,
+                    target_gen,
+                );
+            })
+            .detach();
+    }
+
+    /// Waits for any in-flight background save and synchronously flushes `self.cfg` when pending,
+    /// unwritten, or (if `create_if_missing`) when `config.toml` does not yet exist on disk.
+    pub fn flush_config_save_sync(&mut self, create_if_missing: bool) {
+        let _guard = self
+            .config_save_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let current_gen = self.config_save_gen.load(Ordering::Acquire);
+        let already_written = self.config_written_gen.load(Ordering::Acquire) == current_gen;
+        if !self.config_save_pending
+            && already_written
+            && (!create_if_missing || self.cfg_path.exists())
+        {
+            return;
+        }
+        let next_gen = self.config_save_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.config_save_pending = false;
+        match self.cfg.save_atomic(&self.cfg_path) {
+            Ok(()) => {
+                self.config_written_gen.store(next_gen, Ordering::Release);
+            }
+            Err(err) => {
+                eprintln!(
+                    "[config] failed to save {}: {err:#}",
+                    self.cfg_path.display()
+                );
+            }
         }
     }
 
@@ -562,18 +747,36 @@ impl AppState {
             self.dns_status_note = Some("No active adapter".to_string());
             return;
         }
+        if self
+            .dns_applying
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.dns_status_note = Some("DNS update already in progress...".to_string());
+            return;
+        }
         let mode = mode.to_string();
         let primary = primary.map(str::to_string);
         let secondary = secondary.map(str::to_string);
         let name = name.to_string();
+        let flag = Arc::clone(&self.dns_applying);
         let feedback_tx = self.dns_feedback_tx.clone();
+        let feedback_abort = self.dns_feedback_tx.clone();
         let worker_tx = self.worker_tx.clone();
 
         self.dns_status_note = Some(format!("Applying {name}..."));
-        let _ = thread::Builder::new()
+        if let Err(err) = thread::Builder::new()
             .name("slate-dns-uac".to_string())
             .spawn(move || {
-                match apply_dns_command(&adapter, &mode, primary.as_deref(), secondary.as_deref()) {
+                let mut guard = DialogOpenGuard::new(flag, move || {
+                    let _ = feedback_abort
+                        .try_send("DNS update worker terminated unexpectedly".to_string());
+                });
+                let res =
+                    apply_dns_command(&adapter, &mode, primary.as_deref(), secondary.as_deref());
+                guard.disarm();
+                drop(guard);
+                match res {
                     Ok(()) => {
                         let _ = feedback_tx.try_send(format!("DNS set to {name}"));
                         let _ = worker_tx.try_send(WorkerCommand::RefreshWan);
@@ -582,7 +785,79 @@ impl AppState {
                         let _ = feedback_tx.try_send(err.to_string());
                     }
                 }
-            });
+            })
+        {
+            self.dns_applying.store(false, Ordering::Release);
+            self.dns_status_note = Some(format!("Failed to start DNS update: {err}"));
+        }
+    }
+
+    /// Installs or removes the Start Menu `.lnk` shortcut off the GPUI UI thread on a dedicated
+    /// STA COM thread, reporting status back over `slate-event-bridge`.
+    pub fn spawn_toggle_start_menu_shortcut(&self) -> bool {
+        if self
+            .shortcut_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let flag = Arc::clone(&self.shortcut_busy);
+        let tx = self.shortcut_tx.clone();
+        let tx_abort = self.shortcut_tx.clone();
+        match thread::Builder::new()
+            .name("slate-shortcut".to_string())
+            .spawn(move || {
+                let mut guard = DialogOpenGuard::new(flag, move || {
+                    let _ = tx_abort.try_send(ShortcutTaskResult {
+                        installed: is_start_menu_shortcut_installed(),
+                        message: "Shortcut worker terminated unexpectedly".to_string(),
+                        is_error: true,
+                    });
+                });
+                let result = if is_start_menu_shortcut_installed() {
+                    match remove_start_menu_shortcut() {
+                        Ok(_) => ShortcutTaskResult {
+                            installed: false,
+                            message: "Start Menu shortcut removed.".to_string(),
+                            is_error: false,
+                        },
+                        Err(err) => ShortcutTaskResult {
+                            installed: is_start_menu_shortcut_installed(),
+                            message: format!("Shortcut error: {err:#}"),
+                            is_error: true,
+                        },
+                    }
+                } else {
+                    match install_start_menu_shortcut() {
+                        Ok(path) => ShortcutTaskResult {
+                            installed: true,
+                            message: format!("Installed at {}", path.display()),
+                            is_error: false,
+                        },
+                        Err(err) => ShortcutTaskResult {
+                            installed: is_start_menu_shortcut_installed(),
+                            message: format!("Shortcut error: {err:#}"),
+                            is_error: true,
+                        },
+                    }
+                };
+                guard.disarm();
+                drop(guard);
+                let _ = tx.try_send(result);
+            })
+        {
+            Ok(_) => true,
+            Err(err) => {
+                self.shortcut_busy.store(false, Ordering::Release);
+                let _ = self.shortcut_tx.try_send(ShortcutTaskResult {
+                    installed: is_start_menu_shortcut_installed(),
+                    message: format!("Failed to start shortcut worker: {err}"),
+                    is_error: true,
+                });
+                false
+            }
+        }
     }
 
     pub fn launch_music_app(&self) {
@@ -646,31 +921,48 @@ impl AppState {
             });
     }
 
-    pub fn open_config_file(&self) {
-        if !self.cfg_path.exists() {
-            self.save_config();
-        }
+    pub fn open_config_file(&mut self) {
+        self.flush_config_save_sync(true);
         let _ = launch_app_or_uri(&self.cfg_path.to_string_lossy(), None, None);
     }
 
-    /// Launches the native `IFileSaveDialog` JSON config export picker off-thread.
+    /// Launches the native `IFileSaveDialog` and writes the JSON backup off-thread.
     /// Returns `false` if another export/import dialog is already open.
     pub fn spawn_config_export_dialog(&self) -> bool {
-        self.spawn_config_dialog(ConfigDialogKind::Export, || {
-            pick_config_export_json("slatehud-config.json")
+        let cfg_snapshot = self.cfg.clone();
+        self.spawn_config_dialog(ConfigDialogKind::Export, move || {
+            match pick_config_export_json("slatehud-config.json") {
+                Ok(Some(path)) => cfg_snapshot
+                    .export_json_atomic(&path)
+                    .map(|()| ConfigDialogOutcome::Exported(path))
+                    .map_err(|err| format!("Export failed: {err:#}")),
+                Ok(None) => Ok(ConfigDialogOutcome::Cancelled),
+                Err(err) => Err(format!("Export dialog failed: {err:#}")),
+            }
         })
     }
 
-    /// Launches the native `IFileOpenDialog` JSON config import picker off-thread.
+    /// Launches the native `IFileOpenDialog` and reads/parses the JSON backup off-thread.
     /// Returns `false` if another export/import dialog is already open.
     pub fn spawn_config_import_dialog(&self) -> bool {
-        self.spawn_config_dialog(ConfigDialogKind::Import, pick_config_import_json)
+        self.spawn_config_dialog(ConfigDialogKind::Import, || {
+            match pick_config_import_json() {
+                Ok(Some(path)) => Config::import_json_file(&path)
+                    .map(|cfg| ConfigDialogOutcome::Imported {
+                        path,
+                        config: Box::new(cfg),
+                    })
+                    .map_err(|err| format!("Import failed: {err:#}")),
+                Ok(None) => Ok(ConfigDialogOutcome::Cancelled),
+                Err(err) => Err(format!("Import dialog failed: {err:#}")),
+            }
+        })
     }
 
     fn spawn_config_dialog(
         &self,
         kind: ConfigDialogKind,
-        run_dialog: impl FnOnce() -> anyhow::Result<Option<PathBuf>> + Send + 'static,
+        run_dialog: impl FnOnce() -> Result<ConfigDialogOutcome, String> + Send + 'static,
     ) -> bool {
         if self
             .config_dialog_open
@@ -679,22 +971,29 @@ impl AppState {
         {
             return false;
         }
-        let guard = DialogOpenGuard(Arc::clone(&self.config_dialog_open));
+        let flag = Arc::clone(&self.config_dialog_open);
         let tx = self.config_dialog_tx.clone();
-        let tx_err = self.config_dialog_tx.clone();
+        let tx_abort = self.config_dialog_tx.clone();
         let name = match kind {
             ConfigDialogKind::Export => "slate-config-export",
             ConfigDialogKind::Import => "slate-config-import",
         };
         if let Err(err) = thread::Builder::new().name(name.to_string()).spawn(move || {
-            let guard = guard;
-            let path = run_dialog().map_err(|e| format!("{e:#}"));
+            let mut guard = DialogOpenGuard::new(flag, move || {
+                let _ = tx_abort.try_send(ConfigDialogResult {
+                    kind,
+                    outcome: Err("Dialog worker terminated unexpectedly".to_string()),
+                });
+            });
+            let outcome = run_dialog();
+            guard.disarm();
             drop(guard);
-            let _ = tx.try_send(ConfigDialogResult { kind, path });
+            let _ = tx.try_send(ConfigDialogResult { kind, outcome });
         }) {
-            let _ = tx_err.try_send(ConfigDialogResult {
+            self.config_dialog_open.store(false, Ordering::Release);
+            let _ = self.config_dialog_tx.try_send(ConfigDialogResult {
                 kind,
-                path: Err(format!("Failed to start dialog thread: {err}")),
+                outcome: Err(format!("Failed to start dialog thread: {err}")),
             });
             return false;
         }
@@ -851,19 +1150,26 @@ impl AppState {
         {
             return false;
         }
-        let guard = DialogOpenGuard(Arc::clone(&self.app_dialog_open));
+        let flag = Arc::clone(&self.app_dialog_open);
         let tx = self.app_pick_tx.clone();
-        let tx_err = self.app_pick_tx.clone();
+        let tx_abort = self.app_pick_tx.clone();
         if let Err(err) = thread::Builder::new()
             .name("slate-pick-app".to_string())
             .spawn(move || {
-                let guard = guard;
+                let mut guard = DialogOpenGuard::new(flag, move || {
+                    let _ = tx_abort
+                        .try_send(Err("App picker worker terminated unexpectedly".to_string()));
+                });
                 let res = pick_app_target().map_err(|e| format!("{e:#}"));
+                guard.disarm();
                 drop(guard);
                 let _ = tx.try_send(res);
             })
         {
-            let _ = tx_err.try_send(Err(format!("Failed to start app picker thread: {err}")));
+            self.app_dialog_open.store(false, Ordering::Release);
+            let _ = self
+                .app_pick_tx
+                .try_send(Err(format!("Failed to start app picker thread: {err}")));
             return false;
         }
         true
@@ -896,9 +1202,11 @@ impl AppState {
 
     pub fn spawn_apps_scan(&mut self) {
         if self.apps_scanning {
+            self.apps_rescan_pending = true;
             return;
         }
         self.apps_scanning = true;
+        self.apps_rescan_pending = false;
 
         let prefs_path = self.apps_prefs_path();
         let manual_path = self.apps_manual_path();
@@ -969,9 +1277,14 @@ impl AppState {
         }
 
         let tx = self.apps_scan_tx.clone();
-        let _ = thread::Builder::new()
+        if let Err(err) = thread::Builder::new()
             .name("slate-apps-scan".to_string())
             .spawn(move || {
+                let mut guard = AppsScanGuard {
+                    tx: Some(tx),
+                    shortcut_folder: opts.apps_folder.clone().unwrap_or_default(),
+                    icon_cache_dir: opts.icon_cache_dir.clone(),
+                };
                 let report = scan_apps(&opts).unwrap_or_else(|err| {
                     eprintln!("[apps] scan failed: {err:#}");
                     AppScanReport {
@@ -988,8 +1301,14 @@ impl AppState {
                         elapsed_ms: 0,
                     }
                 });
-                let _ = tx.try_send(report);
-            });
+                if let Some(tx) = guard.tx.take() {
+                    let _ = tx.send(report);
+                }
+            })
+        {
+            self.apps_scanning = false;
+            eprintln!("[apps] failed to spawn scan thread: {err}");
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1137,7 +1456,7 @@ impl AppState {
     }
 
     /// Launches the native `IFileOpenDialog` manual game picker (`.exe`, `.lnk`, `.url`) off-thread.
-    /// Returns `false` if another manual game picker dialog is already open.
+    /// Returns `false` if another game picker dialog is already open.
     pub fn spawn_pick_manual_game(&self) -> bool {
         if self
             .game_dialog_open
@@ -1146,19 +1465,27 @@ impl AppState {
         {
             return false;
         }
-        let guard = DialogOpenGuard(Arc::clone(&self.game_dialog_open));
+        let flag = Arc::clone(&self.game_dialog_open);
         let tx = self.game_pick_tx.clone();
-        let tx_err = self.game_pick_tx.clone();
+        let tx_abort = self.game_pick_tx.clone();
         if let Err(err) = thread::Builder::new()
             .name("slate-pick-manual-game".to_string())
             .spawn(move || {
-                let guard = guard;
+                let mut guard = DialogOpenGuard::new(flag, move || {
+                    let _ = tx_abort.try_send(GamePickResult::Manual(Err(
+                        "Game picker worker terminated unexpectedly".to_string(),
+                    )));
+                });
                 let res = pick_manual_game_target().map_err(|e| format!("{e:#}"));
+                guard.disarm();
                 drop(guard);
-                let _ = tx.try_send(res);
+                let _ = tx.try_send(GamePickResult::Manual(res));
             })
         {
-            let _ = tx_err.try_send(Err(format!("Failed to start game picker thread: {err}")));
+            self.game_dialog_open.store(false, Ordering::Release);
+            let _ = self.game_pick_tx.try_send(GamePickResult::Manual(Err(format!(
+                "Failed to start game picker thread: {err}"
+            ))));
             return false;
         }
         true
@@ -1197,10 +1524,17 @@ impl AppState {
         self.persist_games_state();
     }
 
-    pub fn spawn_pick_game_target(&mut self, game: GameRecord) {
-        let overrides_path = self.games_overrides_path();
-        let scan_opts = self.build_game_scan_options();
-        let scan_tx = self.games_scan_tx.clone();
+    /// Launches the native `IFileOpenDialog` EXE picker guarded by `game_dialog_open`,
+    /// returning the selected path to the UI thread to write `games-overrides.txt` and
+    /// trigger `spawn_games_scan()` cleanly.
+    pub fn spawn_pick_game_target(&self, game: GameRecord) -> bool {
+        if self
+            .game_dialog_open
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
         let init_dir = {
             let f = PathBuf::from(&game.folder);
             if f.is_dir() {
@@ -1209,45 +1543,73 @@ impl AppState {
                 PathBuf::from(&game.path).parent().map(Path::to_path_buf)
             }
         };
-        let _ = thread::Builder::new()
+        let flag = Arc::clone(&self.game_dialog_open);
+        let tx = self.game_pick_tx.clone();
+        let tx_abort = self.game_pick_tx.clone();
+        let game_abort = Box::new(game.clone());
+        if let Err(err) = thread::Builder::new()
             .name("slate-pick-game".to_string())
             .spawn(move || {
+                let mut guard = DialogOpenGuard::new(flag, move || {
+                    let _ = tx_abort.try_send(GamePickResult::OverrideTarget {
+                        game: game_abort,
+                        result: Err("Game target picker terminated unexpectedly".to_string()),
+                    });
+                });
                 let title = format!("Select executable for {}", game.title);
-                let Ok(Some(chosen)) = pick_game_target_exe(init_dir.as_deref(), Some(&title))
-                else {
-                    return;
-                };
-                let work_dir = chosen
-                    .parent()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let new_rule = format_game_override_rule(
-                    &game.id,
-                    &game.title,
-                    game.category,
-                    &chosen.to_string_lossy(),
-                    "",
-                    &work_dir,
-                );
-                let exact_prefix = format!("id:{} ", game.id).to_ascii_lowercase();
-                let exact_prefix_pipe = format!("id:{}|", game.id).to_ascii_lowercase();
-                let existing = fs::read_to_string(&overrides_path).unwrap_or_default();
-                let mut lines: Vec<String> = existing
-                    .lines()
-                    .filter(|l| {
-                        let lower = l.trim().to_ascii_lowercase();
-                        !lower.starts_with(&exact_prefix) && !lower.starts_with(&exact_prefix_pipe)
-                    })
-                    .map(ToOwned::to_owned)
-                    .collect();
-                lines.push(new_rule);
-                let body = format!("{}\n", lines.join("\n"));
-                if write_bytes_atomic(&overrides_path, body.as_bytes()).is_ok()
-                    && let Ok(report) = scan_games(&scan_opts)
-                {
-                    let _ = scan_tx.try_send(report);
-                }
-            });
+                let result = pick_game_target_exe(init_dir.as_deref(), Some(&title))
+                    .map_err(|e| format!("{e:#}"));
+                guard.disarm();
+                drop(guard);
+                let _ = tx.try_send(GamePickResult::OverrideTarget {
+                    game: Box::new(game),
+                    result,
+                });
+            })
+        {
+            self.game_dialog_open.store(false, Ordering::Release);
+            eprintln!("[games] failed to spawn target picker thread: {err}");
+            return false;
+        }
+        true
+    }
+
+    /// Persists an exact-ID target executable override into `games-overrides.txt` on the UI
+    /// thread and kicks off a single serialized `spawn_games_scan()`.
+    pub fn apply_game_target_override(&mut self, game: &GameRecord, chosen: PathBuf) {
+        let overrides_path = self.games_overrides_path();
+        let work_dir = chosen
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let new_rule = format_game_override_rule(
+            &game.id,
+            &game.title,
+            game.category,
+            &chosen.to_string_lossy(),
+            "",
+            &work_dir,
+        );
+        let exact_prefix = format!("id:{} ", game.id).to_ascii_lowercase();
+        let exact_prefix_pipe = format!("id:{}|", game.id).to_ascii_lowercase();
+        let existing = fs::read_to_string(&overrides_path).unwrap_or_default();
+        let mut lines: Vec<String> = existing
+            .lines()
+            .filter(|l| {
+                let lower = l.trim().to_ascii_lowercase();
+                !lower.starts_with(&exact_prefix) && !lower.starts_with(&exact_prefix_pipe)
+            })
+            .map(ToOwned::to_owned)
+            .collect();
+        lines.push(new_rule);
+        let body = format!("{}\n", lines.join("\n"));
+        match write_bytes_atomic(&overrides_path, body.as_bytes()) {
+            Ok(()) => self.spawn_games_scan(),
+            Err(err) => eprintln!(
+                "[games] failed to write {}: {err:#}",
+                overrides_path.display()
+            ),
+        }
     }
 
     fn build_game_scan_options(&self) -> GameScanOptions {
@@ -1327,14 +1689,20 @@ impl AppState {
 
     pub fn spawn_games_scan(&mut self) {
         if self.games_scanning {
+            self.games_rescan_pending = true;
             return;
         }
         self.games_scanning = true;
+        self.games_rescan_pending = false;
         let opts = self.build_game_scan_options();
         let tx = self.games_scan_tx.clone();
-        let _ = thread::Builder::new()
+        if let Err(err) = thread::Builder::new()
             .name("slate-games-scan".to_string())
             .spawn(move || {
+                let mut guard = GamesScanGuard {
+                    tx: Some(tx),
+                    icon_cache_dir: opts.icon_cache_dir.clone(),
+                };
                 let report = scan_games(&opts).unwrap_or_else(|err| {
                     eprintln!("[games] scan failed: {err:#}");
                     GameScanReport {
@@ -1352,8 +1720,14 @@ impl AppState {
                         elapsed_ms: 0,
                     }
                 });
-                let _ = tx.try_send(report);
-            });
+                if let Some(tx) = guard.tx.take() {
+                    let _ = tx.send(report);
+                }
+            })
+        {
+            self.games_scanning = false;
+            eprintln!("[games] failed to spawn scan thread: {err}");
+        }
     }
 }
 
@@ -1605,74 +1979,245 @@ pub fn config_change_targets(before: &Config, after: &Config) -> ConfigChangeTar
     }
 }
 
-/// Applies a config mutation, persists atomically, notifies worker, updates tray/layout,
+/// Flushes any debounced `config.toml` write off-thread (e.g., on slider release or Settings close).
+pub fn flush_pending_config_save(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let mut st = state.borrow_mut();
+    if st.config_save_pending {
+        st.spawn_save_config_async(cx);
+    }
+}
+
+/// Applies a config mutation, persists atomically off-thread, notifies worker, updates tray/layout,
 /// syncs viewports, and repaints only the affected card(s) (or all 9 for global/layout edits).
 pub fn mutate_config(
     state: &Rc<RefCell<AppState>>,
     cx: &mut App,
     mutate: impl FnOnce(&mut Config),
 ) {
-    let (targets, worker_cfg) = {
+    mutate_config_impl(state, cx, false, mutate);
+}
+
+/// Like `mutate_config`, but debounces `config.toml` persistence (250 ms or pointer release via
+/// `flush_pending_config_save`) so continuous slider drags keep live UI preview smooth with zero
+/// synchronous `sync_all()` stalls on the GPUI UI thread.
+pub fn mutate_config_deferred_save(
+    state: &Rc<RefCell<AppState>>,
+    cx: &mut App,
+    mutate: impl FnOnce(&mut Config),
+) {
+    mutate_config_impl(state, cx, true, mutate);
+}
+
+/// Resets `VisualizerCardView`'s peaks/levels/caps whenever Visualizer is hidden or suspended
+/// (or when style leaves `PeakCaps`), without holding a `RefCell<AppState>` borrow across update.
+pub fn reset_visualizer_if_hidden(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let (vis_v, full_hidden, clear_peaks) = {
+        let mut st = state.borrow_mut();
+        let hidden = !st.cfg.show_visualizer
+            || st.visualizer_hidden
+            || st.visualizer.mode == VisualizerMode::Suspended;
+        let no_caps = st.cfg.visualizer_style != VisualizerStyle::PeakCaps;
+        if hidden || no_caps {
+            st.vis_caps_active = false;
+            (st.visualizer_view.clone(), hidden, !hidden && no_caps)
+        } else {
+            (None, false, false)
+        }
+    };
+    if let Some(v) = vis_v {
+        v.update(cx, |view, _| {
+            if full_hidden {
+                view.reset_hidden_state();
+            } else if clear_peaks {
+                view.reset_peaks();
+            }
+        });
+    }
+}
+
+fn apps_scan_config_changed(before: &Config, after: &Config) -> bool {
+    before.apps_source_mode != after.apps_source_mode
+        || (!before.apps_auto_import && after.apps_auto_import)
+}
+
+fn games_scan_config_changed(before: &Config, after: &Config) -> bool {
+    before.games_folder != after.games_folder
+        || before.extra_games_folders != after.extra_games_folders
+        || before.games_excluded_drives != after.games_excluded_drives
+        || before.xxmi_launcher != after.xxmi_launcher
+}
+
+fn retarget_stat_bars(
+    state: &Rc<RefCell<AppState>>,
+    disks_retarget: bool,
+    net_retarget: bool,
+    cx: &mut App,
+) {
+    let (disks_v, net_v) = {
+        let st = state.borrow();
+        (
+            (disks_retarget && st.is_card_visible(CardId::Disks))
+                .then(|| st.disks_view.clone())
+                .flatten(),
+            (net_retarget && st.is_card_visible(CardId::Network))
+                .then(|| st.network_view.clone())
+                .flatten(),
+        )
+    };
+    if let Some(v) = disks_v {
+        v.update(cx, |view, cx| view.on_scale_config_changed(cx));
+    }
+    if let Some(v) = net_v {
+        v.update(cx, |view, cx| view.on_scale_config_changed(cx));
+    }
+}
+
+fn mutate_config_impl(
+    state: &Rc<RefCell<AppState>>,
+    cx: &mut App,
+    defer_save: bool,
+    mutate: impl FnOnce(&mut Config),
+) {
+    let Some((
+        targets,
+        worker_cfg,
+        uncovered,
+        deferred_gen,
+        disks_retarget,
+        net_retarget,
+        vis_reset_needed,
+    )) = ({
         let mut st = state.borrow_mut();
         let before = st.cfg.clone();
         mutate(&mut st.cfg);
         st.cfg = st.cfg.clone().normalized();
-        if before.daily_reset_hour != st.cfg.daily_reset_hour {
-            let hour = st.cfg.daily_reset_hour;
-            st.notes_store.set_reset_hour(hour);
-        }
-        st.save_config();
+        if st.cfg == before {
+            None
+        } else {
+            let prev_media_active = CardVisibilityMask::from_config(&before).media_worker_active();
+            if before.daily_reset_hour != st.cfg.daily_reset_hour {
+                let hour = st.cfg.daily_reset_hour;
+                st.notes_store.set_reset_hour(hour);
+            }
+            let deferred_gen = if defer_save {
+                st.config_save_pending = true;
+                Some(st.config_save_gen.fetch_add(1, Ordering::AcqRel) + 1)
+            } else {
+                st.spawn_save_config_async(cx);
+                None
+            };
 
-        let targets = config_change_targets(&before, &st.cfg);
+            let mut targets = config_change_targets(&before, &st.cfg);
 
-        if before.privacy_mode != st.cfg.privacy_mode {
-            st.tray.set_privacy_mode(st.cfg.privacy_mode);
-        }
-        if before.visualizer_decay != st.cfg.visualizer_decay {
-            st.vis_engine.set_decay(st.cfg.visualizer_decay);
-        }
-        if before.visualizer_battery_saver != st.cfg.visualizer_battery_saver {
-            let on_battery = st.battery.has_battery && !st.battery.on_ac;
-            st.vis_engine
-                .set_power_state(on_battery, st.cfg.visualizer_battery_saver);
-        }
-        if before.telemetry_poll_ms != st.cfg.telemetry_poll_ms {
-            st.telemetry_poll_ms_atomic
-                .store(st.cfg.telemetry_poll_ms, Ordering::Release);
-        }
-        if before.slow_poll_on_battery != st.cfg.slow_poll_on_battery {
-            st.slow_poll_on_battery_atomic
-                .store(st.cfg.slow_poll_on_battery, Ordering::Release);
-        }
-        st.sync_visibility_mask();
+            if before.privacy_mode != st.cfg.privacy_mode {
+                st.tray.set_privacy_mode(st.cfg.privacy_mode);
+            }
+            if before.visualizer_decay != st.cfg.visualizer_decay {
+                st.vis_engine.set_decay(st.cfg.visualizer_decay);
+            }
+            if before.visualizer_battery_saver != st.cfg.visualizer_battery_saver {
+                let on_battery = st.battery.has_battery && !st.battery.on_ac;
+                st.vis_engine
+                    .set_power_state(on_battery, st.cfg.visualizer_battery_saver);
+            }
+            if before.telemetry_poll_ms != st.cfg.telemetry_poll_ms {
+                st.telemetry_poll_ms_atomic
+                    .store(st.cfg.telemetry_poll_ms, Ordering::Release);
+            }
+            if before.slow_poll_on_battery != st.cfg.slow_poll_on_battery {
+                st.slow_poll_on_battery_atomic
+                    .store(st.cfg.slow_poll_on_battery, Ordering::Release);
+            }
+            st.sync_visibility_mask(prev_media_active);
 
-        let apps_scan_needed = before.apps_source_mode != st.cfg.apps_source_mode;
-        let games_scan_needed = before.games_folder != st.cfg.games_folder
-            || before.extra_games_folders != st.cfg.extra_games_folders;
-        if apps_scan_needed {
-            st.spawn_apps_scan();
-        }
-        if games_scan_needed {
-            st.spawn_games_scan();
-        }
+            let vis_style_left_peaks = before.visualizer_style == VisualizerStyle::PeakCaps
+                && st.cfg.visualizer_style != VisualizerStyle::PeakCaps;
+            if vis_style_left_peaks && st.vis_caps_active {
+                st.vis_caps_active = false;
+                if st.cfg.visualizer_auto_hide {
+                    targets.layout_changed = true;
+                }
+            }
 
-        if targets.layout_changed {
-            st.apply_layout();
+            if apps_scan_config_changed(&before, &st.cfg) {
+                st.spawn_apps_scan();
+            }
+            if games_scan_config_changed(&before, &st.cfg) {
+                st.spawn_games_scan();
+            }
+
+            let disks_retarget = before.disk_io_scale != st.cfg.disk_io_scale
+                || before.disk_activity_max_bps != st.cfg.disk_activity_max_bps;
+            let net_retarget = before.net_traffic_scale != st.cfg.net_traffic_scale
+                || before.net_max_download_bps != st.cfg.net_max_download_bps
+                || before.net_max_upload_bps != st.cfg.net_max_upload_bps;
+
+            let uncovered = if targets.layout_changed {
+                st.apply_layout()
+            } else {
+                false
+            };
+            st.update_net_peaks();
+            let vis_reset_needed =
+                vis_style_left_peaks || !st.cfg.show_visualizer || st.visualizer_hidden;
+            Some((
+                targets,
+                st.cfg.clone(),
+                uncovered,
+                deferred_gen,
+                disks_retarget,
+                net_retarget,
+                vis_reset_needed,
+            ))
         }
-        st.update_net_peaks();
-        (targets, st.cfg.clone())
+    }) else {
+        return;
     };
+
+    if let Some(target_gen) = deferred_gen {
+        let st_save = Rc::clone(state);
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            cx.background_executor()
+                .timer(CONFIG_SAVE_DEBOUNCE)
+                .await;
+            cx.update(|cx| {
+                let mut st = st_save.borrow_mut();
+                if st.config_save_pending
+                    && st.config_save_gen.load(Ordering::Acquire) == target_gen
+                {
+                    st.spawn_save_config_async(cx);
+                }
+            });
+        })
+        .detach();
+    }
 
     let worker_tx = state.borrow().worker_tx.clone();
     let _ = worker_tx.try_send(WorkerCommand::UpdateConfig(worker_cfg));
 
+    if vis_reset_needed {
+        reset_visualizer_if_hidden(state, cx);
+    }
+
     if targets.layout_changed {
         sync_all_viewports(state, cx);
-        notify_all_cards(state, cx);
+        if uncovered {
+            refresh_cards_after_uncover(state, cx);
+        } else {
+            retarget_stat_bars(state, disks_retarget, net_retarget, cx);
+            notify_all_cards(state, cx);
+        }
     } else if targets.global_changed {
+        retarget_stat_bars(state, disks_retarget, net_retarget, cx);
         notify_all_cards(state, cx);
     } else {
+        retarget_stat_bars(state, disks_retarget, net_retarget, cx);
         for card in targets.cards {
+            if (card == CardId::Disks && disks_retarget)
+                || (card == CardId::Network && net_retarget)
+            {
+                continue;
+            }
             notify_card(state, card, cx);
         }
     }
@@ -1691,20 +2236,16 @@ pub fn apply_desktop_tidy_async(enabled: bool) {
         });
 }
 
-/// Replaces live `AppState` config with a normalized `Config` (used by Factory Reset
-/// and JSON import), persists atomically, syncs tray/audio/notes/polling/layout, and
-/// repaints all 9 cards live.
-pub fn apply_config_replacement(
+fn apply_config_replacement_internal(
     state: &Rc<RefCell<AppState>>,
     next_cfg: Config,
+    persist_and_notify_worker: bool,
     cx: &mut App,
 ) {
-    let (worker_cfg, tidy_changed, tidy_next) = {
+    let (worker_cfg, tidy_changed, tidy_next, uncovered, disks_retarget, net_retarget) = {
         let mut st = state.borrow_mut();
-        let prev_tidy = st.cfg.desktop_tidy;
-        let prev_apps_mode = st.cfg.apps_source_mode;
-        let prev_games_folder = st.cfg.games_folder.clone();
-        let prev_extra_games = st.cfg.extra_games_folders.clone();
+        let before = st.cfg.clone();
+        let prev_media_active = CardVisibilityMask::from_config(&before).media_worker_active();
         st.cfg = next_cfg.normalized();
         let reset_hour = st.cfg.daily_reset_hour;
         let privacy = st.cfg.privacy_mode;
@@ -1713,31 +2254,81 @@ pub fn apply_config_replacement(
             .store(st.cfg.telemetry_poll_ms, Ordering::Release);
         st.slow_poll_on_battery_atomic
             .store(st.cfg.slow_poll_on_battery, Ordering::Release);
-        st.sync_visibility_mask();
+        st.sync_visibility_mask(prev_media_active);
         st.notes_store.set_reset_hour(reset_hour);
-        st.save_config();
+        if persist_and_notify_worker {
+            st.spawn_save_config_async(cx);
+        }
         st.tray.set_privacy_mode(privacy);
         st.vis_engine.set_decay(decay);
-        if prev_apps_mode != st.cfg.apps_source_mode {
+        let on_battery = st.battery.has_battery && !st.battery.on_ac;
+        st.vis_engine
+            .set_power_state(on_battery, st.cfg.visualizer_battery_saver);
+        if st.cfg.visualizer_style != VisualizerStyle::PeakCaps {
+            st.vis_caps_active = false;
+        }
+        if apps_scan_config_changed(&before, &st.cfg) {
             st.spawn_apps_scan();
         }
-        if prev_games_folder != st.cfg.games_folder || prev_extra_games != st.cfg.extra_games_folders {
+        if games_scan_config_changed(&before, &st.cfg) {
             st.spawn_games_scan();
         }
-        st.apply_layout();
+        let uncovered = st.apply_layout();
         st.update_net_peaks();
-        (st.cfg.clone(), prev_tidy != st.cfg.desktop_tidy, st.cfg.desktop_tidy)
+        let disks_retarget = before.disk_io_scale != st.cfg.disk_io_scale
+            || before.disk_activity_max_bps != st.cfg.disk_activity_max_bps;
+        let net_retarget = before.net_traffic_scale != st.cfg.net_traffic_scale
+            || before.net_max_download_bps != st.cfg.net_max_download_bps
+            || before.net_max_upload_bps != st.cfg.net_max_upload_bps;
+        (
+            st.cfg.clone(),
+            before.desktop_tidy != st.cfg.desktop_tidy,
+            st.cfg.desktop_tidy,
+            uncovered,
+            disks_retarget,
+            net_retarget,
+        )
     };
 
-    let worker_tx = state.borrow().worker_tx.clone();
-    let _ = worker_tx.try_send(WorkerCommand::UpdateConfig(worker_cfg));
+    if persist_and_notify_worker {
+        let worker_tx = state.borrow().worker_tx.clone();
+        let _ = worker_tx.try_send(WorkerCommand::UpdateConfig(worker_cfg));
+    }
 
     if tidy_changed {
         apply_desktop_tidy_async(tidy_next);
     }
+    reset_visualizer_if_hidden(state, cx);
     sync_all_viewports(state, cx);
-    notify_all_cards(state, cx);
+    if uncovered {
+        refresh_cards_after_uncover(state, cx);
+    } else {
+        retarget_stat_bars(state, disks_retarget, net_retarget, cx);
+        notify_all_cards(state, cx);
+    }
+    refresh_all_settings_inputs(state, cx);
     notify_settings(state, cx);
+}
+
+/// Replaces live `AppState` config with a normalized `Config` (used by Factory Reset
+/// and JSON import), persists atomically off-thread, syncs tray/audio/notes/polling/layout,
+/// and repaints all 9 cards live.
+pub fn apply_config_replacement(
+    state: &Rc<RefCell<AppState>>,
+    next_cfg: Config,
+    cx: &mut App,
+) {
+    apply_config_replacement_internal(state, next_cfg, true, cx);
+}
+
+/// Applies an externally hot-reloaded `config.toml` snapshot through the shared replacement
+/// pipeline while skipping disk save and worker echo.
+pub fn apply_hot_reloaded_config(
+    state: &Rc<RefCell<AppState>>,
+    next_cfg: Config,
+    cx: &mut App,
+) {
+    apply_config_replacement_internal(state, next_cfg, false, cx);
 }
 
 /// Resets `config.toml` to `Config::default()`, syncs tray/audio/notes/layout, and repaints
@@ -1755,19 +2346,18 @@ pub fn toggle_desktop_tidy(state: &Rc<RefCell<AppState>>, cx: &mut App) {
 pub fn toggle_apps_auto_import(state: &Rc<RefCell<AppState>>, cx: &mut App) {
     let next = !state.borrow().cfg.apps_auto_import;
     mutate_config(state, cx, |c| c.apps_auto_import = next);
-    if next {
-        state.borrow_mut().spawn_apps_scan();
-        notify_card(state, CardId::Apps, cx);
-    }
 }
 
 /// Opens the standard shared suite context menu + card-specific extras.
 pub fn open_suite_menu(state: &Rc<RefCell<AppState>>, extras: Vec<MenuItem>, cx: &mut App) {
-    let (ui_scale, opacity, placement, colors, scale, menu) = {
+    let (ui_scale, active_opacity, placement, colors, scale, menu) = {
         let st = state.borrow();
         (
             st.cfg.ui_scale,
-            st.cfg.opacity_preset,
+            st.cfg
+                .card_opacity_override
+                .is_none()
+                .then_some(st.cfg.opacity_preset),
             st.cfg.layout_placement,
             st.colors(),
             st.ui_scale(),
@@ -1780,10 +2370,15 @@ pub fn open_suite_menu(state: &Rc<RefCell<AppState>>, extras: Vec<MenuItem>, cx:
     let st_p = Rc::clone(state);
     let mut items = suite_menu_prefix(
         ui_scale,
-        opacity,
+        active_opacity,
         placement,
         move |next_scale, cx| mutate_config(&st_s, cx, |c| c.ui_scale = next_scale),
-        move |next_op, cx| mutate_config(&st_o, cx, |c| c.opacity_preset = next_op),
+        move |next_op, cx| {
+            mutate_config(&st_o, cx, |c| {
+                c.opacity_preset = next_op;
+                c.card_opacity_override = None;
+            })
+        },
         move |next_pl, cx| mutate_config(&st_p, cx, |c| c.layout_placement = next_pl),
     );
     if !extras.is_empty() {

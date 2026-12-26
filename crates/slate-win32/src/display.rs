@@ -77,7 +77,8 @@ enum ProbeCommand {
 
 /// Background display and fullscreen probe with RAII thread shutdown.
 pub struct DisplayProbe {
-    cmd_tx: Sender<ProbeCommand>,
+    cmd_tx: Option<Sender<ProbeCommand>>,
+    stop: Arc<AtomicBool>,
     events_rx: Receiver<DisplayEvent>,
     snapshot: Arc<Mutex<DisplaySnapshot>>,
     thread: Option<JoinHandle<()>>,
@@ -89,6 +90,7 @@ impl DisplayProbe {
 
         let (cmd_tx, cmd_rx) = bounded::<ProbeCommand>(8);
         let (events_tx, events_rx) = bounded::<DisplayEvent>(64);
+        let stop = Arc::new(AtomicBool::new(false));
 
         let initial_monitors = enumerate_monitors();
         let initial_snapshot = DisplaySnapshot {
@@ -97,12 +99,14 @@ impl DisplayProbe {
         };
         let snapshot = Arc::new(Mutex::new(initial_snapshot));
         let thread_snapshot = Arc::clone(&snapshot);
+        let thread_stop = Arc::clone(&stop);
 
         let thread = thread::Builder::new()
             .name("slate-display-probe".to_string())
             .spawn(move || {
                 probe_loop(
                     cmd_rx,
+                    thread_stop,
                     events_tx,
                     thread_snapshot,
                     initial_monitors,
@@ -113,7 +117,8 @@ impl DisplayProbe {
             .expect("failed to spawn slate-display-probe thread");
 
         Self {
-            cmd_tx,
+            cmd_tx: Some(cmd_tx),
+            stop,
             events_rx,
             snapshot,
             thread: Some(thread),
@@ -133,13 +138,19 @@ impl DisplayProbe {
 
     /// Forces an immediate monitor re-enumeration and fullscreen check.
     pub fn request_refresh(&self) {
-        let _ = self.cmd_tx.try_send(ProbeCommand::Refresh);
+        if let Some(ref tx) = self.cmd_tx {
+            let _ = tx.try_send(ProbeCommand::Refresh);
+        }
     }
 }
 
 impl Drop for DisplayProbe {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.try_send(ProbeCommand::Shutdown);
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.try_send(ProbeCommand::Shutdown);
+            drop(tx);
+        }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -148,6 +159,7 @@ impl Drop for DisplayProbe {
 
 fn probe_loop(
     cmd_rx: Receiver<ProbeCommand>,
+    stop: Arc<AtomicBool>,
     events_tx: Sender<DisplayEvent>,
     shared_snapshot: Arc<Mutex<DisplaySnapshot>>,
     mut monitors: Vec<MonitorInfo>,
@@ -162,6 +174,9 @@ fn probe_loop(
     let mut taskbar_autohide = is_taskbar_autohide();
 
     loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
         let tick_interval =
             if on_battery.load(Ordering::Acquire) || last_fs.pending_transition.is_none() {
                 PROBE_TICK_RELAXED
@@ -177,6 +192,9 @@ fn probe_loop(
                 force_monitor_scan = true;
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+        }
+        if stop.load(Ordering::SeqCst) {
+            break;
         }
 
         let now = Instant::now();
@@ -645,6 +663,7 @@ fn query_display_config_metadata() -> HashMap<String, TargetMetadata> {
     let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
     let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = Vec::new();
 
+    let mut query_ok = false;
     for _ in 0..4 {
         let mut path_count = 0u32;
         let mut mode_count = 0u32;
@@ -671,11 +690,15 @@ fn query_display_config_metadata() -> HashMap<String, TargetMetadata> {
         };
         if err == WIN32_ERROR(0) {
             paths.truncate(path_count as usize);
+            query_ok = true;
             break;
         }
         if err != ERROR_INSUFFICIENT_BUFFER {
             return map;
         }
+    }
+    if !query_ok {
+        return map;
     }
 
     for path in &paths {

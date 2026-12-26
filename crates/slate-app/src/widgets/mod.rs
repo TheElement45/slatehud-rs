@@ -9,6 +9,7 @@ mod system;
 mod visualizer;
 
 pub use apps::AppsCardView;
+pub(crate) use battery::compute_battery_render_sig;
 pub use battery::BatteryCardView;
 pub use disks::DisksCardView;
 pub use games::GamesCardView;

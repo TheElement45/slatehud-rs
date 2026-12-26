@@ -15,6 +15,47 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify tag matches Cargo.toml and assets/slatehud.rc versions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag.StartsWith('v')) {
+            throw "Release tag '$tag' must start with 'v'."
+          }
+          $tagVersion = $tag.Substring(1)
+
+          $cargoText = Get-Content -LiteralPath Cargo.toml -Raw
+          $cargoMatch = [regex]::Match($cargoText, '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"')
+          if (-not $cargoMatch.Success) {
+            throw "Failed to parse [workspace.package] version from Cargo.toml."
+          }
+          $cargoVersion = $cargoMatch.Groups[1].Value
+          if ($cargoVersion -ne $tagVersion) {
+            throw "Tag version '$tagVersion' does not match Cargo.toml workspace version '$cargoVersion'."
+          }
+
+          $rcText = Get-Content -LiteralPath assets/slatehud.rc -Raw
+          $rcFileVer = [regex]::Match($rcText, 'VALUE\s+"FileVersion",\s*"([^"\\]+)\\0"')
+          $rcProdVer = [regex]::Match($rcText, 'VALUE\s+"ProductVersion",\s*"([^"\\]+)\\0"')
+          if (-not $rcFileVer.Success -or -not $rcProdVer.Success) {
+            throw "Failed to parse FileVersion/ProductVersion from assets/slatehud.rc."
+          }
+          if ($rcFileVer.Groups[1].Value -ne $tagVersion -or $rcProdVer.Groups[1].Value -ne $tagVersion) {
+            throw "Tag version '$tagVersion' does not match assets/slatehud.rc (FileVersion='$($rcFileVer.Groups[1].Value)', ProductVersion='$($rcProdVer.Groups[1].Value)')."
+          }
+
+          $baseParts = ($tagVersion -split '-', 2)[0] -split '\.'
+          if ($baseParts.Count -eq 3) {
+            $expectedQuad = "$($baseParts[0]),$($baseParts[1]),$($baseParts[2]),0"
+            $rcFileQuad = [regex]::Match($rcText, '(?m)^\s*FILEVERSION\s+([0-9,]+)\s*$')
+            $rcProdQuad = [regex]::Match($rcText, '(?m)^\s*PRODUCTVERSION\s+([0-9,]+)\s*$')
+            if (-not $rcFileQuad.Success -or -not $rcProdQuad.Success -or $rcFileQuad.Groups[1].Value -ne $expectedQuad -or $rcProdQuad.Groups[1].Value -ne $expectedQuad) {
+              throw "assets/slatehud.rc numeric FILEVERSION/PRODUCTVERSION does not match '$expectedQuad'."
+            }
+          }
+          Write-Host "Verified release tag '$tag' matches Cargo.toml and assets/slatehud.rc ($tagVersion)."
+
       - name: Install Rust toolchain (stable MSVC)
         uses: dtolnay/rust-toolchain@stable
 
@@ -25,10 +66,10 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
 
       - name: Run unit tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Package release binary and SHA-256 checksum
         shell: pwsh
@@ -41,6 +82,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           files: |
             dist/SlateHUD.exe

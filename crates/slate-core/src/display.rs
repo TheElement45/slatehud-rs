@@ -28,14 +28,14 @@ impl PixelRect {
     }
 
     pub fn intersection_area(&self, other: &PixelRect) -> i64 {
-        let left = self.left.max(other.left);
-        let top = self.top.max(other.top);
-        let right = self.right.min(other.right);
-        let bottom = self.bottom.min(other.bottom);
+        let left = i64::from(self.left.max(other.left));
+        let top = i64::from(self.top.max(other.top));
+        let right = i64::from(self.right.min(other.right));
+        let bottom = i64::from(self.bottom.min(other.bottom));
         if right <= left || bottom <= top {
             0
         } else {
-            i64::from(right - left) * i64::from(bottom - top)
+            (right - left).saturating_mul(bottom - top)
         }
     }
 }
@@ -117,6 +117,9 @@ impl FullscreenState {
     /// Returns the stabilized fullscreen/maximized reason covering `device_name`, if any.
     /// Falls back to `(monitor_device, reason)` when `covered_monitors` is empty.
     pub fn reason_for_monitor(&self, device_name: &str) -> Option<FullscreenReason> {
+        if !self.stable_fullscreen {
+            return None;
+        }
         if !self.covered_monitors.is_empty() {
             return self
                 .covered_monitors
@@ -124,11 +127,10 @@ impl FullscreenState {
                 .find(|(dev, _)| dev.eq_ignore_ascii_case(device_name))
                 .map(|(_, reason)| *reason);
         }
-        if self.stable_fullscreen
-            && self
-                .monitor_device
-                .as_deref()
-                .is_some_and(|dev| dev.eq_ignore_ascii_case(device_name))
+        if self
+            .monitor_device
+            .as_deref()
+            .is_some_and(|dev| dev.eq_ignore_ascii_case(device_name))
         {
             return self.reason;
         }
@@ -264,7 +266,7 @@ pub fn window_covers_monitor(
     is_maximized: bool,
     _taskbar_autohide: bool,
 ) -> Option<FullscreenReason> {
-    if frame.width() <= 0 || frame.height() <= 0 {
+    if frame.width() <= 0 || frame.height() <= 0 || frame.intersection_area(&monitor.bounds) <= 0 {
         return None;
     }
     if is_maximized {
@@ -508,5 +510,31 @@ mod tests {
         assert!(d.stable());
         assert_eq!(d.update(false, t2 + Duration::from_secs(2)), Some(false));
         assert!(!d.stable());
+    }
+
+    #[test]
+    fn display_geometry_and_fullscreen_guards_handle_extremes_and_disjoint_windows() {
+        // Extreme i32 span widens to i64 before subtracting (never overflows i32).
+        let huge = PixelRect::new(-100, -50, i32::MAX, 50);
+        assert_eq!(huge.intersection_area(&huge), (i64::from(i32::MAX) + 100) * 100);
+
+        // Maximized window on another monitor (zero intersection) does not cover this monitor.
+        let monitor = sample_monitor(
+            PixelRect::new(0, 0, 1920, 1080),
+            PixelRect::new(0, 0, 1920, 1032),
+        );
+        let disjoint = PixelRect::new(1920, 0, 3840, 1080);
+        assert_eq!(window_covers_monitor(&disjoint, &monitor, true, false), None);
+
+        // Unstable FullscreenState returns None even if covered_monitors is non-empty.
+        let unstable = FullscreenState {
+            stable_fullscreen: false,
+            covered_monitors: vec![(
+                r"\\.\DISPLAY1".to_string(),
+                FullscreenReason::CoversMonitor,
+            )],
+            ..Default::default()
+        };
+        assert_eq!(unstable.reason_for_monitor(r"\\.\DISPLAY1"), None);
     }
 }

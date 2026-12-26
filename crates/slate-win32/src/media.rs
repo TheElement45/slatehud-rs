@@ -38,14 +38,13 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOWNORMAL,
-    SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow,
+    ShowWindow, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, HSTRING, PCWSTR, RuntimeType, w};
+use windows::core::{BOOL, RuntimeType};
 use windows_future::{AsyncOperationCompletedHandler, AsyncStatus, IAsyncOperation};
 
 use crate::http::http_get_bytes_with_redirects;
@@ -721,20 +720,12 @@ fn focus_player_window(aumid: &str, track_title: &str) -> bool {
     }
 
     if is_safe_uwp_aumid(trimmed) {
-        let param = HSTRING::from(format!("shell:AppsFolder\\{trimmed}"));
-        // SAFETY: `ShellExecuteW` launching `explorer.exe shell:AppsFolder\<validated_aumid>`
-        // is explicitly permitted by AGENTS.md (no cmd/powershell/wmic).
-        let inst = unsafe {
-            ShellExecuteW(
-                None,
-                w!("open"),
-                w!("explorer.exe"),
-                PCWSTR(param.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        return (inst.0 as isize) > 32;
+        return crate::launcher::launch_app_or_uri(
+            "explorer.exe",
+            Some(&format!("shell:AppsFolder\\{trimmed}")),
+            None,
+        )
+        .is_ok();
     }
 
     false

@@ -247,9 +247,7 @@ impl GamesCardView {
             let id = game.id.clone();
             items.push(MenuItem::action("Restore game", false, move |cx| {
                 st.borrow_mut().update_game_hidden(&id, false);
-                if let Some(v) = st.borrow().games_view.clone() {
-                    v.update(cx, |_, cx| cx.notify());
-                }
+                notify_card(&st, CardId::Games, cx);
             }));
             if game.is_manual {
                 items.push(MenuItem::separator());
@@ -286,9 +284,7 @@ impl GamesCardView {
                     return;
                 }
                 st.borrow_mut().toggle_game_favorite(&id);
-                if let Some(v) = st.borrow().games_view.clone() {
-                    v.update(cx, |_, cx| cx.notify());
-                }
+                notify_card(&st, CardId::Games, cx);
             }));
         }
 
@@ -304,8 +300,10 @@ impl GamesCardView {
         {
             let st = Rc::clone(&self.state);
             let g_copy = game.clone();
-            items.push(MenuItem::action("Change launch target...", false, move |_| {
-                st.borrow_mut().spawn_pick_game_target(g_copy.clone());
+            items.push(MenuItem::action("Change launch target...", false, move |cx| {
+                if st.borrow_mut().spawn_pick_game_target(g_copy.clone()) {
+                    notify_card(&st, CardId::Games, cx);
+                }
             }));
         }
 
@@ -325,9 +323,7 @@ impl GamesCardView {
                 game.category == cat,
                 move |cx| {
                     st.borrow_mut().update_game_category(&id, Some(cat));
-                    if let Some(v) = st.borrow().games_view.clone() {
-                        v.update(cx, |_, cx| cx.notify());
-                    }
+                    notify_card(&st, CardId::Games, cx);
                 },
             ));
         }
@@ -336,9 +332,7 @@ impl GamesCardView {
             let id = game.id.clone();
             items.push(MenuItem::action("Reset category", false, move |cx| {
                 st.borrow_mut().update_game_category(&id, None);
-                if let Some(v) = st.borrow().games_view.clone() {
-                    v.update(cx, |_, cx| cx.notify());
-                }
+                notify_card(&st, CardId::Games, cx);
             }));
         }
 
@@ -349,9 +343,7 @@ impl GamesCardView {
                 let id = game.id.clone();
                 items.push(MenuItem::action("Move favorite left", false, move |cx| {
                     st.borrow_mut().move_game_favorite(&id, -1);
-                    if let Some(v) = st.borrow().games_view.clone() {
-                        v.update(cx, |_, cx| cx.notify());
-                    }
+                    notify_card(&st, CardId::Games, cx);
                 }));
             }
             if pos + 1 < fav_count {
@@ -359,9 +351,7 @@ impl GamesCardView {
                 let id = game.id.clone();
                 items.push(MenuItem::action("Move favorite right", false, move |cx| {
                     st.borrow_mut().move_game_favorite(&id, 1);
-                    if let Some(v) = st.borrow().games_view.clone() {
-                        v.update(cx, |_, cx| cx.notify());
-                    }
+                    notify_card(&st, CardId::Games, cx);
                 }));
             }
         }
@@ -372,9 +362,7 @@ impl GamesCardView {
             let id = game.id.clone();
             items.push(MenuItem::action("Hide game", false, move |cx| {
                 st.borrow_mut().update_game_hidden(&id, true);
-                if let Some(v) = st.borrow().games_view.clone() {
-                    v.update(cx, |_, cx| cx.notify());
-                }
+                notify_card(&st, CardId::Games, cx);
             }));
         }
         if game.is_manual {
@@ -416,9 +404,7 @@ impl GamesCardView {
             let id = plat.id.clone();
             items.push(MenuItem::action("Unpin from top", true, move |cx| {
                 st.borrow_mut().toggle_game_favorite(&id);
-                if let Some(v) = st.borrow().games_view.clone() {
-                    v.update(cx, |_, cx| cx.notify());
-                }
+                notify_card(&st, CardId::Games, cx);
             }));
         }
 
@@ -429,9 +415,7 @@ impl GamesCardView {
                 let id = plat.id.clone();
                 items.push(MenuItem::action("Move favorite left", false, move |cx| {
                     st.borrow_mut().move_game_favorite(&id, -1);
-                    if let Some(v) = st.borrow().games_view.clone() {
-                        v.update(cx, |_, cx| cx.notify());
-                    }
+                    notify_card(&st, CardId::Games, cx);
                 }));
             }
             if pos + 1 < fav_count {
@@ -439,9 +423,7 @@ impl GamesCardView {
                 let id = plat.id.clone();
                 items.push(MenuItem::action("Move favorite right", false, move |cx| {
                     st.borrow_mut().move_game_favorite(&id, 1);
-                    if let Some(v) = st.borrow().games_view.clone() {
-                        v.update(cx, |_, cx| cx.notify());
-                    }
+                    notify_card(&st, CardId::Games, cx);
                 }));
             }
         }

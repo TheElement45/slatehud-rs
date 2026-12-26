@@ -2,6 +2,7 @@
 //! opening Settings, `SlateHUD.OpenSettings` second-launch IPC listener, and streamlined
 //! right-click menu (`Open Settings`, `Reload Layout`, `Start with Windows`, `Quit`).
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
@@ -142,7 +143,7 @@ struct TrayContext {
     tooltip: String,
     privacy_enabled: Arc<AtomicBool>,
     autostart_enabled: Arc<AtomicBool>,
-    icon_guard: NotifyIconGuard,
+    icon_guard: RefCell<NotifyIconGuard>,
 }
 
 /// System tray handle running a dedicated message-only Win32 thread.
@@ -285,18 +286,18 @@ fn tray_thread_main(
         registered_class: registered,
     };
 
-    let mut ctx = Box::new(TrayContext {
+    let ctx = Box::new(TrayContext {
         tx,
         tooltip,
         privacy_enabled,
         autostart_enabled,
-        icon_guard: NotifyIconGuard {
+        icon_guard: RefCell::new(NotifyIconGuard {
             hwnd,
             added: false,
             _owned_icon: None,
-        },
+        }),
     });
-    ctx.icon_guard.add(&ctx.tooltip);
+    ctx.icon_guard.borrow_mut().add(&ctx.tooltip);
 
     // SAFETY: storing leaked context pointer for the lifetime of this thread's message loop;
     // reclaimed via `Box::from_raw` after the loop exits (never double-freed).
@@ -413,15 +414,26 @@ unsafe extern "system" fn tray_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     // SAFETY: `GWLP_USERDATA` points to `TrayContext` while the message loop is live.
-    let ctx_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut TrayContext;
+    // Never form `&mut *ctx_ptr` here because Win32 callbacks (e.g. `TrackPopupMenu` or
+    // `DestroyWindow`) can re-enter `tray_wnd_proc` synchronously on the same thread.
+    let ctx_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayContext;
 
     if msg == WM_TRAY_CALLBACK && !ctx_ptr.is_null() {
         let event = lparam.0 as u32;
-        let ctx = unsafe { &*ctx_ptr };
         if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
+            let ctx = unsafe { &*ctx_ptr };
             let _ = ctx.tx.try_send(TrayEvent::OpenSettings);
         } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
-            show_tray_menu(hwnd, &ctx.tx, &ctx.privacy_enabled, &ctx.autostart_enabled);
+            // Clone handles and drop `&TrayContext` before entering `TrackPopupMenu`'s nested loop.
+            let (tx, privacy_enabled, autostart_enabled) = {
+                let ctx = unsafe { &*ctx_ptr };
+                (
+                    ctx.tx.clone(),
+                    Arc::clone(&ctx.privacy_enabled),
+                    Arc::clone(&ctx.autostart_enabled),
+                )
+            };
+            show_tray_menu(hwnd, &tx, &privacy_enabled, &autostart_enabled);
         }
         return LRESULT(0);
     }
@@ -435,17 +447,21 @@ unsafe extern "system" fn tray_wnd_proc(
 
     let taskbar_created = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
     if taskbar_created != 0 && msg == taskbar_created && !ctx_ptr.is_null() {
-        let ctx = unsafe { &mut *ctx_ptr };
-        ctx.icon_guard.add(&ctx.tooltip);
+        let ctx = unsafe { &*ctx_ptr };
+        if let Ok(mut guard) = ctx.icon_guard.try_borrow_mut() {
+            guard.add(&ctx.tooltip);
+        }
         return LRESULT(0);
     }
 
     match msg {
         WM_CLOSE => {
             if !ctx_ptr.is_null() {
-                // SAFETY: remove tray icon before destroying its owner HWND.
-                let ctx = unsafe { &mut *ctx_ptr };
-                ctx.icon_guard.delete();
+                // SAFETY: remove tray icon before destroying its owner HWND; drop borrow first.
+                let ctx = unsafe { &*ctx_ptr };
+                if let Ok(mut guard) = ctx.icon_guard.try_borrow_mut() {
+                    guard.delete();
+                }
             }
             unsafe {
                 let _ = DestroyWindow(hwnd);

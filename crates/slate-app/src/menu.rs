@@ -431,7 +431,7 @@ pub fn open_context_menu(
 /// Shared suite items placed at the top of every card's right-click menu (NO Blur/Acrylic items).
 pub fn suite_menu_prefix(
     ui_scale: UiScale,
-    opacity: OpacityPreset,
+    opacity: Option<OpacityPreset>,
     placement: LayoutPlacement,
     set_scale: impl Fn(UiScale, &mut App) + 'static,
     set_opacity: impl Fn(OpacityPreset, &mut App) + 'static,
@@ -459,17 +459,17 @@ pub fn suite_menu_prefix(
         }),
         MenuItem::action(
             "Background: Dark",
-            opacity == OpacityPreset::Dark,
+            opacity == Some(OpacityPreset::Dark),
             move |cx| o1(OpacityPreset::Dark, cx),
         ),
         MenuItem::action(
             "Background: Translucent",
-            opacity == OpacityPreset::Translucent,
+            opacity == Some(OpacityPreset::Translucent),
             move |cx| o2(OpacityPreset::Translucent, cx),
         ),
         MenuItem::action(
             "Background: Glass",
-            opacity == OpacityPreset::Glass,
+            opacity == Some(OpacityPreset::Glass),
             move |cx| o3(OpacityPreset::Glass, cx),
         ),
         MenuItem::action(

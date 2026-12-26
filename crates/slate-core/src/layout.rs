@@ -623,8 +623,12 @@ impl CardVisibilityMask {
         self,
         slow_poll_on_battery: bool,
         sys_gpu_battery_saver: bool,
+        visualizer_battery_saver: bool,
     ) -> bool {
-        self.show_battery() || slow_poll_on_battery || sys_gpu_battery_saver
+        self.show_battery()
+            || slow_poll_on_battery
+            || sys_gpu_battery_saver
+            || (self.show_visualizer() && visualizer_battery_saver)
     }
 }
 
@@ -901,6 +905,9 @@ pub fn plan_layout(input: &LayoutInput) -> LayoutPlan {
     };
     for (idx, (_, cw, _)) in row_cards.iter().enumerate() {
         total += cw * scale + if idx > 0 { gap } else { 0.0 };
+    }
+    if left_col_present && !(show_np || show_vis) {
+        total += wide_w + if right_col_w > 0.0 || !row_cards.is_empty() { gap } else { 0.0 };
     }
     let wrap = input.force_wrap || total + 2.0 * margin > input.work_width_logical;
 
@@ -1739,7 +1746,7 @@ mod tests {
         assert!(all.show_battery());
         assert!(all.show_now_playing());
         assert!(all.media_worker_active());
-        assert!(all.battery_poll_needed(false, false));
+        assert!(all.battery_poll_needed(false, false, false));
 
         // Hiding NowPlaying while media_cover_accent is off parks media_worker.
         cfg.show_now_playing = false;
@@ -1754,21 +1761,28 @@ mod tests {
         let accent_only = CardVisibilityMask::from_config(&cfg);
         assert!(accent_only.media_worker_active());
 
-        // Battery poll is skipped only when Battery card, slow_poll_on_battery, and
-        // sys_gpu_battery_saver are all disabled.
+        // Battery poll is skipped only when Battery card, slow_poll_on_battery,
+        // sys_gpu_battery_saver, and (show_visualizer && visualizer_battery_saver) are all disabled.
         cfg.show_battery = false;
         cfg.show_disks = false;
         cfg.show_network = false;
         cfg.show_system = false;
-        let gated = CardVisibilityMask::from_config(&cfg);
-        assert!(!gated.show_system());
-        assert!(!gated.show_disks());
-        assert!(!gated.show_network());
-        assert!(!gated.show_battery());
-        assert!(!gated.battery_poll_needed(false, false));
-        assert!(gated.battery_poll_needed(true, false));
-        assert!(gated.battery_poll_needed(false, true));
-        assert_eq!(CardVisibilityMask::from_bits(gated.bits()), gated);
+        cfg.show_visualizer = true;
+        let vis_shown = CardVisibilityMask::from_config(&cfg);
+        assert!(!vis_shown.show_system());
+        assert!(!vis_shown.show_disks());
+        assert!(!vis_shown.show_network());
+        assert!(!vis_shown.show_battery());
+        assert!(vis_shown.show_visualizer());
+        assert!(!vis_shown.battery_poll_needed(false, false, false));
+        assert!(vis_shown.battery_poll_needed(true, false, false));
+        assert!(vis_shown.battery_poll_needed(false, true, false));
+        assert!(vis_shown.battery_poll_needed(false, false, true));
+
+        cfg.show_visualizer = false;
+        let vis_hidden = CardVisibilityMask::from_config(&cfg);
+        assert!(!vis_hidden.battery_poll_needed(false, false, true));
+        assert_eq!(CardVisibilityMask::from_bits(vis_hidden.bits()), vis_hidden);
     }
 
     #[test]
@@ -1794,5 +1808,65 @@ mod tests {
         assert!(is_target_monitor_fullscreen_covered(&fs_game, r"\\.\DISPLAY2"));
         // Relocated cards on DISPLAY1 remain uncovered and keep updating live.
         assert!(!is_target_monitor_fullscreen_covered(&fs_game, r"\\.\DISPLAY1"));
+    }
+
+    #[test]
+    fn plan_layout_wraps_cleanly_when_only_apps_in_left_column_on_narrow_width() {
+        let vis = CardVisibility {
+            now_playing: false,
+            visualizer: false,
+            apps: true,
+            disks: true,
+            network: true,
+            system: true,
+            battery: true,
+            games: true,
+            notes: true,
+        };
+        let plan = plan_layout(&LayoutInput {
+            work_width_logical: 960.0,
+            work_height_logical: 1032.0,
+            card_visibility: vis,
+            ..Default::default()
+        });
+        assert!(
+            plan.wrap,
+            "960 px logical width must wrap when Apps occupies the left column"
+        );
+        let visible_ids: Vec<CardId> = CardId::ALL
+            .into_iter()
+            .filter(|&id| vis.get(id))
+            .collect();
+        for (i, &a) in visible_ids.iter().enumerate() {
+            for &b in &visible_ids[i + 1..] {
+                assert!(
+                    !plan.rect(a).intersects(&plan.rect(b)),
+                    "visible cards {:?} ({:?}) and {:?} ({:?}) must not overlap",
+                    a,
+                    plan.rect(a),
+                    b,
+                    plan.rect(b),
+                );
+            }
+        }
+
+        // Wide 1920 px display still fits on a single row with zero overlap.
+        let wide = plan_layout(&LayoutInput {
+            work_width_logical: 1920.0,
+            work_height_logical: 1032.0,
+            card_visibility: vis,
+            ..Default::default()
+        });
+        assert!(!wide.wrap);
+        for (i, &a) in visible_ids.iter().enumerate() {
+            for &b in &visible_ids[i + 1..] {
+                assert!(
+                    !wide.rect(a).intersects(&wide.rect(b)),
+                    "wide visible cards {:?} and {:?} must not overlap",
+                    a,
+                    b
+                );
+            }
+        }
     }
 }

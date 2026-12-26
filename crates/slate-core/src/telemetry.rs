@@ -244,7 +244,16 @@ pub fn is_loopback_endpoint(url: &str) -> bool {
         if ipv6 != "::1" {
             return false;
         }
-        let port_part = tail.strip_prefix(':').unwrap_or("");
+        let port_part = if tail.is_empty() {
+            "80"
+        } else if let Some(p) = tail.strip_prefix(':') {
+            if p.is_empty() {
+                return false;
+            }
+            p
+        } else {
+            return false;
+        };
         (ipv6, port_part)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
         (h, p)
@@ -257,10 +266,9 @@ pub fn is_loopback_endpoint(url: &str) -> bool {
         return false;
     }
 
-    if port_str.is_empty() {
-        return authority.starts_with('[') && !authority.contains("]:");
-    }
-    matches!(port_str.parse::<u16>(), Ok(p) if p >= 1)
+    !port_str.is_empty()
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && matches!(port_str.parse::<u16>(), Ok(p) if p >= 1)
 }
 
 /// Masks middle/trailing octets of an IPv4 address for privacy on the desktop.
@@ -2014,6 +2022,12 @@ mod tests {
         assert!(!is_loopback_endpoint("http://192.168.1.1:8085/data.json"));
         assert!(!is_loopback_endpoint("http://user:pass@127.0.0.1:8085/data.json"));
         assert!(!is_loopback_endpoint("http://[::2]:8085/data.json"));
+        assert!(!is_loopback_endpoint("http://[::1].evil.com/data.json"));
+        assert!(!is_loopback_endpoint("http://[::1].evil.com:8085/data.json"));
+        assert!(!is_loopback_endpoint("http://[::1]:/data.json"));
+        assert!(!is_loopback_endpoint("http://[::1]:0/data.json"));
+        assert!(!is_loopback_endpoint("http://[::1]:+8085/data.json"));
+        assert!(!is_loopback_endpoint("http://127.0.0.1:/data.json"));
     }
 
     #[test]

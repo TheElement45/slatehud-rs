@@ -1,10 +1,15 @@
 //! Dynamic `nvml.dll` loader (GPU index 0) with RAII shutdown and 30 s retry backoff.
 
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use libloading::Library;
+use libloading::os::windows::Library as WinLibrary;
 use slate_core::{GpuSnapshot, SensorSource};
+use windows::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const NVML_ERROR_NOT_SUPPORTED: i32 = 3;
@@ -63,6 +68,30 @@ pub(crate) struct NvmlClient {
     next_retry: Option<Instant>,
 }
 
+fn load_nvml_library() -> Option<Library> {
+    // SAFETY: loading `nvml.dll` strictly from System32 (never CWD) prevents DLL hijacking.
+    if let Ok(lib) =
+        unsafe { WinLibrary::load_with_flags("nvml.dll", LOAD_LIBRARY_SEARCH_SYSTEM32.0) }
+    {
+        return Some(lib.into());
+    }
+    let nvsmi_path = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .map(|p| p.join(r"NVIDIA Corporation\NVSMI\nvml.dll"))?;
+    if !nvsmi_path.is_file() {
+        return None;
+    }
+    // SAFETY: explicit absolute NVSMI path loaded with restricted DLL search directories.
+    unsafe {
+        WinLibrary::load_with_flags(
+            &nvsmi_path,
+            (LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32).0,
+        )
+    }
+    .ok()
+    .map(Into::into)
+}
+
 impl NvmlClient {
     pub(crate) fn new() -> Self {
         Self {
@@ -92,8 +121,7 @@ impl NvmlClient {
     }
 
     fn try_init(&mut self) -> bool {
-        // SAFETY: dynamically loading system `nvml.dll` with exact C ABI prototypes.
-        let Ok(lib) = (unsafe { Library::new("nvml.dll") }) else {
+        let Some(lib) = load_nvml_library() else {
             return false;
         };
         let init_ok = unsafe {

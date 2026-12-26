@@ -56,7 +56,7 @@ if ($running.Count -gt 0 -and -not $sentClose) {
 # Wait up to 3 seconds for processes to exit and target binary to unlock.
 $startUtc = [DateTime]::UtcNow
 $deadlineUtc = $startUtc.AddSeconds(3)
-$forceSent = ($running.Count -gt 0 -and -not $sentClose)
+$forceSent = $false
 $unlocked = $false
 
 while ([DateTime]::UtcNow -lt $deadlineUtc) {

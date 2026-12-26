@@ -272,7 +272,7 @@ pub fn extract_icon_png_atomic(
     icon_index: i32,
     output_path: &Path,
 ) -> Result<bool> {
-    let _com = ComInitGuard::init_mta();
+    let _com = ComInitGuard::init_sta();
     let src_trim = source.trim();
     if is_apps_folder_source(src_trim)
         && let Some(owned_bmp) = extract_shell_item_bitmap(src_trim)
@@ -300,7 +300,7 @@ fn is_apps_folder_source(src: &str) -> bool {
 
 fn extract_shell_item_bitmap(src_trim: &str) -> Option<OwnedBitmap> {
     let src_w = HSTRING::from(src_trim);
-    // SAFETY: `ComInitGuard::init_mta()` is active on the calling thread; returned COM interface
+    // SAFETY: `ComInitGuard::init_sta()` is active on the calling thread; returned COM interface
     // releases automatically on drop.
     let factory: IShellItemImageFactory =
         unsafe { SHCreateItemFromParsingName(&src_w, None) }.ok()?;
@@ -647,7 +647,26 @@ pub fn gc_icon_cache(icon_dir: &Path, active_filenames: &HashSet<String>, max_ag
 }
 
 fn is_sha256_png_name(name: &str) -> bool {
-    name.len() == 68
+    name.is_ascii()
+        && name.len() == 68
         && name[64..].eq_ignore_ascii_case(".png")
         && name[..64].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_sha256_png_name_handles_68_byte_non_ascii_without_panicking() {
+        // 2 + 21*3 + 3 = 68 bytes with byte index 64 falling inside the 21st CJK character.
+        let non_ascii = format!("aa{}png", "中".repeat(21));
+        assert_eq!(non_ascii.len(), 68);
+        assert!(!non_ascii.is_char_boundary(64));
+        assert!(!is_sha256_png_name(&non_ascii));
+
+        let valid = format!("{}.png", "a1b2c3d4".repeat(8));
+        assert!(is_sha256_png_name(&valid));
+        assert!(!is_sha256_png_name("fallback.png"));
+    }
 }

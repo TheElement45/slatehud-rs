@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, HANDLE, WIN32_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
     GetAdaptersAddresses, GetIfTable2, ICMP_ECHO_REPLY, IP_ADAPTER_ADDRESSES_LH, IcmpCloseHandle,
-    IcmpCreateFile, IcmpSendEcho, MIB_IF_TABLE2,
+    IcmpCreateFile, IcmpSendEcho, MIB_IF_ROW2, MIB_IF_TABLE2,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6};
@@ -168,7 +168,9 @@ pub fn read_physical_nic_counters() -> BTreeMap<String, [u64; 2]> {
 
     unsafe {
         let count = (*table.0).NumEntries as usize;
-        let rows = std::slice::from_raw_parts((*table.0).Table.as_ptr(), count);
+        // Project raw flexible-array pointer without forming an intermediate `&[MIB_IF_ROW2; 1]`.
+        let rows_ptr = std::ptr::addr_of!((*table.0).Table).cast::<MIB_IF_ROW2>();
+        let rows = std::slice::from_raw_parts(rows_ptr, count);
         for row in rows {
             let alias = utf16_nul_to_string(&row.Alias);
             let desc = utf16_nul_to_string(&row.Description);
@@ -211,6 +213,7 @@ fn read_adapter_summary() -> AdapterSummary {
     let mut size = 16_384u32;
     let mut buf = vec![0u64; size.div_ceil(8) as usize];
 
+    let mut query_ok = false;
     for _ in 0..4 {
         let ret = unsafe {
             GetAdaptersAddresses(
@@ -222,12 +225,16 @@ fn read_adapter_summary() -> AdapterSummary {
             )
         };
         if ret == 0 {
+            query_ok = true;
             break;
         }
         if ret == ERROR_BUFFER_OVERFLOW.0 {
             buf.resize(size.div_ceil(8) as usize, 0);
             continue;
         }
+        return out;
+    }
+    if !query_ok {
         return out;
     }
 

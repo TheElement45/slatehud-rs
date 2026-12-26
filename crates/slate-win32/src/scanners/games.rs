@@ -825,6 +825,12 @@ fn find_riot_client_exe() -> Option<String> {
     fallback.is_file().then(|| fallback.to_string_lossy().into_owned())
 }
 
+fn is_riot_uninstall_key(key_name: &str) -> bool {
+    key_name
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Riot Game "))
+}
+
 fn find_riot_games(
     riot_client_exe: Option<&str>,
     excluded: &[String],
@@ -838,7 +844,7 @@ fn find_riot_games(
 
     let mut games = Vec::new();
     for key_name in list_reg_subkeys(HKEY_CURRENT_USER, UNINSTALL_ROOT) {
-        if key_name.len() < 10 || !key_name[..10].eq_ignore_ascii_case("Riot Game ") {
+        if !is_riot_uninstall_key(&key_name) {
             continue;
         }
         let subkey = format!(r"{UNINSTALL_ROOT}\{key_name}");
@@ -3136,5 +3142,15 @@ mod tests {
         assert!(report.platforms.iter().all(|p| p.available));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn riot_uninstall_key_check_handles_non_ascii_utf8_keys() {
+        let cjk = "腾讯游戏客户端";
+        assert!(!cjk.is_char_boundary(10));
+        assert!(!is_riot_uninstall_key(cjk));
+        assert!(!is_riot_uninstall_key("英雄联盟"));
+        assert!(is_riot_uninstall_key("Riot Game valorant.live"));
+        assert!(is_riot_uninstall_key("riot game league_of_legends.live"));
     }
 }

@@ -29,7 +29,8 @@ pub use apps::{
 pub use config::{
     AppsSourceMode, Config, ConfigLoader, CustomDnsEntry, DEFAULT_CARD_CORNER_RADIUS,
     DEFAULT_TELEMETRY_POLL_MS, DiskDisplayMode, DiskIoScale, GradientStop, HistoryRing,
-    LayoutPlacement, MAX_CARD_CORNER_RADIUS, MAX_CARD_OPACITY_PCT, MAX_TELEMETRY_POLL_MS,
+    LayoutPlacement, MAX_CARD_CORNER_RADIUS, MAX_CARD_OPACITY_PCT, MAX_CONFIG_IMPORT_BYTES,
+    MAX_TELEMETRY_POLL_MS,
     MIN_BATTERY_SLOW_POLL_MS, MIN_CARD_OPACITY_PCT, MIN_TELEMETRY_POLL_MS, OpacityPreset,
     QuickPreset, Rgba, SecondaryContrast, SensorProvider, StatCardStyle, ThemeId, ThemePalette,
     TrafficScale, UiScale, VisualizerDecay, VisualizerStyle, default_cache_dir,

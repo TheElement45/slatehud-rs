@@ -266,8 +266,21 @@ impl PlayerPreference {
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    if s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let split = s.len().checked_sub(suffix.len())?;
+    if s.get(split..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+    {
+        s.get(..split)
     } else {
         None
     }
@@ -492,8 +505,10 @@ pub fn friendly_player_name(id: &str) -> String {
             s = pkg;
         }
     }
-    if s.len() > 4 && s[s.len() - 4..].eq_ignore_ascii_case(".exe") {
-        s = &s[..s.len() - 4];
+    if let Some(stem) = strip_suffix_ignore_ascii_case(s, ".exe")
+        && !stem.is_empty()
+    {
+        s = stem;
     }
     clean_media_text(s, "Media player")
 }
@@ -617,8 +632,10 @@ pub fn candidate_process_names(aumid: &str) -> Vec<String> {
     {
         base = &base[..underscore];
     }
-    if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
-        base = &base[..base.len() - 4];
+    if let Some(stem) = strip_suffix_ignore_ascii_case(base, ".exe")
+        && !stem.is_empty()
+    {
+        base = stem;
     }
     push_unique(&mut names, base.trim());
     names
@@ -1473,5 +1490,23 @@ mod tests {
         assert!(score_focus_window("My Song - YouTube Music - Brave", "brave.exe", "My Song") > 100);
         assert!(is_safe_uwp_aumid("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"));
         assert!(!is_safe_uwp_aumid("bad & calc.exe"));
+    }
+
+    #[test]
+    fn media_helpers_handle_non_ascii_utf8_boundaries() {
+        // `"QQ音乐"` is 8 bytes; `len - 4 = 4` falls mid-character of `'音'`.
+        assert_eq!(friendly_player_name("QQ音乐"), "QQ音乐");
+        assert_eq!(friendly_player_name("网易云.EXE"), "网易云");
+        assert_eq!(candidate_process_names("QQ音乐"), vec!["QQ音乐".to_string()]);
+        assert_eq!(candidate_process_names("网易云.exe"), vec!["网易云".to_string()]);
+
+        // Prefix stripping against multi-byte UTF-8 crossing byte index 5 (`LOCK=`) / 7 (`PREFER=`).
+        let pref_cjk = PlayerPreference::parse("音乐播放器");
+        assert!(!pref_cjk.locked);
+        assert_eq!(pref_cjk.id, "音乐播放器");
+
+        let pref_locked = PlayerPreference::parse("lock=QQ音乐");
+        assert!(pref_locked.locked);
+        assert_eq!(pref_locked.id, "QQ音乐");
     }
 }

@@ -263,6 +263,12 @@ impl NetworkCardView {
         cx.notify();
     }
 
+    /// Immediately retargets traffic bars when `Auto`/`Fixed` or ceiling settings change.
+    pub fn on_scale_config_changed(&mut self, cx: &mut Context<Self>) {
+        self.last_sig = None;
+        self.on_telemetry_tick(cx);
+    }
+
     pub fn on_telemetry_tick(&mut self, cx: &mut Context<Self>) {
         let (animate, up_pct, down_pct, next_sig) = {
             let st = self.state.borrow();
@@ -341,18 +347,7 @@ impl NetworkCardView {
     }
 
     fn cycle_ping_host(state: &Rc<RefCell<AppState>>, cx: &mut gpui::App) {
-        mutate_config(state, cx, |c| {
-            let custom = c.net_ping_custom_host.trim().to_string();
-            let active = c.effective_ping_host().to_string();
-            if active == "1.1.1.1" {
-                c.net_ping_host = "8.8.8.8".to_string();
-                c.net_ping_custom_host.clear();
-            } else if active == "8.8.8.8" && !custom.is_empty() {
-                c.net_ping_host = custom;
-            } else {
-                c.net_ping_host = "1.1.1.1".to_string();
-            }
-        });
+        mutate_config(state, cx, |c| c.cycle_ping_host());
     }
 
     fn open_menu(&self, cx: &mut gpui::App) {
