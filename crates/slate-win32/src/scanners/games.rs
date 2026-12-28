@@ -591,6 +591,8 @@ pub fn scan_games(opts: &GameScanOptions) -> Result<GameScanReport> {
             game.title = ov.title;
             if let Some(cat) = ov.category {
                 game.category = cat;
+            } else if game.category == GameCategory::Other {
+                game.category = categorize_game_by_title(&game.title);
             }
             game.path = ov.path;
             if !ov.arguments.is_empty() {
@@ -894,6 +896,9 @@ fn find_riot_games(
             String::new()
         };
 
+        let category = ov
+            .category
+            .unwrap_or_else(|| categorize_game_by_title(&ov.title));
         games.push(build_game_record(
             prod.id,
             ov.title,
@@ -901,7 +906,7 @@ fn find_riot_games(
             "riot:hkcu_uninstall".to_string(),
             GameSourceKind::Riot,
             folder_path.to_string_lossy().into_owned(),
-            ov.category.unwrap_or(GameCategory::Other),
+            category,
             arguments,
             ov.working_dir,
             "platform".to_string(),
@@ -1021,6 +1026,9 @@ fn find_gog_games(
             String::new()
         };
 
+        let category = ov
+            .category
+            .unwrap_or_else(|| categorize_game_by_title(&ov.title));
         games.push(build_game_record(
             id,
             ov.title,
@@ -1028,7 +1036,7 @@ fn find_gog_games(
             "gog:hklm_wow6432".to_string(),
             GameSourceKind::Gog,
             folder.to_string_lossy().into_owned(),
-            ov.category.unwrap_or(GameCategory::Other),
+            category,
             ov.arguments,
             work_dir,
             "platform".to_string(),
@@ -1120,6 +1128,9 @@ fn find_ubisoft_games(
             discovered_icon_exes.insert(folder.to_string_lossy().to_ascii_lowercase(), best_ico);
         }
 
+        let category = ov
+            .category
+            .unwrap_or_else(|| categorize_game_by_title(&ov.title));
         games.push(build_game_record(
             id,
             ov.title,
@@ -1127,7 +1138,7 @@ fn find_ubisoft_games(
             "ubisoft:hklm_wow6432".to_string(),
             GameSourceKind::Ubisoft,
             folder.to_string_lossy().into_owned(),
-            ov.category.unwrap_or(GameCategory::Other),
+            category,
             ov.arguments,
             ov.working_dir,
             "platform".to_string(),
@@ -1244,6 +1255,9 @@ fn find_battlenet_games(
             }
         }
 
+        let category = ov
+            .category
+            .unwrap_or_else(|| categorize_game_by_title(&ov.title));
         games.push(build_game_record(
             id,
             ov.title,
@@ -1251,7 +1265,7 @@ fn find_battlenet_games(
             "battlenet:hklm_wow6432".to_string(),
             GameSourceKind::BattleNet,
             folder.to_string_lossy().into_owned(),
-            ov.category.unwrap_or(GameCategory::Other),
+            category,
             ov.arguments,
             ov.working_dir,
             "platform".to_string(),
@@ -1339,6 +1353,9 @@ fn find_xbox_games(
             discovered_icon_exes.insert(content_dir.to_string_lossy().to_ascii_lowercase(), exe.clone());
         }
 
+        let category = ov
+            .category
+            .unwrap_or_else(|| categorize_game_by_title(&ov.title));
         games.push(build_game_record(
             id,
             ov.title,
@@ -1346,7 +1363,7 @@ fn find_xbox_games(
             src_id.to_string(),
             GameSourceKind::Xbox,
             content_dir.to_string_lossy().into_owned(),
-            ov.category.unwrap_or(GameCategory::Other),
+            category,
             ov.arguments,
             ov.working_dir,
             "platform".to_string(),
@@ -1580,7 +1597,7 @@ fn find_steam_games(
         let category = ov
             .category
             .or_else(|| genres.steam_category(&parsed.app_id))
-            .unwrap_or(GameCategory::Other);
+            .unwrap_or_else(|| categorize_game_by_title(&ov.title));
         games.push(build_game_record(
             id,
             ov.title,
@@ -1635,6 +1652,9 @@ fn find_epic_v2_games(
         if ov.category == Some(GameCategory::Hide) {
             continue;
         }
+        let category = ov
+            .category
+            .unwrap_or_else(|| categorize_game_by_title(&ov.title));
         games.push(build_game_record(
             m.id,
             ov.title,
@@ -1642,7 +1662,7 @@ fn find_epic_v2_games(
             src_id.to_string(),
             GameSourceKind::Epic,
             folder.to_string_lossy().into_owned(),
-            ov.category.unwrap_or(GameCategory::Other),
+            category,
             ov.arguments,
             ov.working_dir,
             "platform".to_string(),
@@ -1688,6 +1708,9 @@ fn find_epic_v1_games(
         if ov.category == Some(GameCategory::Hide) {
             continue;
         }
+        let category = ov
+            .category
+            .unwrap_or_else(|| categorize_game_by_title(&ov.title));
         games.push(build_game_record(
             m.id,
             ov.title,
@@ -1695,7 +1718,7 @@ fn find_epic_v1_games(
             src_id.to_string(),
             GameSourceKind::Epic,
             folder.to_string_lossy().into_owned(),
-            ov.category.unwrap_or(GameCategory::Other),
+            category,
             ov.arguments,
             ov.working_dir,
             "platform".to_string(),
@@ -1871,6 +1894,8 @@ fn find_folder_games(
             }
         }
 
+        let resolved_category =
+            category.unwrap_or_else(|| categorize_game_by_title(&ov.title));
         games.push(build_game_record(
             id,
             ov.title,
@@ -1878,7 +1903,7 @@ fn find_folder_games(
             src_id.to_string(),
             kind,
             folder_str,
-            category.unwrap_or(GameCategory::Other),
+            resolved_category,
             ov.arguments,
             ov.working_dir,
             confidence,
@@ -1960,7 +1985,7 @@ fn find_shortcut_games(
                 let category = ov
                     .category
                     .or_else(|| genres.steam_category(app_id))
-                    .unwrap_or(GameCategory::Other);
+                    .unwrap_or_else(|| categorize_game_by_title(&ov.title));
                 let id = if ov.path != url
                     || !ov.arguments.is_empty()
                     || !ov.working_dir.is_empty()
@@ -2038,6 +2063,9 @@ fn find_shortcut_games(
                 } else {
                     Vec::new()
                 };
+                let category = ov
+                    .category
+                    .unwrap_or_else(|| categorize_game_by_title(&ov.title));
                 games.push(build_game_record(
                     final_id,
                     ov.title,
@@ -2045,7 +2073,7 @@ fn find_shortcut_games(
                     src_id.to_string(),
                     GameSourceKind::Desktop,
                     dir.to_string_lossy().into_owned(),
-                    ov.category.unwrap_or(GameCategory::Other),
+                    category,
                     ov.arguments,
                     ov.working_dir,
                     conf.to_string(),
@@ -2141,6 +2169,8 @@ fn find_shortcut_games(
                 aliases.push(file_str.clone());
             }
 
+            let resolved_category =
+                category.unwrap_or_else(|| categorize_game_by_title(&ov.title));
             let mut rec = build_game_record(
                 sc_id,
                 ov.title,
@@ -2148,7 +2178,7 @@ fn find_shortcut_games(
                 src_id.to_string(),
                 GameSourceKind::Desktop,
                 folder.to_string_lossy().into_owned(),
-                category.unwrap_or(GameCategory::Other),
+                resolved_category,
                 ov.arguments.clone(),
                 ov.working_dir.clone(),
                 confidence,
@@ -3152,5 +3182,71 @@ mod tests {
         assert!(!is_riot_uninstall_key("英雄联盟"));
         assert!(is_riot_uninstall_key("Riot Game valorant.live"));
         assert!(is_riot_uninstall_key("riot game league_of_legends.live"));
+    }
+
+    #[test]
+    fn blank_category_override_allows_title_fallback_while_explicit_other_sticks() {
+        let base = std::env::temp_dir().join(format!(
+            "slatehud_blank_cat_override_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let games_root = base.join("Games");
+        let ac8 = games_root.join("ACE COMBAT 8 WINGS OF THEVE");
+        let ac8_bin = ac8.join(r"Game\Binaries\Win64");
+        let cod = games_root.join("Call of Duty Test");
+        let data_dir = base.join("data");
+        let cache_dir = base.join("cache");
+        fs::create_dir_all(&ac8_bin).unwrap();
+        fs::create_dir_all(&cod).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(ac8_bin.join("AceCombat8.exe"), b"MZ").unwrap();
+        fs::write(cod.join("cod.exe"), b"MZ").unwrap();
+
+        let overrides_path = data_dir.join("games-overrides.txt");
+        fs::write(
+            &overrides_path,
+            "ACE COMBAT 8 WINGS OF THEVE | | | Game\\Binaries\\Win64\\AceCombat8.exe\nCall of Duty Test | | OTHER | cod.exe\n",
+        )
+        .unwrap();
+
+        let opts = GameScanOptions {
+            games_root,
+            extra_game_roots: Vec::new(),
+            excluded_drives: Vec::new(),
+            xxmi_launcher: None,
+            desktop_games_dir: Some(base.join("empty_desktop_games")),
+            icon_cache_dir: cache_dir.join("GameIcons"),
+            data_dir,
+            cache_dir,
+            overrides_path: Some(overrides_path),
+            favorites_path: None,
+            preferences_path: None,
+            recent_path: None,
+            manual_games_path: None,
+            favorite_limit: 8,
+            no_network: true,
+            extract_icons: false,
+        };
+
+        let report = scan_games(&opts).unwrap();
+        let ac8_rec = report
+            .games
+            .iter()
+            .find(|g| g.title == "ACE COMBAT 8 WINGS OF THEVE")
+            .unwrap();
+        assert!(ac8_rec.override_applied);
+        assert_eq!(ac8_rec.category, GameCategory::Action);
+
+        let cod_rec = report
+            .games
+            .iter()
+            .find(|g| g.title == "Call of Duty Test")
+            .unwrap();
+        assert!(cod_rec.override_applied);
+        assert_eq!(cod_rec.category, GameCategory::Other);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

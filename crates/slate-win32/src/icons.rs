@@ -330,7 +330,7 @@ fn hbitmap_to_rgba128(hbm: HBITMAP) -> Result<RgbaImage> {
 
     let mut has_alpha = false;
     let mut seems_premultiplied = true;
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         px.swap(0, 2); // BGRA -> RGBA
         let a = px[3];
         if a != 0 {
@@ -342,11 +342,11 @@ fn hbitmap_to_rgba128(hbm: HBITMAP) -> Result<RgbaImage> {
     }
 
     if !has_alpha {
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
     } else if seems_premultiplied {
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             let a = u16::from(px[3]);
             if a > 0 && a < 255 {
                 let half = a / 2;
@@ -535,7 +535,7 @@ fn read_color_icon(hdc: HDC, hbm_color: HBITMAP, hbm_mask: HBITMAP) -> Result<Rg
     let mut pixels = read_bitmap_bgra_topdown(hdc, hbm_color, w, h)?;
 
     let mut has_alpha = false;
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         px.swap(0, 2); // BGRA -> RGBA
         if px[3] != 0 {
             has_alpha = true;
@@ -549,7 +549,12 @@ fn read_color_icon(hdc: HDC, hbm_color: HBITMAP, hbm_mask: HBITMAP) -> Result<Rg
             && mh == h
             && let Ok(mask_bgra) = read_bitmap_bgra_topdown(hdc, hbm_mask, w, h)
         {
-            for (px, mk) in pixels.chunks_exact_mut(4).zip(mask_bgra.chunks_exact(4)) {
+            for (px, mk) in pixels
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(mask_bgra.as_chunks::<4>().0)
+            {
                 // Monochrome AND mask expanded to 32-bit RGB: 0 = opaque, non-zero (white) = transparent.
                 px[3] = if mk[0] == 0 && mk[1] == 0 && mk[2] == 0 {
                     255
@@ -558,7 +563,7 @@ fn read_color_icon(hdc: HDC, hbm_color: HBITMAP, hbm_mask: HBITMAP) -> Result<Rg
                 };
             }
         } else {
-            for px in pixels.chunks_exact_mut(4) {
+            for px in pixels.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
         }

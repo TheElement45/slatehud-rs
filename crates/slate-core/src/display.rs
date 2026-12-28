@@ -60,6 +60,7 @@ impl MonitorKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorInfo {
     pub device_name: String,
+    pub device_path: String,
     pub friendly_name: String,
     pub kind: MonitorKind,
     pub is_primary: bool,
@@ -194,50 +195,6 @@ pub fn pick_monitor_for_rect<'a>(monitors: &'a [MonitorInfo], rect: &PixelRect) 
         .map(|(_, m)| m)
 }
 
-/// Evaluates whether a foreground window frame covers a monitor or is maximized
-/// with an auto-hide taskbar.
-pub fn frame_covers_monitor(
-    frame: &PixelRect,
-    monitor: &MonitorInfo,
-    is_maximized: bool,
-    taskbar_autohide: bool,
-) -> Option<FullscreenReason> {
-    if frame.width() <= 0 || frame.height() <= 0 {
-        return None;
-    }
-
-    const COVER_TOLERANCE_PX: i32 = 2;
-    let covers_full = frame.left <= monitor.bounds.left + COVER_TOLERANCE_PX
-        && frame.top <= monitor.bounds.top + COVER_TOLERANCE_PX
-        && frame.right >= monitor.bounds.right - COVER_TOLERANCE_PX
-        && frame.bottom >= monitor.bounds.bottom - COVER_TOLERANCE_PX;
-
-    if covers_full && !is_maximized {
-        return Some(FullscreenReason::CoversMonitor);
-    }
-
-    if is_maximized && taskbar_autohide {
-        // When the taskbar auto-hides, a maximized window leaves a 1–4 px edge strip
-        // for the hidden taskbar trigger.
-        const AUTOHIDE_TOLERANCE_PX: i32 = 4;
-        let covers_autohide = frame.left <= monitor.bounds.left + AUTOHIDE_TOLERANCE_PX
-            && frame.top <= monitor.bounds.top + AUTOHIDE_TOLERANCE_PX
-            && frame.right >= monitor.bounds.right - AUTOHIDE_TOLERANCE_PX
-            && frame.bottom >= monitor.bounds.bottom - AUTOHIDE_TOLERANCE_PX;
-        if covers_autohide {
-            return Some(FullscreenReason::MaximizedAutoHideTaskbar);
-        }
-    }
-
-    if covers_full {
-        // Some borderless fullscreen windows report WS_MAXIMIZE while covering the
-        // entire physical monitor (including over a non-autohide taskbar).
-        return Some(FullscreenReason::CoversMonitor);
-    }
-
-    None
-}
-
 /// Fraction (`0.0..=1.0`) of `monitor_bounds` covered by `frame`.
 pub fn frame_coverage_ratio(frame: &PixelRect, monitor_bounds: &PixelRect) -> f64 {
     let mw = i64::from(monitor_bounds.width());
@@ -254,22 +211,32 @@ pub const FULLSCREEN_COVERAGE_THRESHOLD: f64 = 0.95;
 
 /// Multi-window monitor coverage classifier used by `DisplayProbe`'s `EnumWindows` scan.
 ///
-/// - Checks `is_maximized` (`IsZoomed`) first: maximized windows always classify as
-///   `FullscreenReason::MaximizedAutoHideTaskbar`, even when an auto-hide taskbar lets them
-///   cover 99.8%–100% of `monitor.bounds`, so `layout_move_on_maximized = false` is honored
-///   and fullscreen Visualizer hiding is not falsely triggered.
+/// - Maximized (`IsZoomed`) windows classify as `FullscreenReason::CoversMonitor` ONLY when
+///   their frame covers all 4 edges of `monitor.bounds` (within 2 px tolerance) AND either
+///   `monitor.work_area != monitor.bounds` (covering over a visible taskbar) or `is_borderless`
+///   (lacking `WS_CAPTION`, distinguishing borderless `WS_MAXIMIZE` games from normal captioned
+///   maximized browsers on an auto-hide taskbar). Otherwise they classify as
+///   `FullscreenReason::MaximizedAutoHideTaskbar`.
 /// - Non-maximized windows covering `>= 95%` of `monitor.bounds` classify as
 ///   `FullscreenReason::CoversMonitor`.
 pub fn window_covers_monitor(
     frame: &PixelRect,
     monitor: &MonitorInfo,
     is_maximized: bool,
-    _taskbar_autohide: bool,
+    is_borderless: bool,
 ) -> Option<FullscreenReason> {
     if frame.width() <= 0 || frame.height() <= 0 || frame.intersection_area(&monitor.bounds) <= 0 {
         return None;
     }
     if is_maximized {
+        const COVER_TOLERANCE_PX: i32 = 2;
+        let covers_all_edges = frame.left <= monitor.bounds.left + COVER_TOLERANCE_PX
+            && frame.top <= monitor.bounds.top + COVER_TOLERANCE_PX
+            && frame.right >= monitor.bounds.right - COVER_TOLERANCE_PX
+            && frame.bottom >= monitor.bounds.bottom - COVER_TOLERANCE_PX;
+        if covers_all_edges && (monitor.work_area != monitor.bounds || is_borderless) {
+            return Some(FullscreenReason::CoversMonitor);
+        }
         return Some(FullscreenReason::MaximizedAutoHideTaskbar);
     }
     if frame_coverage_ratio(frame, &monitor.bounds) >= FULLSCREEN_COVERAGE_THRESHOLD {
@@ -350,6 +317,8 @@ mod tests {
     fn sample_monitor(bounds: PixelRect, work_area: PixelRect) -> MonitorInfo {
         MonitorInfo {
             device_name: r"\\.\DISPLAY1".to_string(),
+            device_path: r"\\?\DISPLAY#TEST001#5&1234&0&UID1#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+                .to_string(),
             friendly_name: "Built-in Display".to_string(),
             kind: MonitorKind::Laptop,
             is_primary: true,
@@ -382,32 +351,6 @@ mod tests {
     }
 
     #[test]
-    fn frame_coverage_distinguishes_normal_maximized_and_fullscreen() {
-        let monitor = sample_monitor(
-            PixelRect::new(0, 0, 1920, 1080),
-            PixelRect::new(0, 0, 1920, 1032),
-        );
-
-        // Normal maximized window leaving room for visible taskbar does NOT trigger.
-        let work_maximized = PixelRect::new(0, 0, 1920, 1032);
-        assert_eq!(frame_covers_monitor(&work_maximized, &monitor, true, false), None);
-
-        // Borderless fullscreen covering monitor triggers CoversMonitor.
-        let full = PixelRect::new(0, 0, 1920, 1080);
-        assert_eq!(
-            frame_covers_monitor(&full, &monitor, false, false),
-            Some(FullscreenReason::CoversMonitor)
-        );
-
-        // Maximized with auto-hide taskbar leaving 2px edge triggers MaximizedAutoHideTaskbar.
-        let autohide_max = PixelRect::new(0, 0, 1920, 1078);
-        assert_eq!(
-            frame_covers_monitor(&autohide_max, &monitor, true, true),
-            Some(FullscreenReason::MaximizedAutoHideTaskbar)
-        );
-    }
-
-    #[test]
     fn pick_monitor_selects_largest_overlap() {
         let m1 = sample_monitor(
             PixelRect::new(0, 0, 1920, 1080),
@@ -431,52 +374,76 @@ mod tests {
 
     #[test]
     fn window_covers_monitor_handles_maximized_and_95_pct_borderless() {
-        let monitor = sample_monitor(
+        let visible_tb = sample_monitor(
             PixelRect::new(0, 0, 1920, 1080),
             PixelRect::new(0, 0, 1920, 1032),
         );
+        let autohide_tb = sample_monitor(
+            PixelRect::new(0, 0, 1920, 1080),
+            PixelRect::new(0, 0, 1920, 1080),
+        );
 
-        // Standard maximized window with visible taskbar classifies as MaximizedAutoHideTaskbar.
+        // 1. Normal maximized window on 1080p with 48 px taskbar (~95.6% area) stays MaximizedAutoHideTaskbar.
         let work_maximized = PixelRect::new(0, 0, 1920, 1032);
+        assert!(frame_coverage_ratio(&work_maximized, &visible_tb.bounds) >= 0.95);
         assert_eq!(
-            window_covers_monitor(&work_maximized, &monitor, true, false),
+            window_covers_monitor(&work_maximized, &visible_tb, true, false),
             Some(FullscreenReason::MaximizedAutoHideTaskbar)
         );
 
-        // Maximized window covering 100% of monitor (auto-hide taskbar) must NOT become CoversMonitor.
+        // 2. Borderless WS_MAXIMIZE covering full 1920x1080 over visible taskbar -> CoversMonitor.
         let full = PixelRect::new(0, 0, 1920, 1080);
         assert_eq!(
-            window_covers_monitor(&full, &monitor, true, true),
+            window_covers_monitor(&full, &visible_tb, true, true),
+            Some(FullscreenReason::CoversMonitor)
+        );
+        // Even with 2 px tolerance on edges over visible taskbar -> CoversMonitor.
+        let full_tol = PixelRect::new(2, 2, 1918, 1078);
+        assert_eq!(
+            window_covers_monitor(&full_tol, &visible_tb, true, true),
+            Some(FullscreenReason::CoversMonitor)
+        );
+
+        // 3. Borderless WS_MAXIMIZE on auto-hide taskbar -> CoversMonitor.
+        assert_eq!(
+            window_covers_monitor(&full, &autohide_tb, true, true),
+            Some(FullscreenReason::CoversMonitor)
+        );
+
+        // 4. Normal maximized captioned browser on auto-hide taskbar -> MaximizedAutoHideTaskbar.
+        assert_eq!(
+            window_covers_monitor(&full, &autohide_tb, true, false),
             Some(FullscreenReason::MaximizedAutoHideTaskbar)
         );
+        let autohide_max = PixelRect::new(0, 0, 1920, 1078);
         assert_eq!(
-            window_covers_monitor(&full, &monitor, true, false),
+            window_covers_monitor(&autohide_max, &autohide_tb, true, false),
             Some(FullscreenReason::MaximizedAutoHideTaskbar)
         );
 
         // Non-maximized borderless fullscreen covering 100% triggers CoversMonitor.
         assert_eq!(
-            window_covers_monitor(&full, &monitor, false, false),
+            window_covers_monitor(&full, &visible_tb, false, true),
             Some(FullscreenReason::CoversMonitor)
         );
 
         // Small floating window does not cover monitor.
         let floating = PixelRect::new(100, 100, 1100, 800);
-        assert_eq!(window_covers_monitor(&floating, &monitor, false, false), None);
+        assert_eq!(window_covers_monitor(&floating, &visible_tb, false, false), None);
 
-        // Borderless window covering ~96% of monitor triggers CoversMonitor.
+        // Non-maximized borderless window covering ~96% of monitor triggers CoversMonitor.
         let borderless_96 = PixelRect::new(10, 10, 1900, 1056);
-        assert!(frame_coverage_ratio(&borderless_96, &monitor.bounds) >= 0.95);
+        assert!(frame_coverage_ratio(&borderless_96, &visible_tb.bounds) >= 0.95);
         assert_eq!(
-            window_covers_monitor(&borderless_96, &monitor, false, false),
+            window_covers_monitor(&borderless_96, &visible_tb, false, true),
             Some(FullscreenReason::CoversMonitor)
         );
 
         // Non-maximized window covering 90% does not trigger.
         let large_window_90 = PixelRect::new(0, 0, 1920, 972);
-        assert!(frame_coverage_ratio(&large_window_90, &monitor.bounds) < 0.95);
+        assert!(frame_coverage_ratio(&large_window_90, &visible_tb.bounds) < 0.95);
         assert_eq!(
-            window_covers_monitor(&large_window_90, &monitor, false, false),
+            window_covers_monitor(&large_window_90, &visible_tb, false, false),
             None
         );
     }

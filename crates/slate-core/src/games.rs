@@ -2606,6 +2606,8 @@ pub fn categorize_game_by_title(title: &str) -> GameCategory {
         "call of duty",
         "far cry",
         "ace combat",
+        "grand theft auto",
+        "gta",
         "battlefield",
         "apex legends",
         "valorant",
@@ -3697,5 +3699,16 @@ steam:730 | CS2 Bare ID | ACTION |
         assert_eq!(manifests.len(), 1);
         assert_eq!(manifests[0].title, "Hades II");
         assert_eq!(manifests[0].install_dir, r"D:\Games\HadesII");
+    }
+
+    #[test]
+    fn categorize_game_by_title_matches_gta_and_respects_word_boundaries() {
+        assert_eq!(categorize_game_by_title("Grand Theft Auto VI"), GameCategory::Action);
+        assert_eq!(categorize_game_by_title("GTA V"), GameCategory::Action);
+        assert_eq!(
+            categorize_game_by_title("ACE COMBAT 8 WINGS OF THEVE"),
+            GameCategory::Action
+        );
+        assert_eq!(categorize_game_by_title("ragtag"), GameCategory::Other);
     }
 }

@@ -31,7 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MA_NOACTIVATE, MSLLHOOKSTRUCT, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_SIZE, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WA_INACTIVE, WH_MOUSE_LL, WINDOWPOS,
+    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WA_INACTIVE, WH_MOUSE_LL, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WINDOWPOS,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
     WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_RBUTTONDOWN, WM_SYSCOMMAND, WM_TIMER,
     WM_WINDOWPOSCHANGING, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
@@ -933,6 +934,128 @@ pub fn monitor_scale_at_point(x: i32, y: i32) -> f32 {
     }
 }
 
+/// Computes a centered physical pixel rect for a window of outer size `(outer_w, outer_h)`
+/// clamped cleanly inside `work_area`.
+pub fn compute_centered_window_rect(
+    work_area: PixelRect,
+    outer_w: i32,
+    outer_h: i32,
+) -> PixelRect {
+    let wa_w = work_area.width().max(1);
+    let wa_h = work_area.height().max(1);
+    let clamped_w = outer_w.max(1).min(wa_w);
+    let clamped_h = outer_h.max(1).min(wa_h);
+    let left = (work_area.left + (wa_w - clamped_w) / 2)
+        .clamp(work_area.left, work_area.right - clamped_w);
+    let top = (work_area.top + (wa_h - clamped_h) / 2)
+        .clamp(work_area.top, work_area.bottom - clamped_h);
+    PixelRect::new(left, top, left + clamped_w, top + clamped_h)
+}
+
+/// Centers a top-level framed window (`WindowKind::Normal`) on `work_area` at `target_dpi_x`,
+/// clamping to `work_area`, re-applying once if a cross-monitor `WM_DPICHANGED` alters the
+/// rect, and showing the window cleanly without flashing on the primary monitor.
+pub fn center_window_on_work_area(
+    hwnd_raw: isize,
+    work_area: PixelRect,
+    logical_w: f32,
+    logical_h: f32,
+    target_dpi_x: u32,
+) {
+    use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
+
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    // SAFETY: validate owned top-level HWND before querying styles or mutating bounds.
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return;
+    }
+    if work_area.width() <= 0 || work_area.height() <= 0 {
+        return;
+    }
+
+    let dpi = if target_dpi_x > 0 { target_dpi_x } else { 96 };
+    let dpi_scale = dpi as f32 / 96.0;
+    let client_w = (logical_w * dpi_scale).round().max(1.0) as i32;
+    let client_h = (logical_h * dpi_scale).round().max(1.0) as i32;
+
+    // SAFETY: read-only style queries on validated HWND.
+    let style = WINDOW_STYLE(unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32);
+    let ex_style = WINDOW_EX_STYLE(unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32);
+    let mut frame = RECT {
+        left: 0,
+        top: 0,
+        right: client_w,
+        bottom: client_h,
+    };
+    // SAFETY: `frame` is a valid stack `RECT` initialized to the desired physical client size.
+    let (outer_w, outer_h) = if unsafe {
+        AdjustWindowRectExForDpi(&mut frame, style, false, ex_style, dpi)
+    }
+    .is_ok()
+    {
+        (
+            (frame.right - frame.left).max(1),
+            (frame.bottom - frame.top).max(1),
+        )
+    } else {
+        (client_w, client_h)
+    };
+
+    let target = compute_centered_window_rect(work_area, outer_w, outer_h);
+    let w = target.width().max(1);
+    let h = target.height().max(1);
+
+    // Move while hidden so any cross-DPI WM_DPICHANGED adjustment happens offscreen.
+    // SAFETY: valid top-level HWND owned by this UI thread.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            target.left,
+            target.top,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+
+    // Re-apply once at destination DPI if WM_DPICHANGED altered position or size.
+    let mut cur = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut cur) }.is_ok()
+        && (cur.left != target.left
+            || cur.top != target.top
+            || cur.right - cur.left != w
+            || cur.bottom - cur.top != h)
+    {
+        // SAFETY: valid top-level HWND owned by this UI thread.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                target.left,
+                target.top,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    // Show centered window in place.
+    // SAFETY: valid top-level HWND owned by this UI thread.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
+        );
+    }
+}
+
 /// Positions a topmost borderless popup menu window in physical pixels, clamping it
 /// cleanly inside the nearest monitor's work area so short cards never clip menus.
 pub fn position_popup_window(hwnd_raw: isize, phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) {
@@ -1157,4 +1280,27 @@ unsafe extern "system" fn mouse_ll_proc(ncode: i32, wparam: WPARAM, lparam: LPAR
     }
     // SAFETY: always pass mouse input untouched to the hook chain.
     unsafe { CallNextHookEx(None, ncode, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn centered_window_rect_handles_positive_negative_and_undersized_work_areas() {
+        // Standard secondary monitor right of primary (2560x1400 work area).
+        let right_mon = PixelRect::new(1920, 0, 4480, 1400);
+        let r = compute_centered_window_rect(right_mon, 1000, 700);
+        assert_eq!(r, PixelRect::new(2700, 350, 3700, 1050));
+
+        // Secondary monitor left of primary (negative coordinates).
+        let left_mon = PixelRect::new(-1920, 0, 0, 1040);
+        let l = compute_centered_window_rect(left_mon, 780, 560);
+        assert_eq!(l, PixelRect::new(-1350, 240, -570, 800));
+
+        // Undersized work area clamps cleanly without overflowing bounds.
+        let small = PixelRect::new(100, 50, 700, 450); // 600x400
+        let c = compute_centered_window_rect(small, 1170, 840);
+        assert_eq!(c, small);
+    }
 }

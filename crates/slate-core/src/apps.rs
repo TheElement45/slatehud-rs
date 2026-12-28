@@ -985,7 +985,7 @@ pub fn build_app_entries(
                 .is_some_and(|p| p == disc_norm)
         })
         .collect();
-    extras.sort_by(|(a, _), (b, _)| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    extras.sort_by_cached_key(|(a, _)| a.to_ascii_lowercase());
 
     for (name, path) in extras {
         let category = categorize_app(name);
@@ -1030,7 +1030,7 @@ pub fn merge_extra_app_entries(
         .collect();
 
     let mut sorted_sm: Vec<&(String, PathBuf)> = start_menu_links.iter().collect();
-    sorted_sm.sort_by(|(a, _), (b, _)| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    sorted_sm.sort_by_cached_key(|(a, _)| a.to_ascii_lowercase());
 
     for (name, path) in sorted_sm {
         let stem_key = name.to_ascii_lowercase();

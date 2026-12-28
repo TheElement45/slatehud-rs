@@ -19,9 +19,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, HMENU, IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetForegroundWindow, SetMenuDefaultItem, SetWindowLongPtrW, SM_CXSMICON, SM_CYSMICON,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, UnregisterClassW, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
+    SPI_SETWORKAREA, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, UnregisterClassW, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -45,6 +46,7 @@ pub enum TrayEvent {
     ReloadLayout,
     TogglePrivacyMode,
     ToggleAutostart,
+    DisplayTopologyChanged,
     Quit,
 }
 
@@ -455,6 +457,20 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 
     match msg {
+        WM_DISPLAYCHANGE => {
+            if !ctx_ptr.is_null() {
+                let ctx = unsafe { &*ctx_ptr };
+                let _ = ctx.tx.try_send(TrayEvent::DisplayTopologyChanged);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SETTINGCHANGE => {
+            if wparam.0 == SPI_SETWORKAREA.0 as usize && !ctx_ptr.is_null() {
+                let ctx = unsafe { &*ctx_ptr };
+                let _ = ctx.tx.try_send(TrayEvent::DisplayTopologyChanged);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_CLOSE => {
             if !ctx_ptr.is_null() {
                 // SAFETY: remove tray icon before destroying its owner HWND; drop borrow first.

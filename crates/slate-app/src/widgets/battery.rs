@@ -86,8 +86,7 @@ impl BatteryCardView {
             if !st.is_card_visible(CardId::Battery) || st.hud_covered_by_fullscreen {
                 return;
             }
-            let animate =
-                st.cfg.ui_animations && !st.visualizer_hidden && !st.hud_covered_by_fullscreen;
+            let animate = st.cfg.ui_animations && !st.hud_covered_by_fullscreen;
             (animate, f32::from(st.battery.percent.unwrap_or(0)))
         };
         let started = self.bars.set_target("batt", pct, animate, Instant::now());

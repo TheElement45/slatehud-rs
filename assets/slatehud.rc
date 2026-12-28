@@ -4,8 +4,8 @@
 IDI_APP_ICON ICON "slatehud.ico"
 
 1 VERSIONINFO
-FILEVERSION 1,3,2,0
-PRODUCTVERSION 1,3,2,0
+FILEVERSION 1,4,0,0
+PRODUCTVERSION 1,4,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -18,12 +18,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "SlateHUD\0"
             VALUE "FileDescription", "SlateHUD Native Desktop Suite\0"
-            VALUE "FileVersion", "1.3.2\0"
+            VALUE "FileVersion", "1.4.0\0"
             VALUE "InternalName", "SlateHUD\0"
             VALUE "LegalCopyright", "MIT License\0"
             VALUE "OriginalFilename", "SlateHUD.exe\0"
             VALUE "ProductName", "SlateHUD\0"
-            VALUE "ProductVersion", "1.3.2\0"
+            VALUE "ProductVersion", "1.4.0\0"
         END
     END
     BLOCK "VarFileInfo"

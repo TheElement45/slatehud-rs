@@ -55,7 +55,7 @@ use crate::widgets::{
 };
 
 enum ShellEvent {
-    Display(DisplayEvent),
+    Display(Box<DisplayEvent>),
     Tray(TrayEvent),
     Accent((u8, u8, u8)),
     Visualizer(VisualizerSnapshot),
@@ -64,7 +64,7 @@ enum ShellEvent {
     AppsScanned(Box<AppScanReport>),
     GamesScanned(Box<GameScanReport>),
     Telemetry(Box<TelemetryTick>),
-    ConfigReloaded(Config),
+    ConfigReloaded(Box<Config>),
     DnsFeedback(String),
     ShortcutUpdated(ShortcutTaskResult),
     ConfigDialog(ConfigDialogResult),
@@ -293,7 +293,7 @@ fn run_telemetry_worker(
                 break;
             }
             Ok(WorkerCommand::UpdateConfig(next)) => {
-                cfg = next;
+                cfg = *next;
                 poll_ms_atomic.store(cfg.telemetry_poll_ms, Ordering::Release);
                 slow_batt_atomic.store(cfg.slow_poll_on_battery, Ordering::Release);
                 usage.set_reset_hour(cfg.daily_reset_hour);
@@ -613,7 +613,7 @@ pub fn run_shell(debug_desktop: bool) {
             loop {
                 let ev = select! {
                     recv(display_rx) -> msg => match msg {
-                        Ok(ev) => ShellEvent::Display(ev),
+                        Ok(ev) => ShellEvent::Display(Box::new(ev)),
                         Err(_) => break,
                     },
                     recv(tray_rx) -> msg => match msg {
@@ -666,7 +666,7 @@ pub fn run_shell(debug_desktop: bool) {
                         Err(_) => break,
                     },
                     recv(cfg_rx) -> msg => match msg {
-                        Ok(c) => ShellEvent::ConfigReloaded(c),
+                        Ok(c) => ShellEvent::ConfigReloaded(Box::new(c)),
                         Err(_) => break,
                     },
                     recv(dns_fb_rx) -> msg => match msg {
@@ -731,9 +731,9 @@ pub fn run_shell(debug_desktop: bool) {
                 layout_plan: initial_plan,
                 visualizer_hidden: false,
                 hud_covered_by_fullscreen: false,
+                headless_hidden: false,
                 applied_layout: None,
                 vis_caps_active: false,
-                target_dpi_scale: 1.0,
                 cpu: Default::default(),
                 gpu: None,
                 ram: Default::default(),
@@ -1061,9 +1061,11 @@ pub fn run_shell(debug_desktop: bool) {
                         ShellEvent::Display(display_ev) => {
                             let st = Rc::clone(&state_ev);
                             cx.update(|cx| {
-                                let (changed, uncovered, hud_covered, vis_hidden) = {
+                                let monitors_changed =
+                                    matches!(*display_ev, DisplayEvent::MonitorsChanged(_));
+                                let (changed, uncovered, hud_covered, vis_hidden, has_monitors) = {
                                     let mut s = st.borrow_mut();
-                                    match display_ev {
+                                    match *display_ev {
                                         DisplayEvent::MonitorsChanged(monitors) => {
                                             s.monitors = monitors;
                                             let (chg, unc) = s.apply_layout_if_changed();
@@ -1072,6 +1074,7 @@ pub fn run_shell(debug_desktop: bool) {
                                                 unc,
                                                 s.hud_covered_by_fullscreen,
                                                 s.visualizer_hidden || !s.cfg.show_visualizer,
+                                                !s.monitors.is_empty(),
                                             )
                                         }
                                         DisplayEvent::FullscreenStableChanged(fs) => {
@@ -1082,6 +1085,7 @@ pub fn run_shell(debug_desktop: bool) {
                                                 unc,
                                                 s.hud_covered_by_fullscreen,
                                                 s.visualizer_hidden || !s.cfg.show_visualizer,
+                                                !s.monitors.is_empty(),
                                             )
                                         }
                                         DisplayEvent::FullscreenRawChanged(fs) => {
@@ -1091,10 +1095,14 @@ pub fn run_shell(debug_desktop: bool) {
                                                 false,
                                                 s.hud_covered_by_fullscreen,
                                                 s.visualizer_hidden || !s.cfg.show_visualizer,
+                                                !s.monitors.is_empty(),
                                             )
                                         }
                                     }
                                 };
+                                if monitors_changed && has_monitors {
+                                    let _ = repin_all_widgets("monitors_changed");
+                                }
                                 if vis_hidden {
                                     reset_visualizer_if_hidden(&st, cx);
                                 }
@@ -1107,6 +1115,9 @@ pub fn run_shell(debug_desktop: bool) {
                                     }
                                 } else if uncovered {
                                     refresh_cards_after_uncover(&st, cx);
+                                }
+                                if monitors_changed {
+                                    notify_settings(&st, cx);
                                 }
                             });
                         }
@@ -1148,6 +1159,9 @@ pub fn run_shell(debug_desktop: bool) {
                                             eprintln!("[autostart] failed to update Run key: {err:#}");
                                         }
                                     }
+                                }
+                                TrayEvent::DisplayTopologyChanged => {
+                                    st.borrow().probe.request_refresh();
                                 }
                                 TrayEvent::Quit => {
                                     cx.update(|cx| cx.quit());
@@ -1449,7 +1463,7 @@ pub fn run_shell(debug_desktop: bool) {
                         ShellEvent::ConfigReloaded(next_cfg) => {
                             let st = Rc::clone(&state_ev);
                             cx.update(|cx| {
-                                apply_hot_reloaded_config(&st, next_cfg, cx);
+                                apply_hot_reloaded_config(&st, *next_cfg, cx);
                             });
                         }
                         ShellEvent::ShortcutUpdated(res) => {

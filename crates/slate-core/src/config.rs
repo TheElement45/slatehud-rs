@@ -147,6 +147,7 @@ pub enum LayoutPlacement {
     Auto,
     External,
     Laptop,
+    Specific,
 }
 
 /// Telemetry stat card presentation style.
@@ -871,6 +872,7 @@ pub struct Config {
     pub layout_move_on_maximized: bool,
     pub layout_external_id: String,
     pub layout_laptop_id: String,
+    pub layout_target_id: String,
     pub stat_card_style: StatCardStyle,
     pub theme: ThemeId,
     pub ui_animations: bool,
@@ -1006,6 +1008,7 @@ impl Default for Config {
             layout_move_on_maximized: false,
             layout_external_id: String::new(),
             layout_laptop_id: String::new(),
+            layout_target_id: String::new(),
             stat_card_style: StatCardStyle::Modern,
             theme: ThemeId::Default,
             ui_animations: false,
@@ -1157,6 +1160,7 @@ impl Config {
             .collect();
         self.layout_external_id = self.layout_external_id.trim().to_string();
         self.layout_laptop_id = self.layout_laptop_id.trim().to_string();
+        self.layout_target_id = self.layout_target_id.trim().to_string();
         self.net_ping_host = self.net_ping_host.trim().to_string();
         self.net_ping_custom_host = self.net_ping_custom_host.trim().to_string();
         if self.net_ping_host.is_empty()
@@ -1308,6 +1312,7 @@ impl Config {
         self.layout_move_on_maximized = d.layout_move_on_maximized;
         self.layout_external_id = d.layout_external_id;
         self.layout_laptop_id = d.layout_laptop_id;
+        self.layout_target_id = d.layout_target_id;
         self.show_system = d.show_system;
         self.show_disks = d.show_disks;
         self.show_network = d.show_network;
@@ -1916,9 +1921,10 @@ privacy_mode = true
             card_opacity_override: Some(62),
             card_corner_radius: 18,
             // Layout
-            layout_placement: LayoutPlacement::External,
+            layout_placement: LayoutPlacement::Specific,
             layout_wrap: true,
             layout_move_on_maximized: true,
+            layout_target_id: r"\\?\DISPLAY#DEL422B#5&1234&0&UID1#{e6f07b5f}".to_string(),
             show_system: false,
             show_disks: false,
             show_network: false,
@@ -1995,7 +2001,7 @@ privacy_mode = true
         assert_eq!(c.custom_accent_hex, d.custom_accent_hex);
         assert_eq!(c.card_opacity_override, d.card_opacity_override);
         assert_eq!(c.card_corner_radius, d.card_corner_radius);
-        assert_eq!(c.layout_placement, LayoutPlacement::External);
+        assert_eq!(c.layout_placement, LayoutPlacement::Specific);
         assert!(c.privacy_mode);
         assert_eq!(c.daily_reset_hour, 6);
 
@@ -2004,6 +2010,7 @@ privacy_mode = true
         assert_eq!(c.layout_placement, d.layout_placement);
         assert_eq!(c.layout_wrap, d.layout_wrap);
         assert_eq!(c.layout_move_on_maximized, d.layout_move_on_maximized);
+        assert_eq!(c.layout_target_id, d.layout_target_id);
         assert!(c.show_system && c.show_disks && c.show_network && c.show_battery);
         assert!(
             c.show_now_playing
@@ -2455,11 +2462,12 @@ privacy_mode = true
         let mut cfg = Config {
             ui_scale: UiScale::Compact,
             opacity_preset: OpacityPreset::Glass,
-            layout_placement: LayoutPlacement::External,
+            layout_placement: LayoutPlacement::Specific,
             layout_wrap: true,
             layout_move_on_maximized: true,
             layout_external_id: r"\\.\DISPLAY2".to_string(),
             layout_laptop_id: r"\\.\DISPLAY1".to_string(),
+            layout_target_id: r"\\?\DISPLAY#DEL422B#5&1234&0&UID1#{e6f07b5f}".to_string(),
             stat_card_style: StatCardStyle::Classic,
             theme: ThemeId::Cyberpunk,
             ui_animations: true,
@@ -2598,5 +2606,31 @@ privacy_mode = true
         let err = Config::import_json_file(&oversized_path).unwrap_err();
         assert!(err.to_string().contains("byte limit"), "unexpected err: {err:#}");
         let _ = fs::remove_file(&oversized_path);
+    }
+
+    #[test]
+    fn specific_layout_placement_toml_json_and_normalization() {
+        let toml_in = r#"
+layout_placement = "specific"
+layout_target_id = "  \\\\?\\DISPLAY#GIG2414#0  "
+"#;
+        let cfg = Config::from_toml_str(toml_in).unwrap();
+        assert_eq!(cfg.layout_placement, LayoutPlacement::Specific);
+        assert_eq!(cfg.layout_target_id, r"\\?\DISPLAY#GIG2414#0");
+
+        let serialized = cfg.to_toml_string().unwrap();
+        assert!(serialized.contains(r#"layout_placement = "specific""#));
+        let reparsed = Config::from_toml_str(&serialized).unwrap();
+        assert_eq!(cfg, reparsed);
+
+        let json = cfg.to_json_string().unwrap();
+        assert!(json.contains(r#""layout_placement": "specific""#));
+        let from_json = Config::from_json_bytes(json.as_bytes()).unwrap();
+        assert_eq!(cfg, from_json);
+
+        // Legacy TOML missing `layout_target_id` defaults cleanly to "".
+        let legacy = Config::from_toml_str(r#"layout_placement = "auto""#).unwrap();
+        assert_eq!(legacy.layout_placement, LayoutPlacement::Auto);
+        assert!(legacy.layout_target_id.is_empty());
     }
 }

@@ -377,9 +377,7 @@ impl BatteryMonitor {
             self.paths = enumerate_battery_paths();
             self.cached_info.clear();
             self.cached_info.resize(self.paths.len(), None);
-            self.paths_expire = Some(
-                now + Duration::from_secs(if self.paths.is_empty() { 60 } else { 60 }),
-            );
+            self.paths_expire = Some(now + Duration::from_secs(60));
             if self.paths.is_empty() && no_system_battery {
                 self.desktop_no_battery = true;
             }

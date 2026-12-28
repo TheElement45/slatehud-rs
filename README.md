@@ -84,7 +84,7 @@ Open the single-instance **`780×560` live-apply Settings window** from the syst
 - **9 built-in themes:** `Amber (Default)`, `Catppuccin Mocha`, `Cyberpunk`, `Daylight` (light mode with readability floors), `Gruvbox Dark`, `Monochrome Stealth`, `Nord Frost`, `Tokyo Night`, and `Windows Accent Sync`.
 - **Deep styling controls:** Custom `#RRGGBB` accent hex override, continuous card opacity slider (`40%–100%`), and continuous corner radius (`0–24 px`).
 - **Typography & legibility:** `Readable` (`1.125×`) and `Compact` (`1.0×`) UI scaling, `90%–120%` text scale, `Standard` / `High` / `Max` secondary contrast, and OpenType `tnum` tabular figures.
-- **Multi-monitor & fullscreen:** `Auto` / `External` / `Laptop` placement, per-card visibility reflow, screenshot-overlay exclusion, and **`Move on maximized`** (auto-hide taskbar and borderless fullscreen aware via per-monitor 2 s debouncing).
+- **Multi-monitor & fullscreen:** `Auto` / `External` / `Laptop` / `Specific` sticky monitor placement (detected-monitors picker & multi-monitor right-click menu), per-card visibility & portrait/narrow reflow, screenshot-overlay exclusion, and **`Move on maximized`** (auto-hide taskbar and borderless fullscreen aware via per-monitor 2 s debouncing).
 - **Polling & battery saver:** Configurable telemetry refresh rate (`0.5s–5s`) with lock-free atomic live sync and optional **Slow poll on battery** (`3s–5s` when unplugged).
 - **Streamer / Privacy Mode:** Masks IPs/DNS on **Network** and task text/menus on **Notes**, synced between Settings and the system tray menu.
 - **Presets, resets & backups:** One-click Quick Presets (`Slate Default`, `Minimal`, `High Readability`), per-section resets, 2-step Factory Reset, and off-thread native JSON **Export / Import** backups.
@@ -145,7 +145,7 @@ The workspace is split into three crates:
 
 | Crate | Safety Attribute | Responsibility |
 |---|---|---|
-| `crates/slate-core` | `#![forbid(unsafe_code)]` | Pure domain logic: config/presets/resets, 9 themes, 3-pass layout solver, display/fullscreen math, `S/D` usage, Notes store, media/visualizer DSP, Apps/Games models, legacy Rainmeter migrator. Zero Win32 or `gpui` deps. |
+| `crates/slate-core` | `#![forbid(unsafe_code)]` | Pure domain logic: config/presets/resets, 9 themes, monitor selection & responsive layout solver, display/fullscreen math, `S/D` usage, Notes store, media/visualizer DSP, Apps/Games models, legacy Rainmeter migrator. Zero Win32 or `gpui` deps. |
 | `crates/slate-win32` | `#![deny(unsafe_op_in_unsafe_fn)]` | All Win32/COM/WinRT/IOCTL/NVML/SHM/WASAPI/Registry code wrapped in RAII `Drop` guards and safe Rust APIs. |
 | `crates/slate-app` | `#![forbid(unsafe_code)]` | `gpui` shell, 9 card views, shared popup menu, `InlineTextInput`, `SettingsView`, CLI diagnostics, and `--apply-dns` entrypoint. |
 
@@ -161,7 +161,7 @@ SlateHUD was designed, directed, reviewed, and live-tested by the author with ex
 
 To keep quality and safety concrete and verifiable:
 - Core domain and UI crates enforce `#![forbid(unsafe_code)]`; Win32/COM/WinRT `unsafe` is isolated in `crates/slate-win32` under `#![deny(unsafe_op_in_unsafe_fn)]` with RAII `Drop` guards.
-- Automated unit tests cover core logic, layout/display math, config codecs, launcher parsers, and Windows helpers (`116/116` passing).
+- Automated unit tests cover core logic, layout/display math, config codecs, launcher parsers, and Windows helpers (`128/128` passing).
 - Changes are hands-on tested on Windows 11 before release.
 
 Pull requests, bug reports, and code reviews are always welcome.

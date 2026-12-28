@@ -186,7 +186,7 @@ impl SystemCardView {
     fn read_targets_and_sig(
         st: &AppState,
     ) -> (bool, f32, f32, f32, f32, f32, SystemRenderSig) {
-        let animate = st.cfg.ui_animations && !st.visualizer_hidden && !st.hud_covered_by_fullscreen;
+        let animate = st.cfg.ui_animations && !st.hud_covered_by_fullscreen;
         let gpu_pct = st
             .gpu
             .as_ref()

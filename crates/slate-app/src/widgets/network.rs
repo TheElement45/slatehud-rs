@@ -226,7 +226,7 @@ impl NetworkCardView {
     }
 
     fn read_targets_and_sig(st: &AppState) -> (bool, f32, f32, NetworkRenderSig) {
-        let animate = st.cfg.ui_animations && !st.visualizer_hidden && !st.hud_covered_by_fullscreen;
+        let animate = st.cfg.ui_animations && !st.hud_covered_by_fullscreen;
         let up = ((st.network.up_rate_bps / st.net_up_peak.max(1.0)) * 100.0)
             .clamp(0.0, 100.0) as f32;
         let down = ((st.network.down_rate_bps / st.net_down_peak.max(1.0)) * 100.0)

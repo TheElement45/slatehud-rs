@@ -20,23 +20,23 @@ use gpui::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slate_core::{
-    AppsSourceMode, CardId, DiskDisplayMode, DiskIoScale, LayoutPlacement, MAX_CARD_CORNER_RADIUS,
-    MAX_CARD_OPACITY_PCT, MIN_CARD_OPACITY_PCT, OpacityPreset, QuickPreset, Rgba as CoreRgba,
-    SecondaryContrast, SensorProvider, StatCardStyle, ThemeId, TrafficScale, UiScale,
-    VisualizerDecay, VisualizerStyle, normalize_accent_hex, parse_accent_hex,
-    parse_custom_dns_input,
+    AppsSourceMode, CardId, Config, DiskDisplayMode, DiskIoScale, FullscreenState, LayoutPlacement,
+    MAX_CARD_CORNER_RADIUS, MAX_CARD_OPACITY_PCT, MIN_CARD_OPACITY_PCT, MonitorInfo, OpacityPreset,
+    QuickPreset, Rgba as CoreRgba, SecondaryContrast, SensorProvider, StatCardStyle, ThemeId,
+    TrafficScale, UiScale, VisualizerDecay, VisualizerStyle, find_monitor_by_id,
+    monitor_dpi_scale, normalize_accent_hex, parse_accent_hex, parse_custom_dns_input,
 };
 use slate_win32::{
-    WindowIconGuard, apply_window_icon, bring_window_to_foreground, is_autostart_enabled,
-    is_start_menu_shortcut_installed, open_folder, repin_all_widgets, set_autostart_enabled,
-    set_window_immersive_dark_mode, start_menu_shortcut_path,
+    WindowIconGuard, apply_window_icon, bring_window_to_foreground, center_window_on_work_area,
+    is_autostart_enabled, is_start_menu_shortcut_installed, open_folder, repin_all_widgets,
+    set_autostart_enabled, set_window_immersive_dark_mode, start_menu_shortcut_path,
 };
 
 use crate::state::{
     AppState, DNS_PRESETS, ShortcutTaskResult, apply_desktop_tidy_async, flush_pending_config_save,
-    mutate_config, mutate_config_deferred_save, notify_all_cards, notify_card,
-    refresh_cards_after_uncover, reset_config_to_defaults, sync_all_viewports,
-    toggle_apps_auto_import, toggle_desktop_tidy,
+    monitor_stable_id, mutate_config, mutate_config_deferred_save, notify_all_cards, notify_card,
+    refresh_cards_after_uncover, reset_config_to_defaults, resolve_active_monitor,
+    sync_all_viewports, toggle_apps_auto_import, toggle_desktop_tidy,
 };
 use crate::text_input::{InlineTextInput, TextInputOptions};
 use crate::theme::{FONT_ICON, FONT_TEXT, TextTooltip, ThemeColors, to_hsla, with_alpha};
@@ -243,6 +243,114 @@ impl SettingsPalette {
     }
 }
 
+fn monitor_display_name(m: &MonitorInfo) -> &str {
+    let trimmed = m.friendly_name.trim();
+    if !trimmed.is_empty() {
+        trimmed
+    } else {
+        m.device_name.as_str()
+    }
+}
+
+fn monitor_same(a: &MonitorInfo, b: &MonitorInfo) -> bool {
+    a.device_name.eq_ignore_ascii_case(&b.device_name)
+        && a.device_path.eq_ignore_ascii_case(&b.device_path)
+}
+
+/// View-model row for one detected display inside Settings → Layout & Display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MonitorPickerRow {
+    pub stable_id: String,
+    pub friendly_name: String,
+    pub kind_label: &'static str,
+    pub resolution_dpi_label: String,
+    pub is_primary: bool,
+    pub is_active: bool,
+    pub is_selected: bool,
+}
+
+/// View-model for the detected-monitors list and optional offline saved-display notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MonitorPickerModel {
+    pub rows: Vec<MonitorPickerRow>,
+    pub offline_notice: Option<String>,
+}
+
+/// Resolves the fallback stable ID when switching to `LayoutPlacement::Specific` while
+/// `cfg.layout_target_id` is empty: prefers the HUD's currently resolved active monitor,
+/// falling back to the primary or first connected monitor.
+pub(crate) fn default_specific_target_id(
+    monitors: &[MonitorInfo],
+    cfg: &Config,
+    fullscreen: &FullscreenState,
+) -> Option<String> {
+    resolve_active_monitor(monitors, cfg, fullscreen)
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first())
+        .map(|m| monitor_stable_id(m).to_string())
+}
+
+/// Builds the Settings → Layout & Display monitor picker rows and offline notice without
+/// mutating `cfg.layout_target_id`.
+pub(crate) fn build_monitor_picker_model(
+    monitors: &[MonitorInfo],
+    cfg: &Config,
+    fullscreen: &FullscreenState,
+) -> MonitorPickerModel {
+    let active_mon = resolve_active_monitor(monitors, cfg, fullscreen);
+    let specific_target = cfg.layout_target_id.trim();
+    let matched_specific = (cfg.layout_placement == LayoutPlacement::Specific
+        && !specific_target.is_empty())
+    .then(|| find_monitor_by_id(monitors, specific_target))
+    .flatten();
+
+    let rows = monitors
+        .iter()
+        .map(|m| {
+            let pct = if m.scale_factor_pct > 0 {
+                m.scale_factor_pct
+            } else {
+                (monitor_dpi_scale(m) * 100.0).round() as u32
+            };
+            MonitorPickerRow {
+                stable_id: monitor_stable_id(m).to_string(),
+                friendly_name: monitor_display_name(m).to_string(),
+                kind_label: m.kind.as_str(),
+                resolution_dpi_label: format!(
+                    "{}\u{00D7}{} \u{00B7} {}%",
+                    m.bounds.width(),
+                    m.bounds.height(),
+                    pct
+                ),
+                is_primary: m.is_primary,
+                is_active: active_mon.is_some_and(|a| monitor_same(a, m)),
+                is_selected: matched_specific.is_some_and(|s| monitor_same(s, m)),
+            }
+        })
+        .collect();
+
+    let offline_notice = if cfg.layout_placement == LayoutPlacement::Specific
+        && !specific_target.is_empty()
+        && matched_specific.is_none()
+    {
+        if let Some(active) = active_mon {
+            Some(format!(
+                "Saved display offline \u{2014} currently showing on {}",
+                monitor_display_name(active)
+            ))
+        } else {
+            Some("Saved display offline \u{2014} no active display detected".to_string())
+        }
+    } else {
+        None
+    };
+
+    MonitorPickerModel {
+        rows,
+        offline_notice,
+    }
+}
+
 /// Opens the Settings window if closed, or restores & focuses it if already open.
 pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
     let controller = state.borrow().settings.clone();
@@ -267,20 +375,43 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
     }
     let opening_guard = SettingsOpeningGuard(Rc::clone(&controller.opening));
 
-    let is_dark = state.borrow().cfg.theme != ThemeId::Daylight;
-    let opts = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(
+    let (is_dark, target_monitor) = {
+        let st = state.borrow();
+        let is_dark = st.cfg.theme != ThemeId::Daylight;
+        let target = st
+            .active_target_monitor()
+            .filter(|m| m.work_area.width() > 0 && m.work_area.height() > 0)
+            .map(|m| {
+                let dpi = if m.dpi_x > 0 {
+                    m.dpi_x
+                } else {
+                    (monitor_dpi_scale(m) * 96.0).round() as u32
+                };
+                (m.work_area, dpi.max(96))
+            });
+        (is_dark, target)
+    };
+    let window_bounds = if target_monitor.is_some() {
+        Some(WindowBounds::Windowed(Bounds::new(
+            point(px(0.0), px(0.0)),
+            size(px(SETTINGS_WIDTH_PX), px(SETTINGS_HEIGHT_PX)),
+        )))
+    } else {
+        Some(WindowBounds::centered(
             None,
             size(px(SETTINGS_WIDTH_PX), px(SETTINGS_HEIGHT_PX)),
             cx,
-        )),
+        ))
+    };
+    let opts = WindowOptions {
+        window_bounds,
         titlebar: Some(gpui::TitlebarOptions {
             title: Some("SlateHUD Settings".into()),
             appears_transparent: false,
             traffic_light_position: None,
         }),
         focus: true,
-        show: true,
+        show: target_monitor.is_none(),
         kind: WindowKind::Normal,
         is_movable: true,
         is_resizable: true,
@@ -353,9 +484,25 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
             last_is_dark: is_dark,
             _icon_guard: icon_guard,
         });
-        let _ = any_handle.update(cx, |_, window, _| {
-            window.activate_window();
-        });
+        if let (Some(h), Some((work_area, target_dpi))) = (hwnd, target_monitor) {
+            // Center on the HUD's active monitor outside any RefCell/GPUI borrow so
+            // cross-monitor WM_DPICHANGED handling cannot re-enter cleanly borrowed state.
+            center_window_on_work_area(
+                h,
+                work_area,
+                SETTINGS_WIDTH_PX,
+                SETTINGS_HEIGHT_PX,
+                target_dpi,
+            );
+            let _ = any_handle.update(cx, |_, window, cx| {
+                window.bounds_changed(cx);
+                window.activate_window();
+            });
+        } else {
+            let _ = any_handle.update(cx, |_, window, _| {
+                window.activate_window();
+            });
+        }
         if let Some(h) = hwnd {
             bring_window_to_foreground(h);
         }
@@ -1517,6 +1664,7 @@ impl SettingsView {
             wrap,
             move_on_max,
             mon_count,
+            picker_model,
             has_battery,
             show_system,
             show_disks,
@@ -1535,6 +1683,7 @@ impl SettingsView {
                 st.cfg.layout_wrap,
                 st.cfg.layout_move_on_maximized,
                 st.monitors.len(),
+                build_monitor_picker_model(&st.monitors, &st.cfg, &st.fullscreen),
                 st.battery.has_battery,
                 st.cfg.show_system,
                 st.cfg.show_disks,
@@ -1567,10 +1716,179 @@ impl SettingsView {
                     placement == LayoutPlacement::Laptop,
                     LayoutPlacement::Laptop,
                 ),
+                (
+                    "Specific",
+                    placement == LayoutPlacement::Specific,
+                    LayoutPlacement::Specific,
+                ),
             ],
             pal,
-            move |val, cx| mutate_config(&st_pl, cx, |c| c.layout_placement = val),
+            move |val, cx| {
+                let fallback_id = if val == LayoutPlacement::Specific {
+                    let st = st_pl.borrow();
+                    default_specific_target_id(&st.monitors, &st.cfg, &st.fullscreen)
+                } else {
+                    None
+                };
+                mutate_config(&st_pl, cx, |c| {
+                    c.layout_placement = val;
+                    if val == LayoutPlacement::Specific
+                        && c.layout_target_id.trim().is_empty()
+                        && let Some(id) = fallback_id
+                    {
+                        c.layout_target_id = id;
+                    }
+                });
+            },
         );
+
+        let mut monitor_list = div().w_full().flex().flex_col().gap(px(5.0));
+        if picker_model.rows.is_empty() {
+            monitor_list = monitor_list.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(pal.control_bg)
+                    .border_1()
+                    .border_color(pal.border)
+                    .text_size(px(11.0))
+                    .text_color(pal.text_muted)
+                    .child("No active displays detected."),
+            );
+        } else {
+            for (idx, row) in picker_model.rows.into_iter().enumerate() {
+                let selected = row.is_selected;
+                let st_row = Rc::clone(&self.state);
+                let target_id = row.stable_id;
+                let badge = |text: &'static str, accent_styled: bool| {
+                    div()
+                        .flex_shrink_0()
+                        .px(px(5.5))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(if accent_styled {
+                            pal.accent_soft
+                        } else {
+                            pal.section_bg
+                        })
+                        .border_1()
+                        .border_color(if accent_styled {
+                            pal.accent
+                        } else {
+                            pal.border
+                        })
+                        .text_size(px(9.5))
+                        .font_weight(if accent_styled {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if accent_styled {
+                            pal.accent
+                        } else {
+                            pal.text_muted
+                        })
+                        .whitespace_nowrap()
+                        .child(text)
+                };
+
+                monitor_list = monitor_list.child(
+                    div()
+                        .id(("settings-monitor-row", idx))
+                        .w_full()
+                        .min_w_0()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(if selected {
+                            pal.accent_soft
+                        } else {
+                            pal.control_bg
+                        })
+                        .border_1()
+                        .border_color(if selected { pal.accent } else { pal.border })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            s.bg(if selected {
+                                pal.accent_soft
+                            } else {
+                                pal.control_hover
+                            })
+                        })
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            let id = target_id.clone();
+                            mutate_config(&st_row, cx, |c| {
+                                c.layout_placement = LayoutPlacement::Specific;
+                                c.layout_target_id = id;
+                            });
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(dot(if selected { pal.accent } else { pal.border }, 6.5))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(12.0))
+                                        .font_weight(if selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if selected {
+                                            pal.text_primary
+                                        } else {
+                                            pal.text_body
+                                        })
+                                        .child(row.friendly_name),
+                                )
+                                .child(badge(row.kind_label, false))
+                                .when(row.is_primary, |d| d.child(badge("Primary", false)))
+                                .when(row.is_active, |d| d.child(badge("Active", true))),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.0))
+                                .text_color(pal.text_muted)
+                                .whitespace_nowrap()
+                                .child(row.resolution_dpi_label),
+                        ),
+                );
+            }
+        }
+        if let Some(notice) = picker_model.offline_notice {
+            monitor_list = monitor_list.child(
+                div()
+                    .w_full()
+                    .px(px(9.0))
+                    .py(px(5.0))
+                    .rounded(px(5.0))
+                    .bg(pal.accent_soft)
+                    .border_1()
+                    .border_color(with_alpha(pal.accent, 0.35))
+                    .text_size(px(11.0))
+                    .text_color(pal.text_body)
+                    .child(notice),
+            );
+        }
+
         let wrap_seg = segmented_control(
             "settings-wrap",
             &[("Single row", !wrap, false), ("Wrap", wrap, true)],
@@ -1663,12 +1981,20 @@ impl SettingsView {
             .gap(px(12.0))
             .child(
                 section_card(pal, "Monitor & Placement")
-                    .child(setting_row(
-                        pal,
-                        "Monitor target",
-                        &format!("{mon_count} display(s) detected."),
-                        placement_seg,
-                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(setting_row(
+                                pal,
+                                "Monitor target",
+                                &format!("{mon_count} display(s) detected."),
+                                placement_seg,
+                            ))
+                            .child(monitor_list),
+                    )
                     .child(hairline(pal))
                     .child(setting_row(
                         pal,
@@ -3991,4 +4317,106 @@ fn slider_control(
                 })
                 .child("+"),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slate_core::{MonitorKind, PixelRect};
+
+    fn mk_mon(
+        dev: &str,
+        path: &str,
+        friendly: &str,
+        kind: MonitorKind,
+        primary: bool,
+        dims: (i32, i32),
+        dpi: u32,
+    ) -> MonitorInfo {
+        let (w, h) = dims;
+        MonitorInfo {
+            device_name: dev.to_string(),
+            device_path: path.to_string(),
+            friendly_name: friendly.to_string(),
+            kind,
+            is_primary: primary,
+            bounds: PixelRect::new(0, 0, w, h),
+            work_area: PixelRect::new(0, 0, w, h - 40),
+            dpi_x: dpi,
+            dpi_y: dpi,
+            scale_factor_pct: ((dpi.max(96) * 100) + 48) / 96,
+        }
+    }
+
+    #[test]
+    fn monitor_picker_model_marks_primary_active_selected_and_detects_offline_specific() {
+        let laptop = mk_mon(
+            r"\\.\DISPLAY1",
+            r"\\?\DISPLAY#AUO#1",
+            "Built-in Display",
+            MonitorKind::Laptop,
+            true,
+            (1920, 1080),
+            120,
+        );
+        let ext = mk_mon(
+            r"\\.\DISPLAY2",
+            r"\\?\DISPLAY#DEL422B#2",
+            "Dell U2723QE",
+            MonitorKind::External,
+            false,
+            (3840, 2160),
+            144,
+        );
+        let fs = FullscreenState::default();
+
+        // Single monitor in Auto mode: Primary + Active, not Specific-selected, no offline notice.
+        let cfg_auto = Config::default();
+        let single = build_monitor_picker_model(std::slice::from_ref(&laptop), &cfg_auto, &fs);
+        assert_eq!(single.rows.len(), 1);
+        assert_eq!(single.rows[0].friendly_name, "Built-in Display");
+        assert_eq!(single.rows[0].kind_label, "Laptop");
+        assert_eq!(single.rows[0].resolution_dpi_label, "1920\u{00D7}1080 \u{00B7} 125%");
+        assert!(single.rows[0].is_primary);
+        assert!(single.rows[0].is_active);
+        assert!(!single.rows[0].is_selected);
+        assert!(single.offline_notice.is_none());
+
+        // Multi-monitor in Specific mode matching external display.
+        let cfg_spec = Config {
+            layout_placement: LayoutPlacement::Specific,
+            layout_target_id: r"\\?\DISPLAY#DEL422B#2".to_string(),
+            ..Config::default()
+        };
+        let multi = build_monitor_picker_model(&[laptop.clone(), ext.clone()], &cfg_spec, &fs);
+        assert_eq!(multi.rows.len(), 2);
+        assert!(multi.rows[0].is_primary && !multi.rows[0].is_active && !multi.rows[0].is_selected);
+        assert!(!multi.rows[1].is_primary && multi.rows[1].is_active && multi.rows[1].is_selected);
+        assert_eq!(multi.rows[1].resolution_dpi_label, "3840\u{00D7}2160 \u{00B7} 150%");
+        assert!(multi.offline_notice.is_none());
+
+        // External display disconnected: Specific falls back to Primary and shows offline notice
+        // WITHOUT mutating layout_target_id.
+        let offline = build_monitor_picker_model(std::slice::from_ref(&laptop), &cfg_spec, &fs);
+        assert_eq!(offline.rows.len(), 1);
+        assert!(offline.rows[0].is_primary);
+        assert!(offline.rows[0].is_active);
+        assert!(!offline.rows[0].is_selected);
+        assert_eq!(
+            offline.offline_notice.as_deref(),
+            Some("Saved display offline \u{2014} currently showing on Built-in Display")
+        );
+        assert_eq!(cfg_spec.layout_target_id, r"\\?\DISPLAY#DEL422B#2");
+
+        // Clicking Specific when target_id is empty resolves active monitor's stable ID.
+        assert_eq!(
+            default_specific_target_id(&[laptop, ext], &cfg_auto, &fs).as_deref(),
+            Some(r"\\?\DISPLAY#DEL422B#2")
+        );
+
+        // Empty monitor list produces empty rows and offline notice when Specific is configured.
+        let headless = build_monitor_picker_model(&[], &cfg_spec, &fs);
+        assert!(headless.rows.is_empty());
+        assert!(headless.offline_notice.is_some());
+    }
 }

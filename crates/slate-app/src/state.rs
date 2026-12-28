@@ -16,17 +16,18 @@ use slate_core::{
     APP_MAX_FAVORITES, AppCatalog, AppCategory, AppPrefEntry, AudioEndpointState, BatterySnapshot,
     CardId, CardVisibility, CardVisibilityMask, Config, CpuSnapshot, DiskIoSnapshot,
     FullscreenState, GameCatalog, GameCategory, GameFavoriteEntry, GamePrefEntry, GameRecord,
-    GpuSnapshot, HistoryRing, LayoutInput, LayoutPlan, MEDIA_COMPACT_IDLE_H, ManualAppEntry,
-    ManualGameEntry, MediaCommand, MediaSnapshot, MonitorInfo, NetworkSnapshot, NotesStore,
-    PagefileSnapshot, PixelRect, PlaybackState, RamSnapshot, ThemeId, UsageResetKind, UsageScope,
-    UsageSnapshot, VisualizerMode, VisualizerStyle, categorize_game_by_title, clamp_favorite_limit,
-    enforce_app_favorite_cap, format_game_override_rule, is_target_monitor_fullscreen_covered,
-    load_manual_apps, load_manual_games, monitor_dpi_scale, ordered_app_favorites,
-    push_recent_game, remove_manual_app as remove_manual_entry,
-    remove_manual_game as remove_manual_game_entry, resolve_monitor_layout, save_app_catalog,
-    save_apps_preferences, save_game_catalog, save_game_favorites, save_game_preferences,
-    save_manual_apps, save_manual_games, save_recent_games, upsert_manual_app, upsert_manual_game,
-    write_bytes_atomic,
+    GpuSnapshot, HistoryRing, LayoutInput, LayoutPlacement, LayoutPlan, MEDIA_COMPACT_IDLE_H,
+    ManualAppEntry, ManualGameEntry, MediaCommand, MediaSnapshot, MonitorInfo, NetworkSnapshot,
+    NotesStore, PagefileSnapshot, PixelRect, PlaybackState, RamSnapshot, ThemeId, UsageResetKind,
+    UsageScope, UsageSnapshot, VisualizerMode, VisualizerStyle, categorize_game_by_title,
+    clamp_favorite_limit, classify_monitor_roles, enforce_app_favorite_cap,
+    format_game_override_rule, is_target_monitor_fullscreen_covered, load_manual_apps,
+    load_manual_games, monitor_dpi_scale, ordered_app_favorites, push_recent_game,
+    remove_manual_app as remove_manual_entry, remove_manual_game as remove_manual_game_entry,
+    resolve_monitor_layout, save_app_catalog, save_apps_preferences, save_game_catalog,
+    save_game_favorites, save_game_preferences, save_manual_apps, save_manual_games,
+    save_recent_games, select_target_monitor, should_relocate_for_fullscreen, upsert_manual_app,
+    upsert_manual_game, write_bytes_atomic,
 };
 use slate_win32::{
     AppScanOptions, AppScanReport, AudioController, DesktopWidgetPin, DisplayProbe,
@@ -50,7 +51,7 @@ use crate::widgets::{
 
 /// Commands sent from the `gpui` UI thread to the 1 Hz background telemetry worker.
 pub enum WorkerCommand {
-    UpdateConfig(Config),
+    UpdateConfig(Box<Config>),
     RefreshWan,
     ResetUsage(UsageScope, UsageResetKind),
     FlushAndOpenCsv(PathBuf),
@@ -260,6 +261,217 @@ pub fn seed_file_from_legacy_once(legacy_path: &Path, dest: &Path) {
     }
 }
 
+/// Returns a stable identifier for `monitor`: its non-empty `device_path` (preferred across
+/// reboots / GPU re-enumeration), falling back to GDI `device_name` (`\\.\DISPLAYx`).
+pub(crate) fn monitor_stable_id(monitor: &MonitorInfo) -> &str {
+    let path = monitor.device_path.trim();
+    if !path.is_empty() {
+        path
+    } else {
+        monitor.device_name.as_str()
+    }
+}
+
+/// Resolves the HUD's currently active target monitor using the exact same role/fullscreen/
+/// placement rules as `resolve_monitor_layout`.
+pub(crate) fn resolve_active_monitor<'a>(
+    monitors: &'a [MonitorInfo],
+    cfg: &Config,
+    fullscreen: &FullscreenState,
+) -> Option<&'a MonitorInfo> {
+    let (external, _laptop, _primary) =
+        classify_monitor_roles(monitors, &cfg.layout_external_id, &cfg.layout_laptop_id);
+    let relocate =
+        should_relocate_for_fullscreen(fullscreen, external, cfg.layout_move_on_maximized);
+    select_target_monitor(
+        monitors,
+        cfg.layout_placement,
+        relocate,
+        &cfg.layout_external_id,
+        &cfg.layout_laptop_id,
+        &cfg.layout_target_id,
+    )
+}
+
+/// Outcome of reconciling a newly computed layout snapshot against the previous applied state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LayoutTransitionOutcome {
+    pub geometry_changed: bool,
+    pub uncovered: bool,
+    pub state_updated: bool,
+}
+
+/// Computes the next `AppliedLayoutSnapshot` for the supplied monitor/config/runtime inputs,
+/// returning `None` when `monitors` is empty (headless / RDP disconnect / GPU driver TDR).
+pub(crate) fn compute_layout_snapshot_for(
+    monitors: &[MonitorInfo],
+    cfg: &Config,
+    fullscreen: &FullscreenState,
+    has_battery: bool,
+    media_is_idle: bool,
+    vis_captures_loopback: bool,
+    vis_caps_active: bool,
+) -> Option<AppliedLayoutSnapshot> {
+    let compact_idle = cfg.media_compact_idle && media_is_idle;
+    let probe_input = LayoutInput {
+        preferred_scale: cfg.ui_scale,
+        force_wrap: cfg.layout_wrap,
+        net_history: cfg.net_history,
+        sys_history: cfg.sys_history,
+        net_ping_enabled: cfg.net_ping_enabled,
+        disk_count: cfg.disk_drives.len(),
+        stat_card_style: cfg.stat_card_style,
+        media_height_override: compact_idle.then_some(MEDIA_COMPACT_IDLE_H),
+        card_visibility: CardVisibility::from_config(
+            cfg,
+            has_battery,
+            cfg.show_visualizer
+                && (!cfg.visualizer_auto_hide || vis_captures_loopback || vis_caps_active),
+        ),
+        ..Default::default()
+    };
+
+    let (target, _, fs_vis_hidden) = resolve_monitor_layout(
+        monitors,
+        cfg.layout_placement,
+        fullscreen,
+        cfg.layout_move_on_maximized,
+        &cfg.layout_external_id,
+        &cfg.layout_laptop_id,
+        &cfg.layout_target_id,
+        probe_input.clone(),
+    )?;
+
+    let vis_effective = if !cfg.show_visualizer || fs_vis_hidden {
+        false
+    } else if cfg.visualizer_auto_hide {
+        vis_captures_loopback || vis_caps_active
+    } else {
+        true
+    };
+    let final_vis = CardVisibility::from_config(cfg, has_battery, vis_effective);
+    let mut final_input = probe_input;
+    final_input.card_visibility = final_vis;
+
+    let (_, plan, _) = resolve_monitor_layout(
+        monitors,
+        cfg.layout_placement,
+        fullscreen,
+        cfg.layout_move_on_maximized,
+        &cfg.layout_external_id,
+        &cfg.layout_laptop_id,
+        &cfg.layout_target_id,
+        final_input,
+    )?;
+
+    let dpi_scale = monitor_dpi_scale(target);
+    let hud_covered = is_target_monitor_fullscreen_covered(fullscreen, &target.device_name);
+
+    Some(AppliedLayoutSnapshot {
+        target_device: target.device_name.clone(),
+        work_area: target.work_area,
+        dpi_scale,
+        plan,
+        visibility: final_vis,
+        visualizer_hidden: fs_vis_hidden,
+        hud_covered,
+    })
+}
+
+/// Applies a layout snapshot transition (including entering/exiting 0-monitor headless hide),
+/// invoking `apply_pin(card_id, bounds_if_visible, visible)` only for cards whose bounds or
+/// visibility actually changed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_layout_snapshot_transition(
+    applied_layout: &mut Option<AppliedLayoutSnapshot>,
+    headless_hidden: &mut bool,
+    visualizer_hidden: &mut bool,
+    hud_covered_by_fullscreen: &mut bool,
+    vis_caps_active: &mut bool,
+    layout_plan: &mut LayoutPlan,
+    next: Option<AppliedLayoutSnapshot>,
+    show_visualizer: bool,
+    force: bool,
+    mut apply_pin: impl FnMut(CardId, Option<PixelRect>, bool),
+) -> LayoutTransitionOutcome {
+    let Some(next) = next else {
+        let was_active = !*headless_hidden || applied_layout.is_some();
+        if !force && !was_active {
+            return LayoutTransitionOutcome {
+                geometry_changed: false,
+                uncovered: false,
+                state_updated: false,
+            };
+        }
+        for card_id in CardId::ALL {
+            apply_pin(card_id, None, false);
+        }
+        *applied_layout = None;
+        *headless_hidden = true;
+        *visualizer_hidden = true;
+        *vis_caps_active = false;
+        *hud_covered_by_fullscreen = false;
+        return LayoutTransitionOutcome {
+            geometry_changed: was_active,
+            uncovered: false,
+            state_updated: true,
+        };
+    };
+
+    let prev_covered = *hud_covered_by_fullscreen;
+    let was_headless = *headless_hidden;
+    let uncovered = (prev_covered || was_headless) && !next.hud_covered;
+
+    if !force && !was_headless && applied_layout.as_ref() == Some(&next) {
+        return LayoutTransitionOutcome {
+            geometry_changed: false,
+            uncovered: false,
+            state_updated: false,
+        };
+    }
+
+    let prev_applied = applied_layout.as_ref();
+    let mut geometry_changed = force
+        || was_headless
+        || prev_applied.is_none_or(|p| {
+            p.target_device != next.target_device
+                || p.work_area != next.work_area
+                || (p.dpi_scale - next.dpi_scale).abs() > 1e-4
+        });
+    for card_id in CardId::ALL {
+        let visible = next.visibility.get(card_id);
+        let phys = next
+            .plan
+            .physical_rect(card_id, next.work_area, next.dpi_scale);
+        let prev_same = !force
+            && !was_headless
+            && prev_applied.is_some_and(|p| {
+                p.visibility.get(card_id) == visible
+                    && (!visible
+                        || p.plan.physical_rect(card_id, p.work_area, p.dpi_scale) == phys)
+            });
+        if !prev_same {
+            geometry_changed = true;
+            apply_pin(card_id, visible.then_some(phys), visible);
+        }
+    }
+
+    *headless_hidden = false;
+    *visualizer_hidden = next.visualizer_hidden;
+    if *visualizer_hidden || !show_visualizer {
+        *vis_caps_active = false;
+    }
+    *hud_covered_by_fullscreen = next.hud_covered;
+    *layout_plan = next.plan.clone();
+    *applied_layout = Some(next);
+
+    LayoutTransitionOutcome {
+        geometry_changed,
+        uncovered,
+        state_updated: true,
+    }
+}
+
 /// Last layout snapshot applied to desktop HWNDs, used to suppress no-op
 /// `FullscreenStableChanged` relayout and 9-card repaint storms.
 #[derive(Debug, Clone, PartialEq)]
@@ -286,9 +498,9 @@ pub struct AppState {
     pub layout_plan: LayoutPlan,
     pub visualizer_hidden: bool,
     pub hud_covered_by_fullscreen: bool,
+    pub headless_hidden: bool,
     pub applied_layout: Option<AppliedLayoutSnapshot>,
     pub vis_caps_active: bool,
-    pub target_dpi_scale: f32,
 
     // Latest telemetry snapshots
     pub cpu: CpuSnapshot,
@@ -398,8 +610,16 @@ impl AppState {
         }
     }
 
+    /// Returns the HUD's currently resolved active target monitor, if any display is connected.
+    pub fn active_target_monitor(&self) -> Option<&MonitorInfo> {
+        resolve_active_monitor(&self.monitors, &self.cfg, &self.fullscreen)
+    }
+
     /// Returns whether `id` is currently shown on the desktop.
     pub fn is_card_visible(&self, id: CardId) -> bool {
+        if self.headless_hidden {
+            return false;
+        }
         match id {
             CardId::NowPlaying => self.cfg.show_now_playing,
             CardId::Visualizer => self.visualizer_effective_visible(),
@@ -497,132 +717,53 @@ impl AppState {
     }
 
     fn compute_layout_snapshot(&self) -> Option<AppliedLayoutSnapshot> {
-        let compact_idle = self.cfg.media_compact_idle && self.media_is_idle();
-        let probe_input = LayoutInput {
-            preferred_scale: self.cfg.ui_scale,
-            force_wrap: self.cfg.layout_wrap,
-            net_history: self.cfg.net_history,
-            sys_history: self.cfg.sys_history,
-            net_ping_enabled: self.cfg.net_ping_enabled,
-            disk_count: self.cfg.disk_drives.len(),
-            stat_card_style: self.cfg.stat_card_style,
-            media_height_override: compact_idle.then_some(MEDIA_COMPACT_IDLE_H),
-            card_visibility: CardVisibility::from_config(
-                &self.cfg,
-                self.battery.has_battery,
-                self.cfg.show_visualizer
-                    && (!self.cfg.visualizer_auto_hide
-                        || self.visualizer.mode.captures_loopback()
-                        || self.vis_caps_active),
-            ),
-            ..Default::default()
-        };
-
-        let (target, _, fs_vis_hidden) = resolve_monitor_layout(
+        compute_layout_snapshot_for(
             &self.monitors,
-            self.cfg.layout_placement,
+            &self.cfg,
             &self.fullscreen,
-            self.cfg.layout_move_on_maximized,
-            &self.cfg.layout_external_id,
-            &self.cfg.layout_laptop_id,
-            probe_input.clone(),
-        )?;
-
-        let vis_effective = if !self.cfg.show_visualizer || fs_vis_hidden {
-            false
-        } else if self.cfg.visualizer_auto_hide {
-            self.visualizer.mode.captures_loopback() || self.vis_caps_active
-        } else {
-            true
-        };
-        let final_vis =
-            CardVisibility::from_config(&self.cfg, self.battery.has_battery, vis_effective);
-        let mut final_input = probe_input;
-        final_input.card_visibility = final_vis;
-
-        let (_, plan, _) = resolve_monitor_layout(
-            &self.monitors,
-            self.cfg.layout_placement,
-            &self.fullscreen,
-            self.cfg.layout_move_on_maximized,
-            &self.cfg.layout_external_id,
-            &self.cfg.layout_laptop_id,
-            final_input,
-        )?;
-
-        let dpi_scale = monitor_dpi_scale(target);
-        let hud_covered =
-            is_target_monitor_fullscreen_covered(&self.fullscreen, &target.device_name);
-
-        Some(AppliedLayoutSnapshot {
-            target_device: target.device_name.clone(),
-            work_area: target.work_area,
-            dpi_scale,
-            plan,
-            visibility: final_vis,
-            visualizer_hidden: fs_vis_hidden,
-            hud_covered,
-        })
+            self.battery.has_battery,
+            self.media_is_idle(),
+            self.visualizer.mode.captures_loopback(),
+            self.vis_caps_active,
+        )
     }
 
     fn apply_layout_internal(&mut self, force: bool) -> (bool, bool) {
-        let Some(next) = self.compute_layout_snapshot() else {
-            return (false, false);
-        };
-        let prev_covered = self.hud_covered_by_fullscreen;
-        let uncovered = prev_covered && !next.hud_covered;
-
-        if !force && self.applied_layout.as_ref() == Some(&next) {
-            return (false, false);
-        }
-
-        let prev_applied = self.applied_layout.as_ref();
-        let mut geometry_changed = force
-            || prev_applied.is_none_or(|p| {
-                p.target_device != next.target_device
-                    || p.work_area != next.work_area
-                    || (p.dpi_scale - next.dpi_scale).abs() > 1e-4
-            });
-        for card_id in CardId::ALL {
-            if let Some(pin) = self.pins.get(&card_id) {
-                let visible = next.visibility.get(card_id);
-                let phys = next
-                    .plan
-                    .physical_rect(card_id, next.work_area, next.dpi_scale);
-                let prev_same = !force
-                    && prev_applied.is_some_and(|p| {
-                        p.visibility.get(card_id) == visible
-                            && (!visible
-                                || p.plan.physical_rect(card_id, p.work_area, p.dpi_scale) == phys)
-                    });
-                if !prev_same {
-                    geometry_changed = true;
-                    if visible {
+        let next = self.compute_layout_snapshot();
+        let show_visualizer = self.cfg.show_visualizer;
+        let pins = &self.pins;
+        let outcome = apply_layout_snapshot_transition(
+            &mut self.applied_layout,
+            &mut self.headless_hidden,
+            &mut self.visualizer_hidden,
+            &mut self.hud_covered_by_fullscreen,
+            &mut self.vis_caps_active,
+            &mut self.layout_plan,
+            next,
+            show_visualizer,
+            force,
+            |card_id, phys_opt, visible| {
+                if let Some(pin) = pins.get(&card_id) {
+                    if let Some(phys) = phys_opt {
                         pin.set_bounds(phys);
                     }
                     pin.set_visible(visible);
                 }
-            }
-        }
+            },
+        );
 
-        self.visualizer_hidden = next.visualizer_hidden;
-        if self.visualizer_hidden || !self.cfg.show_visualizer {
-            self.vis_caps_active = false;
+        if outcome.state_updated {
+            // Suspend WASAPI + meter polling completely when headless, fullscreen-hidden, or
+            // user-disabled. Note: `visualizer_auto_hide` keeps lightweight meter polling alive
+            // so it auto-wakes.
+            self.vis_engine
+                .set_fullscreen_hidden(self.visualizer_hidden || !self.cfg.show_visualizer);
+            self.vis_engine.set_decay(self.cfg.visualizer_decay);
+            let on_battery = self.battery.has_battery && !self.battery.on_ac;
+            self.vis_engine
+                .set_power_state(on_battery, self.cfg.visualizer_battery_saver);
         }
-        self.hud_covered_by_fullscreen = next.hud_covered;
-        self.target_dpi_scale = next.dpi_scale;
-        self.layout_plan = next.plan.clone();
-        self.applied_layout = Some(next);
-
-        // Suspend WASAPI + meter polling completely when fullscreen-hidden or user-disabled.
-        // Note: `visualizer_auto_hide` keeps lightweight meter polling alive so it auto-wakes.
-        self.vis_engine
-            .set_fullscreen_hidden(self.visualizer_hidden || !self.cfg.show_visualizer);
-        self.vis_engine.set_decay(self.cfg.visualizer_decay);
-        let on_battery = self.battery.has_battery && !self.battery.on_ac;
-        self.vis_engine
-            .set_power_state(on_battery, self.cfg.visualizer_battery_saver);
-        (geometry_changed, uncovered)
+        (outcome.geometry_changed, outcome.uncovered)
     }
 
     /// Recomputes `layout_plan` and unconditionally applies bounds + visibility to all 9 card HWNDs.
@@ -1872,6 +2013,7 @@ pub fn config_change_targets(before: &Config, after: &Config) -> ConfigChangeTar
         || before.layout_move_on_maximized != after.layout_move_on_maximized
         || before.layout_external_id != after.layout_external_id
         || before.layout_laptop_id != after.layout_laptop_id
+        || before.layout_target_id != after.layout_target_id
         || before.sys_history != after.sys_history
         || before.net_history != after.net_history
         || before.net_ping_enabled != after.net_ping_enabled
@@ -2193,7 +2335,7 @@ fn mutate_config_impl(
     }
 
     let worker_tx = state.borrow().worker_tx.clone();
-    let _ = worker_tx.try_send(WorkerCommand::UpdateConfig(worker_cfg));
+    let _ = worker_tx.try_send(WorkerCommand::UpdateConfig(Box::new(worker_cfg)));
 
     if vis_reset_needed {
         reset_visualizer_if_hidden(state, cx);
@@ -2292,7 +2434,7 @@ fn apply_config_replacement_internal(
 
     if persist_and_notify_worker {
         let worker_tx = state.borrow().worker_tx.clone();
-        let _ = worker_tx.try_send(WorkerCommand::UpdateConfig(worker_cfg));
+        let _ = worker_tx.try_send(WorkerCommand::UpdateConfig(Box::new(worker_cfg)));
     }
 
     if tidy_changed {
@@ -2350,7 +2492,7 @@ pub fn toggle_apps_auto_import(state: &Rc<RefCell<AppState>>, cx: &mut App) {
 
 /// Opens the standard shared suite context menu + card-specific extras.
 pub fn open_suite_menu(state: &Rc<RefCell<AppState>>, extras: Vec<MenuItem>, cx: &mut App) {
-    let (ui_scale, active_opacity, placement, colors, scale, menu) = {
+    let (ui_scale, active_opacity, placement, target_id, monitors, colors, scale, menu) = {
         let st = state.borrow();
         (
             st.cfg.ui_scale,
@@ -2359,6 +2501,8 @@ pub fn open_suite_menu(state: &Rc<RefCell<AppState>>, extras: Vec<MenuItem>, cx:
                 .is_none()
                 .then_some(st.cfg.opacity_preset),
             st.cfg.layout_placement,
+            st.cfg.layout_target_id.clone(),
+            st.monitors.clone(),
             st.colors(),
             st.ui_scale(),
             st.menu.clone(),
@@ -2368,10 +2512,13 @@ pub fn open_suite_menu(state: &Rc<RefCell<AppState>>, extras: Vec<MenuItem>, cx:
     let st_s = Rc::clone(state);
     let st_o = Rc::clone(state);
     let st_p = Rc::clone(state);
+    let st_spec = Rc::clone(state);
     let mut items = suite_menu_prefix(
         ui_scale,
         active_opacity,
         placement,
+        &monitors,
+        &target_id,
         move |next_scale, cx| mutate_config(&st_s, cx, |c| c.ui_scale = next_scale),
         move |next_op, cx| {
             mutate_config(&st_o, cx, |c| {
@@ -2380,6 +2527,12 @@ pub fn open_suite_menu(state: &Rc<RefCell<AppState>>, extras: Vec<MenuItem>, cx:
             })
         },
         move |next_pl, cx| mutate_config(&st_p, cx, |c| c.layout_placement = next_pl),
+        move |next_target_id, cx| {
+            mutate_config(&st_spec, cx, |c| {
+                c.layout_placement = LayoutPlacement::Specific;
+                c.layout_target_id = next_target_id;
+            });
+        },
     );
     if !extras.is_empty() {
         items.push(MenuItem::separator());
@@ -2680,5 +2833,219 @@ mod tests {
         let mut priv_cfg = base.clone();
         priv_cfg.privacy_mode = !base.privacy_mode;
         assert!(config_change_targets(&base, &priv_cfg).global_changed);
+
+        // layout_target_id and LayoutPlacement::Specific changes trigger layout_changed.
+        let mut target_cfg = base.clone();
+        target_cfg.layout_target_id = r"\\?\DISPLAY#DEL422B#0".to_string();
+        assert!(config_change_targets(&base, &target_cfg).layout_changed);
+
+        let mut spec_cfg = base.clone();
+        spec_cfg.layout_placement = slate_core::LayoutPlacement::Specific;
+        assert!(config_change_targets(&base, &spec_cfg).layout_changed);
+    }
+
+    fn test_monitor(
+        dev: &str,
+        path: &str,
+        friendly: &str,
+        kind: slate_core::MonitorKind,
+        primary: bool,
+        work_area: PixelRect,
+        dpi: u32,
+    ) -> MonitorInfo {
+        MonitorInfo {
+            device_name: dev.to_string(),
+            device_path: path.to_string(),
+            friendly_name: friendly.to_string(),
+            kind,
+            is_primary: primary,
+            bounds: PixelRect::new(
+                work_area.left,
+                work_area.top,
+                work_area.right,
+                work_area.bottom + 40,
+            ),
+            work_area,
+            dpi_x: dpi,
+            dpi_y: dpi,
+            scale_factor_pct: ((dpi.max(96) * 100) + 48) / 96,
+        }
+    }
+
+    #[test]
+    fn monitor_stable_id_prefers_device_path_and_falls_back_to_device_name() {
+        let with_path = test_monitor(
+            r"\\.\DISPLAY1",
+            r"\\?\DISPLAY#DEL422B#5&1234&0&UID1",
+            "Dell U2723QE",
+            slate_core::MonitorKind::External,
+            true,
+            PixelRect::new(0, 0, 2560, 1400),
+            120,
+        );
+        assert_eq!(
+            monitor_stable_id(&with_path),
+            r"\\?\DISPLAY#DEL422B#5&1234&0&UID1"
+        );
+
+        let empty_path = test_monitor(
+            r"\\.\DISPLAY2",
+            "",
+            "Built-in Display",
+            slate_core::MonitorKind::Laptop,
+            false,
+            PixelRect::new(2560, 0, 4480, 1040),
+            96,
+        );
+        assert_eq!(monitor_stable_id(&empty_path), r"\\.\DISPLAY2");
+
+        let whitespace_path = test_monitor(
+            r"\\.\DISPLAY3",
+            "   ",
+            "Side Monitor",
+            slate_core::MonitorKind::External,
+            false,
+            PixelRect::new(-1920, 0, 0, 1040),
+            96,
+        );
+        assert_eq!(monitor_stable_id(&whitespace_path), r"\\.\DISPLAY3");
+    }
+
+    #[test]
+    fn headless_empty_monitors_hides_cards_clears_snapshot_and_restores_cleanly() {
+        let cfg = Config::default();
+        let fs = FullscreenState::default();
+        let mon = test_monitor(
+            r"\\.\DISPLAY1",
+            r"\\?\DISPLAY#TEST#1",
+            "Primary Monitor",
+            slate_core::MonitorKind::External,
+            true,
+            PixelRect::new(0, 0, 1920, 1040),
+            96,
+        );
+
+        let mut applied_layout: Option<AppliedLayoutSnapshot> = None;
+        let mut headless_hidden = false;
+        let mut visualizer_hidden = false;
+        let mut hud_covered = false;
+        let mut vis_caps_active = true;
+        let mut layout_plan = slate_core::plan_layout(&LayoutInput::default());
+
+        // 1. Apply initial active monitor layout.
+        let initial_snap = compute_layout_snapshot_for(
+            std::slice::from_ref(&mon),
+            &cfg,
+            &fs,
+            false,
+            true,
+            false,
+            vis_caps_active,
+        );
+        assert!(initial_snap.is_some());
+        let mut ops = Vec::new();
+        let init_out = apply_layout_snapshot_transition(
+            &mut applied_layout,
+            &mut headless_hidden,
+            &mut visualizer_hidden,
+            &mut hud_covered,
+            &mut vis_caps_active,
+            &mut layout_plan,
+            initial_snap,
+            cfg.show_visualizer,
+            true,
+            |id, bounds, vis| ops.push((id, bounds.is_some(), vis)),
+        );
+        assert!(init_out.geometry_changed);
+        assert!(init_out.state_updated);
+        assert!(!headless_hidden);
+        assert!(applied_layout.is_some());
+        assert!(ops.iter().any(|(_, has_b, vis)| *has_b && *vis));
+
+        // 2. Monitors drop to empty (RDP disconnect / GPU TDR): hide all 9 cards, clear snapshot.
+        let empty_snap = compute_layout_snapshot_for(
+            &[],
+            &cfg,
+            &fs,
+            false,
+            true,
+            false,
+            vis_caps_active,
+        );
+        assert!(empty_snap.is_none());
+        let mut hide_ops = Vec::new();
+        let hide_out = apply_layout_snapshot_transition(
+            &mut applied_layout,
+            &mut headless_hidden,
+            &mut visualizer_hidden,
+            &mut hud_covered,
+            &mut vis_caps_active,
+            &mut layout_plan,
+            empty_snap,
+            cfg.show_visualizer,
+            false,
+            |id, bounds, vis| hide_ops.push((id, bounds.is_some(), vis)),
+        );
+        assert!(hide_out.geometry_changed);
+        assert!(hide_out.state_updated);
+        assert!(!hide_out.uncovered);
+        assert!(headless_hidden);
+        assert!(visualizer_hidden);
+        assert!(!vis_caps_active);
+        assert!(!hud_covered);
+        assert!(applied_layout.is_none());
+        assert_eq!(hide_ops.len(), CardId::ALL.len());
+        assert!(hide_ops.iter().all(|(_, has_b, vis)| !has_b && !vis));
+
+        // 3. Repeated empty-monitor update while already headless is a clean no-op.
+        let mut repeat_ops = Vec::new();
+        let repeat_out = apply_layout_snapshot_transition(
+            &mut applied_layout,
+            &mut headless_hidden,
+            &mut visualizer_hidden,
+            &mut hud_covered,
+            &mut vis_caps_active,
+            &mut layout_plan,
+            None,
+            cfg.show_visualizer,
+            false,
+            |id, bounds, vis| repeat_ops.push((id, bounds.is_some(), vis)),
+        );
+        assert!(!repeat_out.geometry_changed);
+        assert!(!repeat_out.state_updated);
+        assert!(repeat_ops.is_empty());
+
+        // 4. Monitors return: clears headless flag, restores applied snapshot and visible cards.
+        let restored_snap = compute_layout_snapshot_for(
+            std::slice::from_ref(&mon),
+            &cfg,
+            &fs,
+            false,
+            true,
+            false,
+            vis_caps_active,
+        );
+        assert!(restored_snap.is_some());
+        let mut restore_ops = Vec::new();
+        let restore_out = apply_layout_snapshot_transition(
+            &mut applied_layout,
+            &mut headless_hidden,
+            &mut visualizer_hidden,
+            &mut hud_covered,
+            &mut vis_caps_active,
+            &mut layout_plan,
+            restored_snap,
+            cfg.show_visualizer,
+            false,
+            |id, bounds, vis| restore_ops.push((id, bounds.is_some(), vis)),
+        );
+        assert!(restore_out.geometry_changed);
+        assert!(restore_out.state_updated);
+        assert!(restore_out.uncovered);
+        assert!(!headless_hidden);
+        assert!(!visualizer_hidden);
+        assert!(applied_layout.is_some());
+        assert_eq!(restore_ops.len(), CardId::ALL.len());
+        assert!(restore_ops.iter().any(|(_, has_b, vis)| *has_b && *vis));
     }
 }

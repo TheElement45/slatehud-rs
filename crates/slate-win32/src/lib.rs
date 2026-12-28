@@ -26,7 +26,8 @@ pub use battery::{BatteryMonitor, cycle_power_mode, read_power_mode, set_power_m
 pub use clipboard::set_clipboard_text;
 pub use desktop::{
     DesktopDebugStats, DesktopWidgetPin, PopupDismissGuard, PopupOutsideClickGuard,
-    get_cursor_pos, monitor_scale_at_point, position_popup_window, repin_all_widgets,
+    center_window_on_work_area, compute_centered_window_rect, get_cursor_pos,
+    monitor_scale_at_point, position_popup_window, repin_all_widgets,
 };
 pub use display::{DisplayProbe, ensure_per_monitor_dpi_v2};
 pub use elevated::{DnsApplyError, apply_dns_command, apply_dns_direct, is_process_elevated};

@@ -1,4 +1,4 @@
-//! Pure 3-pass multi-monitor matcher and logical card layout solver ported cleanly
+//! Pure multi-monitor selection and logical card layout solver ported cleanly
 //! from legacy `Layout.lua` with ZERO DWM/acrylic frame-padding offsets.
 
 use std::collections::BTreeMap;
@@ -34,7 +34,9 @@ pub const MIN_GAMES_CARD_H: f32 = 320.0;
 
 pub const MIN_UI_SCALE: f32 = 0.75;
 pub const MAX_UI_SCALE: f32 = 2.0;
-pub const NEARBY_ORIGIN_TOLERANCE_PX: i32 = 64;
+
+/// Logical 2-row wrapped width (`Left + Disks` alongside `Games`, plus margins/gaps = `894.0` px).
+pub const WRAP_TWO_ROW_W: f32 = WIDE_CARD_W * 2.0 + STAT_CARD_W + CARD_GAP * 4.0;
 
 /// All 9 SlateHUD widget cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -132,42 +134,6 @@ impl LogicalRect {
     }
 }
 
-/// Work area rectangle used by the 3-pass monitor matcher.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WorkArea {
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-    pub is_primary: bool,
-}
-
-impl WorkArea {
-    pub const fn new(x: i32, y: i32, w: i32, h: i32, is_primary: bool) -> Self {
-        Self {
-            x,
-            y,
-            w,
-            h,
-            is_primary,
-        }
-    }
-
-    pub const fn from_pixel_rect(rect: PixelRect, is_primary: bool) -> Self {
-        Self {
-            x: rect.left,
-            y: rect.top,
-            w: rect.width(),
-            h: rect.height(),
-            is_primary,
-        }
-    }
-
-    pub const fn to_pixel_rect(self) -> PixelRect {
-        PixelRect::new(self.x, self.y, self.x + self.w, self.y + self.h)
-    }
-}
-
 /// Effective DPI scale factor (`1.0` = 96 DPI, `1.25` = 120 DPI, `1.5` = 144 DPI).
 pub fn monitor_dpi_scale(monitor: &MonitorInfo) -> f32 {
     if monitor.dpi_x > 0 {
@@ -179,220 +145,36 @@ pub fn monitor_dpi_scale(monitor: &MonitorInfo) -> f32 {
     }
 }
 
-fn side_of_xywh(ax: i32, ay: i32, aw: i32, ah: i32, rx: i32, ry: i32, rw: i32, rh: i32) -> (i32, i32) {
-    let horiz = if (ax + aw - rx).abs() <= NEARBY_ORIGIN_TOLERANCE_PX || ax + aw <= rx + 16 {
-        -1
-    } else if (ax - (rx + rw)).abs() <= NEARBY_ORIGIN_TOLERANCE_PX || ax >= rx + rw - 16 {
-        1
-    } else {
-        0
-    };
-    let vert = if (ay + ah - ry).abs() <= NEARBY_ORIGIN_TOLERANCE_PX || ay + ah <= ry + 16 {
-        -1
-    } else if (ay - (ry + rh)).abs() <= NEARBY_ORIGIN_TOLERANCE_PX || ay >= ry + rh - 16 {
-        1
-    } else {
-        0
-    };
-    (horiz, vert)
-}
-
-fn size_error(area_w: f64, area_h: f64, target_w: f64, target_h: f64) -> f64 {
-    (area_w - target_w).abs() / target_w.max(1.0)
-        + (area_h - target_h).abs() / target_h.max(1.0)
-}
-
-/// 3-pass monitor matcher ported from `Layout.lua::matchMonitorAreas`.
-///
-/// Maps `DisplayProbe` physical `monitors` onto logical/host `areas`, handling
-/// mixed-DPI virtual coordinate chains where origins drift past 64 px:
-/// 1. Exact origin match.
-/// 2. Nearby origin match (`|dx| <= 64 && |dy| <= 64`, smallest Manhattan distance).
-/// 3. Primary-anchored relative-side + DPI-scaled dimension match (`err <= 0.25`).
-pub fn match_monitor_areas(
-    monitors: &[MonitorInfo],
-    areas: &[WorkArea],
-    is_stale: bool,
-) -> Vec<Option<WorkArea>> {
-    let mut matched: Vec<Option<WorkArea>> = vec![None; monitors.len()];
-    let mut used: Vec<bool> = vec![false; areas.len()];
-    if monitors.is_empty() || areas.is_empty() {
-        return matched;
+/// Matches a monitor identifier case-insensitively against non-empty
+/// `MonitorInfo::device_path` first, then falls back to `MonitorInfo::device_name`
+/// (`\\.\DISPLAYx`) for legacy configs.
+pub fn find_monitor_by_id<'a>(
+    monitors: &'a [MonitorInfo],
+    id: &str,
+) -> Option<&'a MonitorInfo> {
+    let needle = id.trim();
+    if needle.is_empty() {
+        return None;
     }
-
-    // Pass 1: exact origin match.
-    for (i, m) in monitors.iter().enumerate() {
-        for (j, r) in areas.iter().enumerate() {
-            if !used[j] && r.x == m.work_area.left && r.y == m.work_area.top {
-                matched[i] = Some(*r);
-                used[j] = true;
-                break;
-            }
-        }
-    }
-
-    // Pass 2: nearby origin match (<= 64 px handles small DPI / taskbar drift).
-    for (i, m) in monitors.iter().enumerate() {
-        if matched[i].is_some() {
-            continue;
-        }
-        let mut best: Option<(usize, i32)> = None;
-        for (j, r) in areas.iter().enumerate() {
-            if used[j] {
-                continue;
-            }
-            let dx = (r.x - m.work_area.left).abs();
-            let dy = (r.y - m.work_area.top).abs();
-            if dx <= NEARBY_ORIGIN_TOLERANCE_PX && dy <= NEARBY_ORIGIN_TOLERANCE_PX {
-                let dist = dx + dy;
-                if best.is_none_or(|(_, bd)| dist < bd) {
-                    best = Some((j, dist));
-                }
-            }
-        }
-        if let Some((best_j, _)) = best {
-            matched[i] = Some(areas[best_j]);
-            used[best_j] = true;
-        }
-    }
-
-    // Anchor primary monitor in fresh snapshots before relative matching.
-    let primary_idx = monitors.iter().position(|m| m.is_primary);
-    let mut primary_area: Option<WorkArea> = None;
-    if let Some(pi) = primary_idx {
-        if let Some(existing) = matched[pi] {
-            primary_area = Some(existing);
-        } else if !is_stale
-            && let Some((aj, area)) = areas
+    monitors
+        .iter()
+        .find(|m| !m.device_path.is_empty() && m.device_path.eq_ignore_ascii_case(needle))
+        .or_else(|| {
+            monitors
                 .iter()
-                .enumerate()
-                .find(|(j, a)| !used[*j] && a.is_primary)
-                .or_else(|| {
-                    if !used[0] {
-                        Some((0, &areas[0]))
-                    } else {
-                        None
-                    }
-                })
-        {
-            matched[pi] = Some(*area);
-            used[aj] = true;
-            primary_area = Some(*area);
-        }
-    }
-
-    let primary_mon = primary_idx.map(|pi| &monitors[pi]);
-    let rm_ratio = match (primary_mon, primary_area) {
-        (Some(pm), Some(pa)) if pm.work_area.width() > 0 => {
-            f64::from(pa.w) / f64::from(pm.work_area.width())
-        }
-        _ => 1.0,
-    };
-    let primary_dpi = primary_mon
-        .map(|pm| f64::from(pm.dpi_x.max(1)))
-        .unwrap_or(96.0);
-
-    // Pass 3: relative-side + DPI-scaled dimension match for remaining monitors.
-    loop {
-        let mut best: Option<(usize, usize, f64)> = None;
-        for (i, m) in monitors.iter().enumerate() {
-            if matched[i].is_some() {
-                continue;
-            }
-            let m_dpi = f64::from(m.dpi_x.max(1));
-            let mw = f64::from(m.work_area.width());
-            let mh = f64::from(m.work_area.height());
-            let exp_w = mw * rm_ratio * (primary_dpi / m_dpi);
-            let exp_h = mh * rm_ratio * (primary_dpi / m_dpi);
-
-            for (j, r) in areas.iter().enumerate() {
-                if used[j] {
-                    continue;
-                }
-                let side_ok = if let (Some(pm), Some(pa)) = (primary_mon, primary_area) {
-                    if primary_idx == Some(i) {
-                        true
-                    } else {
-                        let (mh_side, mv_side) = side_of_xywh(
-                            m.work_area.left,
-                            m.work_area.top,
-                            m.work_area.width(),
-                            m.work_area.height(),
-                            pm.work_area.left,
-                            pm.work_area.top,
-                            pm.work_area.width(),
-                            pm.work_area.height(),
-                        );
-                        let (rh_side, rv_side) =
-                            side_of_xywh(r.x, r.y, r.w, r.h, pa.x, pa.y, pa.w, pa.h);
-                        mh_side == rh_side && mv_side == rv_side
-                    }
-                } else {
-                    true
-                };
-                if !side_ok {
-                    continue;
-                }
-
-                let err = size_error(f64::from(r.w), f64::from(r.h), mw, mh)
-                    .min(size_error(f64::from(r.w), f64::from(r.h), exp_w, exp_h));
-                if err > 0.25 {
-                    continue;
-                }
-
-                let pos_err = if let (Some(pm), Some(pa)) = (primary_mon, primary_area) {
-                    if primary_idx == Some(i) {
-                        0.0
-                    } else {
-                        (f64::from(r.x - pa.x) / f64::from(pa.w.max(1))
-                            - f64::from(m.work_area.left - pm.work_area.left)
-                                / f64::from(pm.work_area.width().max(1)))
-                        .abs()
-                            + (f64::from(r.y - pa.y) / f64::from(pa.h.max(1))
-                                - f64::from(m.work_area.top - pm.work_area.top)
-                                    / f64::from(pm.work_area.height().max(1)))
-                            .abs()
-                    }
-                } else {
-                    0.0
-                };
-                let score = err * 1000.0 + pos_err;
-                if best.is_none_or(|(_, _, bs)| score < bs) {
-                    best = Some((i, j, score));
-                }
-            }
-        }
-        let Some((bi, bj, _)) = best else {
-            break;
-        };
-        matched[bi] = Some(areas[bj]);
-        used[bj] = true;
-    }
-
-    matched
+                .find(|m| m.device_name.eq_ignore_ascii_case(needle))
+        })
 }
 
-/// Identifies `(external, laptop, primary)` monitors with optional explicit device IDs.
+/// Identifies `(external, laptop, primary)` monitors with optional explicit device IDs
+/// (`device_path` preferred, `\\.\DISPLAYx` legacy fallback).
 pub fn classify_monitor_roles<'a>(
     monitors: &'a [MonitorInfo],
     external_id: &str,
     laptop_id: &str,
 ) -> (Option<&'a MonitorInfo>, Option<&'a MonitorInfo>, Option<&'a MonitorInfo>) {
-    let ext_needle = external_id.trim().to_ascii_uppercase();
-    let lap_needle = laptop_id.trim().to_ascii_uppercase();
-    let mut external: Option<&MonitorInfo> = None;
-    let mut laptop: Option<&MonitorInfo> = None;
-
-    if !ext_needle.is_empty() {
-        external = monitors
-            .iter()
-            .find(|m| m.device_name.to_ascii_uppercase() == ext_needle);
-    }
-    if !lap_needle.is_empty() {
-        laptop = monitors
-            .iter()
-            .find(|m| m.device_name.to_ascii_uppercase() == lap_needle);
-    }
+    let mut external: Option<&MonitorInfo> = find_monitor_by_id(monitors, external_id);
+    let mut laptop: Option<&MonitorInfo> = find_monitor_by_id(monitors, laptop_id);
 
     for m in monitors {
         if external.is_none()
@@ -447,13 +229,20 @@ pub fn should_relocate_for_fullscreen(
     }
 }
 
-/// Chooses the target monitor according to `Auto` / `External` / `Laptop` placement.
+/// Chooses the target monitor according to `Auto` / `External` / `Laptop` / `Specific` placement.
+///
+/// When `LayoutPlacement::Specific` is active:
+/// - If `target_id` is non-empty, returns the monitor matched via `find_monitor_by_id`; if that
+///   monitor is currently disconnected/missing, falls back cleanly to `primary` (or first monitor)
+///   without mutating config so reconnecting the display auto-returns.
+/// - If `target_id` is empty, falls back to `Auto` behavior.
 pub fn select_target_monitor<'a>(
     monitors: &'a [MonitorInfo],
     placement: LayoutPlacement,
     external_fullscreen: bool,
     external_id: &str,
     laptop_id: &str,
+    target_id: &str,
 ) -> Option<&'a MonitorInfo> {
     let (external, laptop, primary) = classify_monitor_roles(monitors, external_id, laptop_id);
     let chosen = match placement {
@@ -464,6 +253,18 @@ pub fn select_target_monitor<'a>(
                 laptop.or(external)
             } else {
                 external.or(laptop)
+            }
+        }
+        LayoutPlacement::Specific => {
+            let trimmed = target_id.trim();
+            if trimmed.is_empty() {
+                if external_fullscreen {
+                    laptop.or(external)
+                } else {
+                    external.or(laptop)
+                }
+            } else {
+                find_monitor_by_id(monitors, trimmed).or(primary)
             }
         }
     };
@@ -803,25 +604,255 @@ pub fn card_base_height(id: CardId, input: &LayoutInput) -> f32 {
     }
 }
 
+/// Single-column / narrow-flow stacked fallback used whenever available logical width
+/// cannot fit left and right columns side-by-side at `MIN_UI_SCALE` (e.g. `< 498` logical px
+/// with `Apps`/`NowPlaying` + `Games` visible).
+fn plan_narrow_stacked_layout(input: &LayoutInput) -> LayoutPlan {
+    let scale = MIN_UI_SCALE;
+    let vis = input.card_visibility;
+    let margin = CARD_GAP * scale;
+    let gap = CARD_GAP * scale;
+    let wide_w = WIDE_CARD_W * scale;
+    let stat_w = STAT_CARD_W * scale;
+    let usable_w = (input.work_width_logical - 2.0 * margin).max(1.0);
+    let usable_h = (input.work_height_logical - 2.0 * margin).max(1.0);
+
+    let media_h = card_base_height(CardId::NowPlaying, input);
+    let vis_h = VISUALIZER_CARD_H;
+    let media_cluster_h = if vis.now_playing && vis.visualizer {
+        (media_h + CARD_GAP + vis_h) * scale
+    } else if vis.now_playing {
+        media_h * scale
+    } else if vis.visualizer {
+        vis_h * scale
+    } else {
+        0.0
+    };
+    let disks_h = card_base_height(CardId::Disks, input) * scale;
+    let net_h = card_base_height(CardId::Network, input) * scale;
+    let sys_h = card_base_height(CardId::System, input) * scale;
+    let batt_h = BATTERY_CARD_H * scale;
+    let notes_h = card_base_height(CardId::Notes, input) * scale;
+    let apps_target_h = RESERVED_APPS_CARD_H * scale;
+    let apps_min_h = MIN_APPS_CARD_H * scale;
+    let games_target_h = RESERVED_GAMES_CARD_H * scale;
+    let games_min_h = MIN_GAMES_CARD_H * scale;
+
+    #[derive(Clone, Copy)]
+    enum NarrowItem {
+        Media,
+        Disks,
+        Network,
+        System,
+        Apps,
+        Battery,
+        Games,
+        Notes,
+    }
+
+    impl NarrowItem {
+        const fn is_flex(self) -> bool {
+            matches!(self, Self::Apps | Self::Games)
+        }
+    }
+
+    let mut ordered: Vec<(NarrowItem, f32, f32)> = Vec::with_capacity(8);
+    if vis.now_playing || vis.visualizer {
+        ordered.push((NarrowItem::Media, wide_w, media_cluster_h));
+    }
+    if vis.disks {
+        ordered.push((NarrowItem::Disks, stat_w, disks_h));
+    }
+    if vis.network {
+        ordered.push((NarrowItem::Network, stat_w, net_h));
+    }
+    if vis.system {
+        ordered.push((NarrowItem::System, stat_w, sys_h));
+    }
+    if vis.apps {
+        ordered.push((NarrowItem::Apps, wide_w, apps_target_h));
+    }
+    if vis.battery {
+        ordered.push((NarrowItem::Battery, stat_w, batt_h));
+    }
+    if vis.games {
+        ordered.push((NarrowItem::Games, wide_w, games_target_h));
+    }
+    if vis.notes {
+        ordered.push((NarrowItem::Notes, stat_w, notes_h));
+    }
+
+    struct NarrowRow {
+        items: Vec<(NarrowItem, f32, f32)>,
+        width_used: f32,
+        flex_item: Option<NarrowItem>,
+        fixed_max_h: f32,
+    }
+
+    let mut rows: Vec<NarrowRow> = Vec::with_capacity(ordered.len());
+    for (item, w, h) in ordered {
+        let can_append = rows.last().is_some_and(|row| {
+            !(row.flex_item.is_some() && item.is_flex())
+                && row.width_used + gap + w <= usable_w + 1e-3
+        });
+        if can_append {
+            let row = rows.last_mut().unwrap();
+            row.width_used += gap + w;
+            if item.is_flex() {
+                row.flex_item = Some(item);
+            } else {
+                row.fixed_max_h = row.fixed_max_h.max(h);
+            }
+            row.items.push((item, w, h));
+        } else {
+            rows.push(NarrowRow {
+                items: vec![(item, w, h)],
+                width_used: w,
+                flex_item: item.is_flex().then_some(item),
+                fixed_max_h: if item.is_flex() { 0.0 } else { h },
+            });
+        }
+    }
+
+    let total_gaps = (rows.len().saturating_sub(1) as f32) * gap;
+    let fixed_rows_h: f32 = rows
+        .iter()
+        .filter(|r| r.flex_item.is_none())
+        .map(|r| r.fixed_max_h)
+        .sum();
+    let avail_flex = (usable_h - fixed_rows_h - total_gaps).max(0.0);
+
+    let mut flex_specs: Vec<(usize, NarrowItem, f32, f32, f32)> = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        if let Some(flex) = row.flex_item {
+            let (card_min, card_target) = match flex {
+                NarrowItem::Apps => (apps_min_h, apps_target_h),
+                NarrowItem::Games => (games_min_h, games_target_h),
+                _ => (0.0, 0.0),
+            };
+            flex_specs.push((
+                idx,
+                flex,
+                row.fixed_max_h,
+                card_min.max(row.fixed_max_h),
+                card_target.max(row.fixed_max_h),
+            ));
+        }
+    }
+
+    let mut apps_h_scaled = apps_target_h;
+    let mut games_h_scaled = games_target_h;
+    let mut row_heights: Vec<f32> = rows.iter().map(|r| r.fixed_max_h).collect();
+
+    if !flex_specs.is_empty() {
+        let sum_target: f32 = flex_specs.iter().map(|s| s.4).sum();
+        let sum_min: f32 = flex_specs.iter().map(|s| s.3).sum();
+        let sum_sibling: f32 = flex_specs.iter().map(|s| s.2).sum();
+        let min_floor = 60.0 * scale;
+
+        for &(row_idx, flex, sib_h, min_h, target_h) in &flex_specs {
+            let raw_resolved = if avail_flex >= sum_target {
+                target_h
+            } else if avail_flex >= sum_min {
+                let span = (sum_target - sum_min).max(1.0);
+                let ratio = ((avail_flex - sum_min) / span).clamp(0.0, 1.0);
+                min_h + (target_h - min_h) * ratio
+            } else if avail_flex >= sum_sibling {
+                let extra = avail_flex - sum_sibling;
+                let weights: f32 = flex_specs
+                    .iter()
+                    .map(|s| (s.3 - s.2).max(1.0))
+                    .sum();
+                let w = (min_h - sib_h).max(1.0);
+                sib_h + extra * (w / weights.max(1.0))
+            } else {
+                avail_flex / (flex_specs.len() as f32)
+            };
+            let resolved = raw_resolved.max(sib_h).max(min_floor);
+            row_heights[row_idx] = resolved;
+            match flex {
+                NarrowItem::Apps => apps_h_scaled = resolved,
+                NarrowItem::Games => games_h_scaled = resolved,
+                _ => {}
+            }
+        }
+    }
+
+    let mut pos: BTreeMap<CardId, (f32, f32)> = BTreeMap::new();
+    let mut cur_y = margin;
+    for (row_idx, row) in rows.iter().enumerate() {
+        let mut cur_x = margin;
+        for &(item, w, _) in &row.items {
+            match item {
+                NarrowItem::Media => {
+                    let mut my = cur_y;
+                    pos.insert(CardId::NowPlaying, (cur_x, my));
+                    if vis.now_playing {
+                        my += (media_h + CARD_GAP) * scale;
+                    }
+                    pos.insert(CardId::Visualizer, (cur_x, my));
+                }
+                NarrowItem::Disks => {
+                    pos.insert(CardId::Disks, (cur_x, cur_y));
+                }
+                NarrowItem::Network => {
+                    pos.insert(CardId::Network, (cur_x, cur_y));
+                }
+                NarrowItem::System => {
+                    pos.insert(CardId::System, (cur_x, cur_y));
+                }
+                NarrowItem::Apps => {
+                    pos.insert(CardId::Apps, (cur_x, cur_y));
+                }
+                NarrowItem::Battery => {
+                    pos.insert(CardId::Battery, (cur_x, cur_y));
+                }
+                NarrowItem::Games => {
+                    pos.insert(CardId::Games, (cur_x, cur_y));
+                }
+                NarrowItem::Notes => {
+                    pos.insert(CardId::Notes, (cur_x, cur_y));
+                }
+            }
+            cur_x += w + gap;
+        }
+        cur_y += row_heights[row_idx] + gap;
+    }
+
+    for id in CardId::ALL {
+        pos.entry(id).or_insert((margin, margin));
+    }
+
+    let mut rects = BTreeMap::new();
+    for id in CardId::ALL {
+        let (px, py) = pos[&id];
+        let w = match id {
+            CardId::NowPlaying | CardId::Visualizer | CardId::Apps | CardId::Games => wide_w,
+            CardId::Disks | CardId::Network | CardId::System | CardId::Battery | CardId::Notes => {
+                stat_w
+            }
+        };
+        let h = match id {
+            CardId::Apps => apps_h_scaled,
+            CardId::Games => games_h_scaled,
+            CardId::Notes => notes_h,
+            other => card_base_height(other, input) * scale,
+        };
+        rects.insert(id, LogicalRect::new(px, py, w, h));
+    }
+
+    LayoutPlan {
+        scale,
+        wrap: true,
+        rects,
+    }
+}
+
 /// Computes exact logical rects for all 9 cards with zero frame-offset hacks.
 /// Hidden cards (per `input.card_visibility`) are reflowed cleanly out of the layout so
 /// adjacent cards close gaps without leaving holes.
 pub fn plan_layout(input: &LayoutInput) -> LayoutPlan {
-    let scale = fit_scale(
-        input.work_width_logical,
-        input.preferred_scale.factor(),
-        input.force_wrap,
-        input.laptop_scale,
-        input.is_laptop,
-    );
     let vis = input.card_visibility;
-    let margin = CARD_GAP * scale;
-    let gap = CARD_GAP * scale;
-    let right = input.work_width_logical - margin;
-    let games_w = WIDE_CARD_W * scale;
-    let stat_w = STAT_CARD_W * scale;
-    let wide_w = WIDE_CARD_W * scale;
-
     let show_np = vis.now_playing;
     let show_vis = vis.visualizer;
     let show_apps = vis.apps;
@@ -831,6 +862,70 @@ pub fn plan_layout(input: &LayoutInput) -> LayoutPlan {
     let show_batt = vis.battery;
     let show_games = vis.games;
     let show_notes = vis.notes;
+
+    // Single-column / narrow stacked fallback whenever left + right columns cannot fit
+    // side-by-side at MIN_UI_SCALE (eliminating < 498 logical px Games vs. left-column overlap).
+    let left_min_w = if show_np || show_vis || show_apps {
+        WIDE_CARD_W
+    } else if show_disks || show_net || show_sys || show_batt {
+        STAT_CARD_W
+    } else {
+        0.0
+    };
+    let right_min_w = if show_games {
+        WIDE_CARD_W
+    } else if show_notes {
+        STAT_CARD_W
+    } else {
+        0.0
+    };
+    if left_min_w > 0.0 && right_min_w > 0.0 {
+        let two_col_min_w = (left_min_w + right_min_w + CARD_GAP * 3.0) * MIN_UI_SCALE;
+        if input.work_width_logical < two_col_min_w {
+            return plan_narrow_stacked_layout(input);
+        }
+    }
+
+    let single_row_scale = fit_scale(
+        input.work_width_logical,
+        input.preferred_scale.factor(),
+        input.force_wrap,
+        input.laptop_scale,
+        input.is_laptop,
+    );
+    let capped_preferred = {
+        let mut s = input
+            .preferred_scale
+            .factor()
+            .clamp(MIN_UI_SCALE, MAX_UI_SCALE);
+        if input.work_width_logical < 1700.0 {
+            s = s.min(input.laptop_scale.max(MIN_UI_SCALE));
+        }
+        s
+    };
+    // On portrait/tall-narrow monitors, allow the top telemetry row to wrap cleanly into 2 rows
+    // before crushing `ui_scale` all the way down toward `0.75`, keeping standard landscape
+    // monitors unchanged.
+    let allow_portrait_wrap = input.work_height_logical > input.work_width_logical
+        || (input.work_width_logical < suite_row_width() * MIN_UI_SCALE
+            && input.work_height_logical >= 900.0);
+    let scale = if !input.force_wrap
+        && allow_portrait_wrap
+        && single_row_scale < capped_preferred - 1e-4
+    {
+        let fitted_wrap =
+            ((input.work_width_logical - 2.0) / WRAP_TWO_ROW_W * 1000.0).floor() / 1000.0;
+        capped_preferred.min(fitted_wrap.max(MIN_UI_SCALE))
+    } else {
+        single_row_scale
+    };
+
+    let margin = CARD_GAP * scale;
+    let gap = CARD_GAP * scale;
+    let right = input.work_width_logical - margin;
+    let games_w = WIDE_CARD_W * scale;
+    let stat_w = STAT_CARD_W * scale;
+    let wide_w = WIDE_CARD_W * scale;
 
     let media_h = card_base_height(CardId::NowPlaying, input);
     let vis_h = VISUALIZER_CARD_H;
@@ -1089,6 +1184,7 @@ pub fn is_target_monitor_fullscreen_covered(
 }
 
 /// High-level helper selecting the active monitor and computing its layout plan.
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_monitor_layout<'a>(
     monitors: &'a [MonitorInfo],
     placement: LayoutPlacement,
@@ -1096,11 +1192,13 @@ pub fn resolve_monitor_layout<'a>(
     move_on_maximized: bool,
     external_id: &str,
     laptop_id: &str,
+    target_id: &str,
     mut input: LayoutInput,
 ) -> Option<(&'a MonitorInfo, LayoutPlan, bool)> {
     let (external, _laptop, _primary) = classify_monitor_roles(monitors, external_id, laptop_id);
     let relocate = should_relocate_for_fullscreen(fullscreen, external, move_on_maximized);
-    let target = select_target_monitor(monitors, placement, relocate, external_id, laptop_id)?;
+    let target =
+        select_target_monitor(monitors, placement, relocate, external_id, laptop_id, target_id)?;
     let dpi_scale = monitor_dpi_scale(target);
     input.work_width_logical = target.work_area.width() as f32 / dpi_scale;
     input.work_height_logical = target.work_area.height() as f32 / dpi_scale;
@@ -1140,6 +1238,7 @@ mod tests {
     ) -> MonitorInfo {
         MonitorInfo {
             device_name: name.to_string(),
+            device_path: String::new(),
             friendly_name: name.to_string(),
             kind,
             is_primary: primary,
@@ -1147,49 +1246,130 @@ mod tests {
             work_area: work,
             dpi_x: dpi,
             dpi_y: dpi,
-            scale_factor_pct: dpi * 100 / 96,
+            scale_factor_pct: (dpi.max(96) * 100 + 48) / 96,
         }
     }
 
+    fn mk_monitor_with_path(
+        name: &str,
+        path: &str,
+        kind: MonitorKind,
+        primary: bool,
+        work: PixelRect,
+        dpi: u32,
+    ) -> MonitorInfo {
+        let mut m = mk_monitor(name, kind, primary, work, dpi);
+        m.device_path = path.to_string();
+        m
+    }
+
     #[test]
-    fn three_pass_monitor_matching_handles_exact_drift_and_mixed_dpi() {
-        let external = mk_monitor(
-            r"\\.\DISPLAY2",
-            MonitorKind::External,
-            true,
-            PixelRect::new(0, 0, 2560, 1400),
-            96,
-        );
-        let laptop_drifted = mk_monitor(
+    fn device_path_matching_specific_targeting_disconnect_fallback_and_sticky_reconnect() {
+        let lap_path = r"\\?\DISPLAY#BOE0A1F#4&1&0&UID1#{e6f07b5f}";
+        let ext_a_path = r"\\?\DISPLAY#DEL422B#4&1&0&UID2#{e6f07b5f}";
+        let ext_b_path = r"\\?\DISPLAY#GIG2414#4&1&0&UID3#{e6f07b5f}";
+
+        let laptop = mk_monitor_with_path(
             r"\\.\DISPLAY1",
+            lap_path,
             MonitorKind::Laptop,
-            false,
-            PixelRect::new(2560, 300, 4480, 1340),
+            true,
+            PixelRect::new(0, 0, 1920, 1032),
             120,
         );
-        let left_mixed_dpi = mk_monitor(
-            r"\\.\DISPLAY3",
+        let ext_a = mk_monitor_with_path(
+            r"\\.\DISPLAY2",
+            ext_a_path,
             MonitorKind::External,
             false,
-            PixelRect::new(-2880, 0, 0, 1620),
-            144,
+            PixelRect::new(1920, 0, 4480, 1392),
+            96,
         );
-        let monitors = vec![external.clone(), laptop_drifted.clone(), left_mixed_dpi.clone()];
+        let ext_b = mk_monitor_with_path(
+            r"\\.\DISPLAY3",
+            ext_b_path,
+            MonitorKind::External,
+            false,
+            PixelRect::new(4480, 0, 5560, 1872),
+            96,
+        );
+        let all_three = vec![laptop.clone(), ext_a.clone(), ext_b.clone()];
 
-        // Host areas:
-        // - Exact match for primary external (0, 0, 2560, 1400)
-        // - Nearby drift (+20, -16) for laptop
-        // - Left-of-primary DPI-scaled area (-1920, 0, 1920, 1080) -> exceeds 64px origin tolerance!
-        let areas = vec![
-            WorkArea::new(0, 0, 2560, 1400, true),
-            WorkArea::new(2580, 284, 1920, 1040, false),
-            WorkArea::new(-1920, 0, 1920, 1080, false),
-        ];
+        // 1. device_path-first (case-insensitive) + device_name fallback.
+        assert_eq!(
+            find_monitor_by_id(&all_three, &ext_b_path.to_ascii_lowercase())
+                .map(|m| m.device_name.as_str()),
+            Some(r"\\.\DISPLAY3")
+        );
+        assert_eq!(
+            find_monitor_by_id(&all_three, r"\\.\display2").map(|m| m.device_path.as_str()),
+            Some(ext_a_path)
+        );
+        assert_eq!(find_monitor_by_id(&all_three, "   "), None);
 
-        let matched = match_monitor_areas(&monitors, &areas, false);
-        assert_eq!(matched[0], Some(areas[0])); // pass 1: exact
-        assert_eq!(matched[1], Some(areas[1])); // pass 2: nearby <= 64px
-        assert_eq!(matched[2], Some(areas[2])); // pass 3: relative side + DPI scale
+        // classify_monitor_roles honors device_path overrides.
+        let (ext_role, lap_role, _) = classify_monitor_roles(&all_three, ext_b_path, lap_path);
+        assert_eq!(ext_role.map(|m| m.device_name.as_str()), Some(r"\\.\DISPLAY3"));
+        assert_eq!(lap_role.map(|m| m.device_name.as_str()), Some(r"\\.\DISPLAY1"));
+
+        // 2. LayoutPlacement::Specific hit on ext_b by device_path (even when external_fullscreen=true).
+        assert_eq!(
+            select_target_monitor(
+                &all_three,
+                LayoutPlacement::Specific,
+                true,
+                "",
+                "",
+                ext_b_path,
+            )
+            .map(|m| m.device_name.as_str()),
+            Some(r"\\.\DISPLAY3")
+        );
+
+        // 3. Disconnect ext_b -> falls back cleanly to primary (laptop) without mutating target_id.
+        let disconnected = vec![laptop.clone(), ext_a.clone()];
+        assert_eq!(
+            select_target_monitor(
+                &disconnected,
+                LayoutPlacement::Specific,
+                false,
+                "",
+                "",
+                ext_b_path,
+            )
+            .map(|m| m.device_name.as_str()),
+            Some(r"\\.\DISPLAY1")
+        );
+
+        // 4. Reconnect ext_b under a DIFFERENT volatile GDI name (\\.\DISPLAY5) ->
+        // sticky device_path auto-returns immediately!
+        let mut ext_b_reconnected = ext_b.clone();
+        ext_b_reconnected.device_name = r"\\.\DISPLAY5".to_string();
+        let reconnected = vec![laptop, ext_a, ext_b_reconnected];
+        assert_eq!(
+            select_target_monitor(
+                &reconnected,
+                LayoutPlacement::Specific,
+                false,
+                "",
+                "",
+                ext_b_path,
+            )
+            .map(|m| m.device_name.as_str()),
+            Some(r"\\.\DISPLAY5")
+        );
+
+        // 5. Empty target_id with LayoutPlacement::Specific falls back to Auto behavior.
+        assert_eq!(
+            select_target_monitor(&reconnected, LayoutPlacement::Specific, false, "", "", "")
+                .map(|m| m.device_name.as_str()),
+            Some(r"\\.\DISPLAY2")
+        );
+        assert_eq!(
+            select_target_monitor(&reconnected, LayoutPlacement::Specific, true, "", "", "")
+                .map(|m| m.device_name.as_str()),
+            Some(r"\\.\DISPLAY1")
+        );
     }
 
     #[test]
@@ -1211,22 +1391,22 @@ mod tests {
         let mons = vec![laptop, external];
 
         assert_eq!(
-            select_target_monitor(&mons, LayoutPlacement::Auto, false, "", "")
+            select_target_monitor(&mons, LayoutPlacement::Auto, false, "", "", "")
                 .map(|m| m.device_name.as_str()),
             Some(r"\\.\DISPLAY2")
         );
         assert_eq!(
-            select_target_monitor(&mons, LayoutPlacement::Auto, true, "", "")
+            select_target_monitor(&mons, LayoutPlacement::Auto, true, "", "", "")
                 .map(|m| m.device_name.as_str()),
             Some(r"\\.\DISPLAY1")
         );
         assert_eq!(
-            select_target_monitor(&mons, LayoutPlacement::External, true, "", "")
+            select_target_monitor(&mons, LayoutPlacement::External, true, "", "", "")
                 .map(|m| m.device_name.as_str()),
             Some(r"\\.\DISPLAY2")
         );
         assert_eq!(
-            select_target_monitor(&mons, LayoutPlacement::Laptop, false, "", "")
+            select_target_monitor(&mons, LayoutPlacement::Laptop, false, "", "", "")
                 .map(|m| m.device_name.as_str()),
             Some(r"\\.\DISPLAY1")
         );
@@ -1271,6 +1451,7 @@ mod tests {
             false,
             "",
             "",
+            "",
             LayoutInput::default(),
         )
         .unwrap();
@@ -1283,6 +1464,7 @@ mod tests {
             LayoutPlacement::External,
             &fs_full,
             false,
+            "",
             "",
             "",
             LayoutInput::default(),
@@ -1484,6 +1666,7 @@ mod tests {
             LayoutPlacement::Auto,
             &FullscreenState::default(),
             false,
+            "",
             "",
             "",
             LayoutInput {
@@ -1867,6 +2050,147 @@ mod tests {
                     b
                 );
             }
+        }
+    }
+
+    fn assert_all_visible_inside_work_area(
+        plan: &LayoutPlan,
+        vis: CardVisibility,
+        w: f32,
+        h: f32,
+        label: &str,
+    ) {
+        assert_no_visible_overlaps(plan, vis, label);
+        for id in CardId::ALL.into_iter().filter(|&id| vis.get(id)) {
+            let r = plan.rect(id);
+            assert!(
+                r.x >= -1e-3 && r.y >= -1e-3 && r.right() <= w + 1e-2 && r.bottom() <= h + 1e-2,
+                "{label}: {id:?} ({r:?}) escaped work_area ({w}x{h})"
+            );
+        }
+    }
+
+    #[test]
+    fn portrait_1080x1920_and_narrow_480x900_reflow_with_zero_overlap_inside_work_area() {
+        let all_vis = CardVisibility::default();
+
+        // 1. 1080x1920 portrait @ 100% DPI (48 px taskbar -> 1080x1872 logical):
+        // Wraps top telemetry into 2 rows without crushing ui_scale toward 0.75.
+        let portrait_100_work = PixelRect::new(0, 0, 1080, 1872);
+        let mon_p100 = mk_monitor(r"\\.\DISPLAY2", MonitorKind::External, false, portrait_100_work, 96);
+        let (_, plan_p100, _) = resolve_monitor_layout(
+            &[mon_p100],
+            LayoutPlacement::Auto,
+            &FullscreenState::default(),
+            false,
+            "",
+            "",
+            "",
+            LayoutInput {
+                preferred_scale: UiScale::Readable,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(plan_p100.wrap, "1080x1920 @ 100% should wrap top row");
+        assert!(
+            plan_p100.scale >= 1.0,
+            "1080x1920 @ 100% should keep crisp scale (>= 1.0), got {}",
+            plan_p100.scale
+        );
+        assert_all_visible_inside_work_area(&plan_p100, all_vis, 1080.0, 1872.0, "portrait-100");
+        for id in CardId::ALL {
+            let phys = plan_p100.physical_rect(id, portrait_100_work, 1.0);
+            assert!(
+                phys.left >= portrait_100_work.left
+                    && phys.top >= portrait_100_work.top
+                    && phys.right <= portrait_100_work.right
+                    && phys.bottom <= portrait_100_work.bottom,
+                "portrait-100 physical {id:?} ({phys:?}) escaped {portrait_100_work:?}"
+            );
+        }
+
+        // 2. 1080x1920 portrait @ 125% DPI (60 px taskbar -> 1080x1860 physical = 864x1488 logical):
+        // Wraps cleanly into 2 rows well above 0.75 scale.
+        let portrait_125_work = PixelRect::new(0, 0, 1080, 1860);
+        let mon_p125 = mk_monitor(r"\\.\DISPLAY2", MonitorKind::External, false, portrait_125_work, 120);
+        let (_, plan_p125, _) = resolve_monitor_layout(
+            &[mon_p125],
+            LayoutPlacement::Auto,
+            &FullscreenState::default(),
+            false,
+            "",
+            "",
+            "",
+            LayoutInput {
+                preferred_scale: UiScale::Readable,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(plan_p125.wrap, "1080x1920 @ 125% should wrap top row");
+        assert!(
+            plan_p125.scale >= 0.90,
+            "1080x1920 @ 125% should avoid crushing to 0.75, got {}",
+            plan_p125.scale
+        );
+        assert_all_visible_inside_work_area(&plan_p125, all_vis, 864.0, 1488.0, "portrait-125");
+        for id in CardId::ALL {
+            let phys = plan_p125.physical_rect(id, portrait_125_work, 1.25);
+            assert!(
+                phys.left >= portrait_125_work.left
+                    && phys.top >= portrait_125_work.top
+                    && phys.right <= portrait_125_work.right
+                    && phys.bottom <= portrait_125_work.bottom,
+                "portrait-125 physical {id:?} ({phys:?}) escaped {portrait_125_work:?}"
+            );
+        }
+
+        // 3. Narrow 480x900 (< 498 logical px) -> single-column stacked fallback,
+        // zero overlaps and all visible cards strictly inside work_area.
+        let narrow = plan_layout(&LayoutInput {
+            work_width_logical: 480.0,
+            work_height_logical: 900.0,
+            preferred_scale: UiScale::Readable,
+            ..Default::default()
+        });
+        assert!(narrow.wrap);
+        assert!((narrow.scale - MIN_UI_SCALE).abs() < 1e-4);
+        assert_all_visible_inside_work_area(&narrow, all_vis, 480.0, 900.0, "narrow-480x900");
+
+        // Also check narrow 480x900 with history strips & ping enabled.
+        let narrow_tall_stats = plan_layout(&LayoutInput {
+            work_width_logical: 480.0,
+            work_height_logical: 900.0,
+            preferred_scale: UiScale::Readable,
+            sys_history: true,
+            net_history: true,
+            net_ping_enabled: true,
+            ..Default::default()
+        });
+        assert_all_visible_inside_work_area(
+            &narrow_tall_stats,
+            all_vis,
+            480.0,
+            900.0,
+            "narrow-480x900-extras",
+        );
+
+        // 4. Standard landscape monitors (1920x1080, 2560x1440, 3840x2160) remain unchanged.
+        for (label, w, h) in [
+            ("1920x1080", 1920.0, 1032.0),
+            ("2560x1440", 2560.0, 1392.0),
+            ("3840x2160", 3840.0, 2112.0),
+        ] {
+            let p = plan_layout(&LayoutInput {
+                work_width_logical: w,
+                work_height_logical: h,
+                preferred_scale: UiScale::Readable,
+                ..Default::default()
+            });
+            assert!(!p.wrap, "{label} must stay single-row");
+            assert!((p.scale - 1.125).abs() < 1e-4, "{label} must keep Readable 1.125");
+            assert_all_visible_inside_work_area(&p, all_vis, w, h, label);
         }
     }
 }

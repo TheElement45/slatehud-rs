@@ -141,7 +141,7 @@ impl DisksCardView {
     }
 
     fn read_targets(st: &AppState) -> (bool, bool, u64, f64, f64, Vec<(String, f32)>) {
-        let animate = st.cfg.ui_animations && !st.visualizer_hidden && !st.hud_covered_by_fullscreen;
+        let animate = st.cfg.ui_animations && !st.hud_covered_by_fullscreen;
         let log_scale = st.cfg.disk_io_scale == DiskIoScale::Log;
         let max_bps = st.cfg.disk_activity_max_bps;
         let targets: Vec<(String, f32)> = st

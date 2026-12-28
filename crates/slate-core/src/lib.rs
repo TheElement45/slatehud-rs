@@ -42,15 +42,14 @@ pub use layout::{
     DISK_EXTRA_H, HISTORY_STRIP_H, ICON_RAIL_W, LayoutInput, LayoutPlan, LogicalRect, MEDIA_CARD_H,
     MEDIA_COMPACT_IDLE_H, NET_BASE_EXTRA_H, NET_PING_EXTRA_H, NOTES_GAP, RESERVED_APPS_CARD_H,
     RESERVED_GAMES_CARD_H, RESERVED_NOTES_CARD_H, STAT_CARD_H, STAT_CARD_W, VISUALIZER_CARD_H,
-    WIDE_CARD_W, WorkArea, card_base_height, classify_monitor_roles, fit_scale,
-    is_target_monitor_fullscreen_covered, match_monitor_areas, monitor_dpi_scale, plan_layout,
+    WIDE_CARD_W, WRAP_TWO_ROW_W, card_base_height, classify_monitor_roles, find_monitor_by_id,
+    fit_scale, is_target_monitor_fullscreen_covered, monitor_dpi_scale, plan_layout,
     resolve_monitor_layout, select_target_monitor, should_relocate_for_fullscreen, suite_row_width,
 };
 pub use display::{
     CaptureOverlayInfo, DisplayEvent, DisplaySnapshot, FULLSCREEN_COVERAGE_THRESHOLD,
     FullscreenDebouncer, FullscreenReason, FullscreenState, MonitorInfo, MonitorKind, PixelRect,
-    frame_coverage_ratio, frame_covers_monitor, is_ignored_capture_overlay, pick_monitor_for_rect,
-    window_covers_monitor,
+    frame_coverage_ratio, is_ignored_capture_overlay, pick_monitor_for_rect, window_covers_monitor,
 };
 pub use games::{
     CandidateExe, EPIC_CATALOG_CACHE_MAX_BYTES, EXCLUDED_INSTALL_DIRS,

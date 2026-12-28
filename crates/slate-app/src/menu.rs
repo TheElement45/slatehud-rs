@@ -19,12 +19,13 @@ use gpui::{
     WindowOptions, div, point, prelude::*, px, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use slate_core::{LayoutPlacement, OpacityPreset, UiScale};
+use slate_core::{LayoutPlacement, MonitorInfo, OpacityPreset, UiScale, find_monitor_by_id};
 use slate_win32::{
     PopupDismissGuard, PopupOutsideClickGuard, get_cursor_pos, monitor_scale_at_point,
     position_popup_window,
 };
 
+use crate::state::monitor_stable_id;
 use crate::theme::{FONT_TEXT, ThemeColors, set_popup_menu_open, with_alpha};
 
 pub type MenuAction = Rc<dyn Fn(&mut App)>;
@@ -428,18 +429,97 @@ pub fn open_context_menu(
     .detach();
 }
 
+/// Maximum monitor friendly-name length (in Unicode scalar values) in context menu entries.
+pub const MAX_MENU_MONITOR_NAME_CHARS: usize = 24;
+
+/// Pure descriptor for a per-monitor item appended to the card right-click context menu
+/// when 2 or more displays are connected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayMonitorMenuEntry {
+    pub label: String,
+    pub target_id: String,
+    pub active: bool,
+}
+
+/// Truncates `s` safely on UTF-8 character boundaries, appending `…` when trimmed length
+/// exceeds `max_chars`.
+pub fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if max_chars == 0 {
+        return String::new();
+    }
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    if max_chars == 1 {
+        return "\u{2026}".to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars - 1).collect();
+    out.push('\u{2026}');
+    out
+}
+
+/// Builds per-monitor context menu items when 2 or more displays are connected.
+/// Returns an empty `Vec` for 0 or 1 connected monitors.
+pub fn build_display_monitor_menu_entries(
+    monitors: &[MonitorInfo],
+    placement: LayoutPlacement,
+    target_id: &str,
+) -> Vec<DisplayMonitorMenuEntry> {
+    if monitors.len() < 2 {
+        return Vec::new();
+    }
+    let matched_specific = (placement == LayoutPlacement::Specific && !target_id.trim().is_empty())
+        .then(|| find_monitor_by_id(monitors, target_id))
+        .flatten();
+
+    monitors
+        .iter()
+        .map(|m| {
+            let raw_name = if !m.friendly_name.trim().is_empty() {
+                m.friendly_name.trim()
+            } else {
+                m.device_name.as_str()
+            };
+            let suffix = if m.is_primary { " (Primary)" } else { "" };
+            let name_budget = if m.is_primary {
+                MAX_MENU_MONITOR_NAME_CHARS.saturating_sub(6)
+            } else {
+                MAX_MENU_MONITOR_NAME_CHARS
+            };
+            let short_name = truncate_utf8_chars(raw_name, name_budget);
+            let label = format!("Display: {short_name}{suffix}");
+            let stable_id = monitor_stable_id(m).to_string();
+            let active = matched_specific.is_some_and(|matched| {
+                matched.device_name.eq_ignore_ascii_case(&m.device_name)
+                    && matched.device_path.eq_ignore_ascii_case(&m.device_path)
+            });
+            DisplayMonitorMenuEntry {
+                label,
+                target_id: stable_id,
+                active,
+            }
+        })
+        .collect()
+}
+
 /// Shared suite items placed at the top of every card's right-click menu (NO Blur/Acrylic items).
+#[allow(clippy::too_many_arguments)]
 pub fn suite_menu_prefix(
     ui_scale: UiScale,
     opacity: Option<OpacityPreset>,
     placement: LayoutPlacement,
+    monitors: &[MonitorInfo],
+    target_id: &str,
     set_scale: impl Fn(UiScale, &mut App) + 'static,
     set_opacity: impl Fn(OpacityPreset, &mut App) + 'static,
     set_placement: impl Fn(LayoutPlacement, &mut App) + 'static,
+    set_specific_monitor: impl Fn(String, &mut App) + 'static,
 ) -> Vec<MenuItem> {
     let set_scale = Rc::new(set_scale);
     let set_opacity = Rc::new(set_opacity);
     let set_placement = Rc::new(set_placement);
+    let set_specific = Rc::new(set_specific_monitor);
 
     let s1 = Rc::clone(&set_scale);
     let s2 = Rc::clone(&set_scale);
@@ -450,7 +530,7 @@ pub fn suite_menu_prefix(
     let p2 = Rc::clone(&set_placement);
     let p3 = Rc::clone(&set_placement);
 
-    vec![
+    let mut items = vec![
         MenuItem::action("Size: Compact", ui_scale == UiScale::Compact, move |cx| {
             s1(UiScale::Compact, cx);
         }),
@@ -487,5 +567,109 @@ pub fn suite_menu_prefix(
             placement == LayoutPlacement::Laptop,
             move |cx| p3(LayoutPlacement::Laptop, cx),
         ),
-    ]
+    ];
+
+    for entry in build_display_monitor_menu_entries(monitors, placement, target_id) {
+        let cb = Rc::clone(&set_specific);
+        let id = entry.target_id;
+        items.push(MenuItem::action(entry.label, entry.active, move |cx| {
+            cb(id.clone(), cx);
+        }));
+    }
+
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slate_core::{MonitorKind, PixelRect};
+
+    fn mk_mon(
+        dev: &str,
+        path: &str,
+        friendly: &str,
+        kind: MonitorKind,
+        primary: bool,
+    ) -> MonitorInfo {
+        MonitorInfo {
+            device_name: dev.to_string(),
+            device_path: path.to_string(),
+            friendly_name: friendly.to_string(),
+            kind,
+            is_primary: primary,
+            bounds: PixelRect::new(0, 0, 1920, 1080),
+            work_area: PixelRect::new(0, 0, 1920, 1040),
+            dpi_x: 96,
+            dpi_y: 96,
+            scale_factor_pct: 100,
+        }
+    }
+
+    #[test]
+    fn display_menu_entries_hidden_for_single_monitor_and_shown_for_multi() {
+        let m1 = mk_mon(
+            r"\\.\DISPLAY1",
+            r"\\?\DISPLAY#DEL422B#1",
+            "Dell U2723QE",
+            MonitorKind::External,
+            true,
+        );
+        let m2 = mk_mon(
+            r"\\.\DISPLAY2",
+            "",
+            "Built-in Display",
+            MonitorKind::Laptop,
+            false,
+        );
+
+        // Single monitor: no extra per-monitor entries appended.
+        assert!(
+            build_display_monitor_menu_entries(
+                std::slice::from_ref(&m1),
+                LayoutPlacement::Auto,
+                ""
+            )
+            .is_empty()
+        );
+
+        // 2+ monitors: entries appended with (Primary) tag and Specific active indicator.
+        let entries = build_display_monitor_menu_entries(
+            &[m1.clone(), m2.clone()],
+            LayoutPlacement::Specific,
+            r"\\?\DISPLAY#DEL422B#1",
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].label, "Display: Dell U2723QE (Primary)");
+        assert_eq!(entries[0].target_id, r"\\?\DISPLAY#DEL422B#1");
+        assert!(entries[0].active);
+
+        assert_eq!(entries[1].label, "Display: Built-in Display");
+        assert_eq!(entries[1].target_id, r"\\.\DISPLAY2");
+        assert!(!entries[1].active);
+
+        // In Auto mode, neither specific monitor item is marked active.
+        let auto_entries = build_display_monitor_menu_entries(
+            &[m1, m2],
+            LayoutPlacement::Auto,
+            r"\\?\DISPLAY#DEL422B#1",
+        );
+        assert!(auto_entries.iter().all(|e| !e.active));
+    }
+
+    #[test]
+    fn truncate_utf8_chars_handles_multibyte_boundaries_safely() {
+        // 30 CJK + emoji characters — must truncate cleanly at UTF-8 char boundaries.
+        let long_cjk = "超高解像度ウルトラワイドゲーミングモニター🖥テスト画面表示";
+        let truncated = truncate_utf8_chars(long_cjk, 12);
+        assert_eq!(truncated.chars().count(), 12);
+        assert!(truncated.ends_with('\u{2026}'));
+
+        let m1 = mk_mon(r"\\.\DISPLAY1", "path-1", long_cjk, MonitorKind::External, true);
+        let m2 = mk_mon(r"\\.\DISPLAY2", "path-2", "Second", MonitorKind::Laptop, false);
+        let entries = build_display_monitor_menu_entries(&[m1, m2], LayoutPlacement::Auto, "");
+        assert!(entries[0].label.starts_with("Display: "));
+        assert!(entries[0].label.ends_with(" (Primary)"));
+        assert!(entries[0].label.contains('\u{2026}'));
+    }
 }

@@ -1,6 +1,7 @@
 //! Native `DisplayProbe` backend: Per-Monitor DPI v2 enumeration, `QueryDisplayConfig`
-//! laptop-vs-external classification, DWM fullscreen + auto-hide-taskbar detection,
-//! screenshot/capture-overlay exclusion, and 2 s debounce channel emitter.
+//! stable `device_path` & cloned-target aggregation, DWM borderless/maximized fullscreen
+//! detection, 250 ms hot-plug refresh coalescing, screenshot/capture-overlay exclusion,
+//! and 2 s debounce channel emitter.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,11 +39,10 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Shell::{ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, GetScaleFactorForMonitor, SHAppBarMessage};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MONITORINFOF_PRIMARY,
-    WS_EX_TOOLWINDOW,
+    EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    MONITORINFOF_PRIMARY, WS_CAPTION, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -50,8 +50,50 @@ use crate::{utf16_nul_to_string, window_title};
 
 const PROBE_TICK_ACTIVE: Duration = Duration::from_millis(250);
 const PROBE_TICK_RELAXED: Duration = Duration::from_millis(500);
-const MONITOR_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+const MONITOR_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+const REFRESH_COALESCE_WINDOW: Duration = Duration::from_millis(250);
+const MAX_REFRESH_COALESCE: Duration = Duration::from_millis(750);
 const PRECHECK_NON_MAX_COVERAGE_MIN: f64 = 0.80;
+
+/// Trailing-edge debouncer coalescing rapid `request_refresh()` bursts (e.g.
+/// `WM_DISPLAYCHANGE` + `WM_SETTINGCHANGE`) into a single monitor scan.
+struct RefreshCoalescer {
+    window: Duration,
+    max_delay: Duration,
+    first_request: Option<Instant>,
+    due: Option<Instant>,
+}
+
+impl RefreshCoalescer {
+    fn new(window: Duration, max_delay: Duration) -> Self {
+        Self {
+            window,
+            max_delay,
+            first_request: None,
+            due: None,
+        }
+    }
+
+    fn record(&mut self, now: Instant) {
+        let first = *self.first_request.get_or_insert(now);
+        let capped_due = (now + self.window).min(first + self.max_delay);
+        self.due = Some(capped_due);
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.due
+    }
+
+    fn take_if_due(&mut self, now: Instant) -> bool {
+        if self.due.is_some_and(|d| now >= d) {
+            self.first_request = None;
+            self.due = None;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 struct OwnedHandle(HANDLE);
 
@@ -171,36 +213,61 @@ fn probe_loop(
     let mut last_stable_reasons: HashMap<String, FullscreenReason> = HashMap::new();
     let mut last_fs = FullscreenState::default();
     let mut last_monitor_scan = Instant::now();
-    let mut taskbar_autohide = is_taskbar_autohide();
+    let mut refresh_coalescer = RefreshCoalescer::new(REFRESH_COALESCE_WINDOW, MAX_REFRESH_COALESCE);
 
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let tick_interval =
+        let now_before_wait = Instant::now();
+        let base_tick =
             if on_battery.load(Ordering::Acquire) || last_fs.pending_transition.is_none() {
                 PROBE_TICK_RELAXED
             } else {
                 PROBE_TICK_ACTIVE
             };
-        let mut force_monitor_scan = false;
+        let tick_interval = match refresh_coalescer.next_deadline() {
+            Some(due) => due.saturating_duration_since(now_before_wait).min(base_tick),
+            None => base_tick,
+        };
+        let mut got_refresh_cmd = false;
         match cmd_rx.recv_timeout(tick_interval) {
             Ok(ProbeCommand::Shutdown) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 break;
             }
             Ok(ProbeCommand::Refresh) => {
-                force_monitor_scan = true;
+                got_refresh_cmd = true;
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
         }
         if stop.load(Ordering::SeqCst) {
             break;
         }
+        // Drain any additional queued commands without blocking.
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                ProbeCommand::Shutdown => return,
+                ProbeCommand::Refresh => got_refresh_cmd = true,
+            }
+        }
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
 
         let now = Instant::now();
-        if force_monitor_scan || now.duration_since(last_monitor_scan) >= MONITOR_REFRESH_INTERVAL {
+        if got_refresh_cmd {
+            refresh_coalescer.record(now);
+        }
+        let coalesced_refresh_ready = refresh_coalescer.take_if_due(now);
+        if got_refresh_cmd && !coalesced_refresh_ready {
+            // Let rapid WM_DISPLAYCHANGE / WM_SETTINGCHANGE bursts settle before scanning.
+            continue;
+        }
+
+        if coalesced_refresh_ready
+            || now.duration_since(last_monitor_scan) >= MONITOR_REFRESH_INTERVAL
+        {
             last_monitor_scan = now;
-            taskbar_autohide = is_taskbar_autohide();
             let scanned = enumerate_monitors();
             if scanned != monitors {
                 monitors = scanned;
@@ -224,7 +291,7 @@ fn probe_loop(
             }
         }
 
-        let scan = scan_monitor_coverage(&monitors, current_pid, taskbar_autohide);
+        let scan = scan_monitor_coverage(&monitors, current_pid);
         let mut any_stable_flipped = false;
         let mut covered_monitors: Vec<(String, FullscreenReason)> = Vec::new();
         let mut pending_transition: Option<bool> = None;
@@ -368,7 +435,6 @@ struct EnumWindowsCtx<'a> {
     monitors: &'a [MonitorInfo],
     current_pid: u32,
     fg_hwnd: HWND,
-    taskbar_autohide: bool,
     class_buf: [u16; 256],
     per_monitor: Vec<Option<CoveringWindowEntry>>,
     ignored_overlay: Option<CaptureOverlayInfo>,
@@ -428,11 +494,7 @@ fn monitor_index_for_hwnd(hwnd: HWND, monitors: &[MonitorInfo]) -> Option<usize>
     None
 }
 
-fn scan_monitor_coverage(
-    monitors: &[MonitorInfo],
-    current_pid: u32,
-    taskbar_autohide: bool,
-) -> WindowCoverageScan {
+fn scan_monitor_coverage(monitors: &[MonitorInfo], current_pid: u32) -> WindowCoverageScan {
     // SAFETY: read-only foreground window query used solely for tie-breaking & debug overlay tracking.
     let fg_hwnd = unsafe { GetForegroundWindow() };
     let foreground_monitor = if !fg_hwnd.0.is_null() {
@@ -448,7 +510,6 @@ fn scan_monitor_coverage(
         monitors,
         current_pid,
         fg_hwnd,
-        taskbar_autohide,
         class_buf: [0u16; 256],
         per_monitor,
         ignored_overlay: None,
@@ -533,8 +594,10 @@ fn scan_monitor_coverage(
         let Some(frame) = extended_frame_bounds(hwnd) else {
             return BOOL(1);
         };
-        let Some(reason) =
-            window_covers_monitor(&frame, monitor, is_maximized, ctx.taskbar_autohide)
+        // SAFETY: read-only style query on a valid `HWND`.
+        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+        let is_borderless = (style & WS_CAPTION.0) != WS_CAPTION.0;
+        let Some(reason) = window_covers_monitor(&frame, monitor, is_maximized, is_borderless)
         else {
             return BOOL(1);
         };
@@ -623,16 +686,6 @@ fn extended_frame_bounds(hwnd: HWND) -> Option<PixelRect> {
     Some(PixelRect::new(rect.left, rect.top, rect.right, rect.bottom))
 }
 
-fn is_taskbar_autohide() -> bool {
-    let mut data = APPBARDATA {
-        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `cbSize` is initialized as required by `SHAppBarMessage`.
-    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) } as u32;
-    (state & ABS_AUTOHIDE) != 0
-}
-
 fn process_basename(pid: u32) -> String {
     if pid == 0 {
         return String::new();
@@ -652,13 +705,100 @@ fn process_basename(pid: u32) -> String {
     full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string()
 }
 
-struct TargetMetadata {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawTargetInfo {
     friendly_name: String,
+    device_path: String,
     kind: MonitorKind,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TargetMetadata {
+    friendly_name: String,
+    device_path: String,
+    kind: MonitorKind,
+}
+
+fn desktop_dpi_scale_pct(dpi_x: u32) -> u32 {
+    dpi_x.max(96).saturating_mul(100).saturating_add(48) / 96
+}
+
+fn aggregate_target_metadata(gdi_name: &str, mut targets: Vec<RawTargetInfo>) -> TargetMetadata {
+    // Sort deterministically: internal/laptop panel first, then non-empty device_path,
+    // then lexicographically by device_path and friendly_name.
+    targets.sort_by(|a, b| {
+        (a.kind != MonitorKind::Laptop)
+            .cmp(&(b.kind != MonitorKind::Laptop))
+            .then_with(|| a.device_path.is_empty().cmp(&b.device_path.is_empty()))
+            .then_with(|| {
+                a.device_path
+                    .to_ascii_lowercase()
+                    .cmp(&b.device_path.to_ascii_lowercase())
+            })
+            .then_with(|| {
+                a.friendly_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.friendly_name.to_ascii_lowercase())
+            })
+    });
+
+    // Deduplicate identical active paths (same non-empty device_path).
+    let mut deduped: Vec<RawTargetInfo> = Vec::with_capacity(targets.len());
+    for target in targets {
+        if !target.device_path.is_empty()
+            && deduped
+                .iter()
+                .any(|existing| existing.device_path.eq_ignore_ascii_case(&target.device_path))
+        {
+            continue;
+        }
+        deduped.push(target);
+    }
+
+    let kind = if deduped.iter().any(|t| t.kind == MonitorKind::Laptop) {
+        MonitorKind::Laptop
+    } else {
+        MonitorKind::External
+    };
+
+    let device_path = deduped
+        .iter()
+        .find(|t| !t.device_path.is_empty())
+        .map(|t| t.device_path.clone())
+        .unwrap_or_default();
+
+    let mut labels: Vec<String> = Vec::new();
+    for target in &deduped {
+        let trimmed = target.friendly_name.trim();
+        let label = if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else if target.kind == MonitorKind::Laptop {
+            "Built-in Display".to_string()
+        } else {
+            continue;
+        };
+        if !labels.iter().any(|existing| existing.eq_ignore_ascii_case(&label)) {
+            labels.push(label);
+        }
+    }
+
+    let friendly_name = if !labels.is_empty() {
+        labels.join(" + ")
+    } else if kind == MonitorKind::Laptop {
+        "Built-in Display".to_string()
+    } else {
+        gdi_name.to_string()
+    };
+
+    TargetMetadata {
+        friendly_name,
+        device_path,
+        kind,
+    }
+}
+
 fn query_display_config_metadata() -> HashMap<String, TargetMetadata> {
-    let mut map = HashMap::new();
+    let mut grouped: HashMap<String, Vec<RawTargetInfo>> = HashMap::new();
 
     let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
     let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = Vec::new();
@@ -672,7 +812,7 @@ fn query_display_config_metadata() -> HashMap<String, TargetMetadata> {
             GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
         };
         if err != WIN32_ERROR(0) {
-            return map;
+            return HashMap::new();
         }
         paths.resize(path_count as usize, DISPLAYCONFIG_PATH_INFO::default());
         modes.resize(mode_count as usize, DISPLAYCONFIG_MODE_INFO::default());
@@ -694,11 +834,11 @@ fn query_display_config_metadata() -> HashMap<String, TargetMetadata> {
             break;
         }
         if err != ERROR_INSUFFICIENT_BUFFER {
-            return map;
+            return HashMap::new();
         }
     }
     if !query_ok {
-        return map;
+        return HashMap::new();
     }
 
     for path in &paths {
@@ -747,21 +887,33 @@ fn query_display_config_metadata() -> HashMap<String, TargetMetadata> {
         } else {
             MonitorKind::External
         };
-        let friendly_name = if target_ok {
-            let name = utf16_nul_to_string(&target_name.monitorFriendlyDeviceName);
-            if name.is_empty() {
-                gdi_name.clone()
-            } else {
-                name
-            }
+        let (friendly_name, device_path) = if target_ok {
+            (
+                utf16_nul_to_string(&target_name.monitorFriendlyDeviceName)
+                    .trim()
+                    .to_string(),
+                utf16_nul_to_string(&target_name.monitorDevicePath)
+                    .trim()
+                    .to_string(),
+            )
         } else {
-            gdi_name.clone()
+            (String::new(), String::new())
         };
 
-        map.insert(gdi_name, TargetMetadata { friendly_name, kind });
+        grouped.entry(gdi_name).or_default().push(RawTargetInfo {
+            friendly_name,
+            device_path,
+            kind,
+        });
     }
 
-    map
+    grouped
+        .into_iter()
+        .map(|(gdi_name, targets)| {
+            let meta = aggregate_target_metadata(&gdi_name, targets);
+            (gdi_name, meta)
+        })
+        .collect()
 }
 
 fn enumerate_monitors() -> Vec<MonitorInfo> {
@@ -806,22 +958,20 @@ fn enumerate_monitors() -> Vec<MonitorInfo> {
         let mut dpi_y = 96u32;
         // SAFETY: querying effective DPI for valid `HMONITOR`.
         let _ = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+        let scale_factor_pct = desktop_dpi_scale_pct(dpi_x);
 
-        // SAFETY: querying shell scale factor enum for valid `HMONITOR`.
-        let scale_factor_pct = unsafe { GetScaleFactorForMonitor(hmon) }
-            .ok()
-            .map(|s| s.0)
-            .filter(|&v| v > 0)
-            .map(|v| v as u32)
-            .unwrap_or_else(|| (dpi_x.saturating_mul(100)) / 96);
-
-        let (friendly_name, kind) = match metadata.get(&device_name) {
-            Some(meta) => (meta.friendly_name.clone(), meta.kind),
-            None => (device_name.clone(), MonitorKind::External),
+        let (friendly_name, device_path, kind) = match metadata.get(&device_name) {
+            Some(meta) => (
+                meta.friendly_name.clone(),
+                meta.device_path.clone(),
+                meta.kind,
+            ),
+            None => (device_name.clone(), String::new(), MonitorKind::External),
         };
 
         monitors.push(MonitorInfo {
             device_name,
+            device_path,
             friendly_name,
             kind,
             is_primary,
@@ -835,4 +985,92 @@ fn enumerate_monitors() -> Vec<MonitorInfo> {
 
     monitors.sort_by(|a, b| b.is_primary.cmp(&a.is_primary).then_with(|| a.device_name.cmp(&b.device_name)));
     monitors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_dpi_scale_pct_matches_standard_steps_without_uwp_plateaus() {
+        assert_eq!(desktop_dpi_scale_pct(0), 100);
+        assert_eq!(desktop_dpi_scale_pct(96), 100);
+        assert_eq!(desktop_dpi_scale_pct(120), 125);
+        assert_eq!(desktop_dpi_scale_pct(144), 150);
+        assert_eq!(desktop_dpi_scale_pct(168), 175);
+        assert_eq!(desktop_dpi_scale_pct(192), 200);
+        assert_eq!(desktop_dpi_scale_pct(216), 225);
+        assert_eq!(desktop_dpi_scale_pct(240), 250);
+    }
+
+    #[test]
+    fn aggregate_target_metadata_combines_cloned_displays_deterministically() {
+        let laptop = RawTargetInfo {
+            friendly_name: String::new(),
+            device_path: r"\\?\DISPLAY#BOE0A1F#4&1&0&UID1#{e6f07b5f}".to_string(),
+            kind: MonitorKind::Laptop,
+        };
+        let ext = RawTargetInfo {
+            friendly_name: "GS24F14".to_string(),
+            device_path: r"\\?\DISPLAY#GIG2414#4&1&0&UID2#{e6f07b5f}".to_string(),
+            kind: MonitorKind::External,
+        };
+
+        // Regardless of QueryDisplayConfig path order, output is identical.
+        let m1 = aggregate_target_metadata(r"\\.\DISPLAY1", vec![laptop.clone(), ext.clone()]);
+        let m2 = aggregate_target_metadata(r"\\.\DISPLAY1", vec![ext, laptop]);
+        assert_eq!(m1, m2);
+        assert_eq!(m1.kind, MonitorKind::Laptop);
+        assert_eq!(m1.friendly_name, "Built-in Display + GS24F14");
+        assert_eq!(m1.device_path, r"\\?\DISPLAY#BOE0A1F#4&1&0&UID1#{e6f07b5f}");
+
+        // Empty laptop friendly name alone falls back to "Built-in Display".
+        let solo_laptop = aggregate_target_metadata(
+            r"\\.\DISPLAY1",
+            vec![RawTargetInfo {
+                friendly_name: "  ".to_string(),
+                device_path: r"\\?\DISPLAY#LGD06A1#0".to_string(),
+                kind: MonitorKind::Laptop,
+            }],
+        );
+        assert_eq!(solo_laptop.friendly_name, "Built-in Display");
+        assert_eq!(solo_laptop.kind, MonitorKind::Laptop);
+
+        // Empty external friendly name alone falls back to GDI name.
+        let virtual_ext = aggregate_target_metadata(
+            r"\\.\DISPLAY3",
+            vec![RawTargetInfo {
+                friendly_name: String::new(),
+                device_path: String::new(),
+                kind: MonitorKind::External,
+            }],
+        );
+        assert_eq!(virtual_ext.friendly_name, r"\\.\DISPLAY3");
+        assert_eq!(virtual_ext.device_path, "");
+        assert_eq!(virtual_ext.kind, MonitorKind::External);
+    }
+
+    #[test]
+    fn refresh_coalescer_debounces_bursts_and_respects_max_cap() {
+        let mut c = RefreshCoalescer::new(Duration::from_millis(250), Duration::from_millis(750));
+        let t0 = Instant::now();
+        assert_eq!(c.next_deadline(), None);
+        assert!(!c.take_if_due(t0));
+
+        // Burst of 3 events at t=0, t=50, t=120 -> coalesces into single trigger at t=370.
+        c.record(t0);
+        c.record(t0 + Duration::from_millis(50));
+        c.record(t0 + Duration::from_millis(120));
+        assert!(!c.take_if_due(t0 + Duration::from_millis(300)));
+        assert!(!c.take_if_due(t0 + Duration::from_millis(369)));
+        assert!(c.take_if_due(t0 + Duration::from_millis(370)));
+        assert_eq!(c.next_deadline(), None);
+
+        // Continuous events still fire by the 750 ms max cap.
+        let t1 = t0 + Duration::from_secs(2);
+        for step in 0..8 {
+            c.record(t1 + Duration::from_millis(step * 100));
+        }
+        assert!(c.take_if_due(t1 + Duration::from_millis(750)));
+    }
 }

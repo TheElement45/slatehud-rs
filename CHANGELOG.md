@@ -4,6 +4,30 @@ All notable changes to **SlateHUD (`slatehud-rs`)** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-28
+
+### Added
+- **Multi-Monitor & Display Overhaul (`slate-core`, `slate-win32`, `slate-app`):**
+  - **Sticky monitor identity & `Specific` placement:** Captured stable `DISPLAYCONFIG` `monitorDevicePath` (`MonitorInfo::device_path`) with case-insensitive `find_monitor_by_id` matching and legacy `\\.\DISPLAYx` fallback; added `LayoutPlacement::Specific` (`"specific"`) and `Config::layout_target_id` so pinned displays fall back cleanly to the primary monitor when disconnected and auto-return on reconnect.
+  - **Detected-monitors picker & multi-monitor context menu:** Added a live detected-monitors picker with an offline target notice in **Settings → Layout & Display**, plus per-monitor `Display: <name>` entries in card right-click menus when 2 or more monitors are connected.
+  - **Event-driven hot-plug, z-order repin & headless hide/restore:** Forwarded `WM_DISPLAYCHANGE` and `WM_SETTINGCHANGE` (`SPI_SETWORKAREA`) from `SystemTray` (`TrayEvent::DisplayTopologyChanged`) into `DisplayProbe`'s 250 ms coalesced refresh window (15 s background fallback), triggered `WorkerW`/`Progman` z-order repin (`repin_all_widgets`) and live Settings sync on `MonitorsChanged`, and cleanly hid/restored all cards on headless 0-monitor transitions (`headless_hidden`).
+  - **Portrait & narrow monitor reflow:** Updated `plan_layout` to wrap top telemetry into 2 rows against `WRAP_TWO_ROW_W` on portrait/narrow monitors (`1080×1920`) before scaling down, with a non-overlapping single-column stacked fallback (`plan_narrow_stacked_layout`) below the 2-column minimum width (`< 498` logical px).
+
+### Changed
+- **Display metadata & Settings centering (`slate-win32`, `slate-app`):** Aggregated cloned/duplicated `QueryDisplayConfig` display paths per GDI monitor deterministically with a `"Built-in Display"` fallback for internal panels, computed exact desktop DPI percentages (`((dpi_x * 100) + 48) / 96` via `desktop_dpi_scale_pct`), and centered the on-demand Settings window on the HUD's active monitor work area via `center_window_on_work_area`.
+- **Performance & Channel Cleanup (`slate-core`, `slate-win32`, `slate-app`):**
+  - Boxed `ShellEvent::ConfigReloaded`, `ShellEvent::Display`, and `WorkerCommand::UpdateConfig` to shrink hot-path channel payload copies.
+  - Converted icon BGRA/RGBA and alpha-mask loops in `crates/slate-win32/src/icons.rs` to fixed-width `as_chunks::<4>()` / `as_chunks_mut::<4>()`.
+  - Switched app catalog sorting in `build_app_entries` and `merge_extra_app_entries` to `sort_by_cached_key`.
+  - Removed dead display and layout helpers (`frame_covers_monitor`, `match_monitor_areas`, and the unused 5 s `SHAppBarMessage` taskbar auto-hide poll).
+- **Game Hub Updates (`slate-core`, `slate-win32`):**
+  - Added `"grand theft auto"` and `"gta"` Action keywords to `categorize_game_by_title` (respecting word boundaries).
+  - Replaced hardcoded `GameCategory::Other` fallbacks with `categorize_game_by_title` across all Game Hub scanners (Steam, Epic v1/v2, Riot, GOG, Ubisoft, Battle.net, Xbox, standalone folders, desktop shortcuts, and blank-category overrides in `scan_games`) while preserving explicit `OTHER` overrides.
+
+### Fixed
+- **Borderless `WS_MAXIMIZE` fullscreen detection (`slate-core`, `slate-win32`):** Inspected `GWL_STYLE` (`WS_CAPTION`) and `monitor.work_area` in `window_covers_monitor` so borderless `WS_MAXIMIZE` games covering all 4 edges classify as `CoversMonitor` while normal maximized captioned windows stay `MaximizedAutoHideTaskbar`.
+- **Stat-card bar tween decoupling (`slate-app`):** Gated `System`, `Disks`, `Network`, and `Battery` smooth bar animations strictly on `!hud_covered_by_fullscreen` instead of `visualizer_hidden`, keeping stat-card bar tweens active when `Move on maximized` hides only the visualizer.
+
 ## [1.3.2] - 2026-12-26
 
 ### Fixed
