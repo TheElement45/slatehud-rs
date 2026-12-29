@@ -21,23 +21,23 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
     EnumWindows, FindWindowExW, FindWindowW, GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE,
-    GetCursorPos, GetWindow, GetWindowLongPtrW, GetWindowRect, HC_ACTION, HHOOK, HWND_BOTTOM,
-    HWND_TOP, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, KillTimer, MA_ACTIVATE,
-    MA_NOACTIVATE, MSLLHOOKSTRUCT, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_SIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WA_INACTIVE, WH_MOUSE_LL, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WINDOWPOS,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_RBUTTONDOWN, WM_SYSCOMMAND, WM_TIMER,
-    WM_WINDOWPOSCHANGING, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    GetClientRect, GetCursorPos, GetWindow, GetWindowLongPtrW, GetWindowRect, HC_ACTION, HHOOK,
+    HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+    MA_ACTIVATE, MA_NOACTIVATE, MSLLHOOKSTRUCT, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_SIZE,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WA_INACTIVE, WH_MOUSE_LL,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_ACTIVATE, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_RBUTTONDOWN, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING, WS_BORDER, WS_CAPTION,
+    WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZE,
+    WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, w};
 
@@ -934,6 +934,74 @@ pub fn monitor_scale_at_point(x: i32, y: i32) -> f32 {
     }
 }
 
+/// Scales logical client dimensions `(logical_w, logical_h)` to physical pixels at `dpi_x`.
+fn scale_logical_client_size(logical_w: f32, logical_h: f32, dpi_x: u32) -> (i32, i32) {
+    let dpi = if dpi_x > 0 { dpi_x } else { 96 };
+    let dpi_scale = dpi as f32 / 96.0;
+    (
+        (logical_w * dpi_scale).round().max(1.0) as i32,
+        (logical_h * dpi_scale).round().max(1.0) as i32,
+    )
+}
+
+/// Computes outer physical window dimensions `(outer_w, outer_h)` for a client rect
+/// using the window's actual Win32 style/ex-style at `dpi` (stripping transient
+/// `WS_MINIMIZE` / `WS_MAXIMIZE` bits so normal windowed frame metrics are used).
+fn compute_outer_size_for_style_dpi(
+    client_w: i32,
+    client_h: i32,
+    style: WINDOW_STYLE,
+    ex_style: WINDOW_EX_STYLE,
+    dpi: u32,
+) -> (i32, i32) {
+    let cw = client_w.max(1);
+    let ch = client_h.max(1);
+    let normal_style = WINDOW_STYLE(style.0 & !(WS_MINIMIZE.0 | WS_MAXIMIZE.0));
+    let mut frame = RECT {
+        left: 0,
+        top: 0,
+        right: cw,
+        bottom: ch,
+    };
+    // SAFETY: `frame` is a valid stack `RECT` initialized to the desired physical client size.
+    if unsafe { AdjustWindowRectExForDpi(&mut frame, normal_style, false, ex_style, dpi.max(96)) }
+        .is_ok()
+    {
+        (
+            (frame.right - frame.left).max(1),
+            (frame.bottom - frame.top).max(1),
+        )
+    } else {
+        (cw, ch)
+    }
+}
+
+/// Measures the live non-client frame delta `(outer - client)` when `hwnd` is already at
+/// `expected_dpi` and not minimized, accurately reflecting both standard Win32 chrome and
+/// custom `WM_NCCALCSIZE` (borderless/custom-titlebar) windows.
+fn measure_live_non_client_delta(hwnd: HWND, expected_dpi: u32) -> Option<(i32, i32)> {
+    // SAFETY: read-only DPI, state, and geometry queries on a validated HWND.
+    unsafe {
+        if IsIconic(hwnd).as_bool() || GetDpiForWindow(hwnd) != expected_dpi {
+            return None;
+        }
+        let mut wr = RECT::default();
+        let mut cr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() || GetClientRect(hwnd, &mut cr).is_err() {
+            return None;
+        }
+        let win_w = wr.right - wr.left;
+        let win_h = wr.bottom - wr.top;
+        let cli_w = cr.right - cr.left;
+        let cli_h = cr.bottom - cr.top;
+        if cli_w > 0 && cli_h > 0 && win_w >= cli_w && win_h >= cli_h {
+            Some((win_w - cli_w, win_h - cli_h))
+        } else {
+            None
+        }
+    }
+}
+
 /// Computes a centered physical pixel rect for a window of outer size `(outer_w, outer_h)`
 /// clamped cleanly inside `work_area`.
 pub fn compute_centered_window_rect(
@@ -953,8 +1021,8 @@ pub fn compute_centered_window_rect(
 }
 
 /// Centers a top-level framed window (`WindowKind::Normal`) on `work_area` at `target_dpi_x`,
-/// clamping to `work_area`, re-applying once if a cross-monitor `WM_DPICHANGED` alters the
-/// rect, and showing the window cleanly without flashing on the primary monitor.
+/// clamping to `work_area`, re-applying once if a cross-monitor `WM_DPICHANGED` or live
+/// non-client frame delta alters the rect, and ensuring the window is shown in place.
 pub fn center_window_on_work_area(
     hwnd_raw: isize,
     work_area: PixelRect,
@@ -962,8 +1030,6 @@ pub fn center_window_on_work_area(
     logical_h: f32,
     target_dpi_x: u32,
 ) {
-    use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
-
     let hwnd = HWND(hwnd_raw as *mut c_void);
     // SAFETY: validate owned top-level HWND before querying styles or mutating bounds.
     if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
@@ -974,59 +1040,29 @@ pub fn center_window_on_work_area(
     }
 
     let dpi = if target_dpi_x > 0 { target_dpi_x } else { 96 };
-    let dpi_scale = dpi as f32 / 96.0;
-    let client_w = (logical_w * dpi_scale).round().max(1.0) as i32;
-    let client_h = (logical_h * dpi_scale).round().max(1.0) as i32;
+    let (client_w, client_h) = scale_logical_client_size(logical_w, logical_h, dpi);
 
     // SAFETY: read-only style queries on validated HWND.
     let style = WINDOW_STYLE(unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32);
     let ex_style = WINDOW_EX_STYLE(unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32);
-    let mut frame = RECT {
-        left: 0,
-        top: 0,
-        right: client_w,
-        bottom: client_h,
-    };
-    // SAFETY: `frame` is a valid stack `RECT` initialized to the desired physical client size.
-    let (outer_w, outer_h) = if unsafe {
-        AdjustWindowRectExForDpi(&mut frame, style, false, ex_style, dpi)
-    }
-    .is_ok()
-    {
-        (
-            (frame.right - frame.left).max(1),
-            (frame.bottom - frame.top).max(1),
-        )
+    let (outer_w, outer_h) = if let Some((nc_w, nc_h)) = measure_live_non_client_delta(hwnd, dpi) {
+        (client_w + nc_w, client_h + nc_h)
     } else {
-        (client_w, client_h)
+        compute_outer_size_for_style_dpi(client_w, client_h, style, ex_style, dpi)
     };
 
     let target = compute_centered_window_rect(work_area, outer_w, outer_h);
     let w = target.width().max(1);
     let h = target.height().max(1);
 
-    // Move while hidden so any cross-DPI WM_DPICHANGED adjustment happens offscreen.
-    // SAFETY: valid top-level HWND owned by this UI thread.
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            target.left,
-            target.top,
-            w,
-            h,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-
-    // Re-apply once at destination DPI if WM_DPICHANGED altered position or size.
+    // Move/size into place (only if current bounds differ).
     let mut cur = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut cur) }.is_ok()
-        && (cur.left != target.left
-            || cur.top != target.top
-            || cur.right - cur.left != w
-            || cur.bottom - cur.top != h)
-    {
+    let needs_initial_move = unsafe { GetWindowRect(hwnd, &mut cur) }.is_err()
+        || cur.left != target.left
+        || cur.top != target.top
+        || cur.right - cur.left != w
+        || cur.bottom - cur.top != h;
+    if needs_initial_move {
         // SAFETY: valid top-level HWND owned by this UI thread.
         unsafe {
             let _ = SetWindowPos(
@@ -1041,18 +1077,51 @@ pub fn center_window_on_work_area(
         }
     }
 
-    // Show centered window in place.
+    // Re-check at the destination DPI: handles cross-monitor WM_DPICHANGED suggested-rect
+    // adjustments and refines outer dimensions with the real measured non-client frame delta.
+    let (final_outer_w, final_outer_h) =
+        if let Some((nc_w, nc_h)) = measure_live_non_client_delta(hwnd, dpi) {
+            (client_w + nc_w, client_h + nc_h)
+        } else {
+            (outer_w, outer_h)
+        };
+    let final_target = compute_centered_window_rect(work_area, final_outer_w, final_outer_h);
+    let fw = final_target.width().max(1);
+    let fh = final_target.height().max(1);
+    if unsafe { GetWindowRect(hwnd, &mut cur) }.is_ok()
+        && (cur.left != final_target.left
+            || cur.top != final_target.top
+            || cur.right - cur.left != fw
+            || cur.bottom - cur.top != fh)
+    {
+        // SAFETY: valid top-level HWND owned by this UI thread.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                final_target.left,
+                final_target.top,
+                fw,
+                fh,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    // Ensure the centered window is visible if called on a hidden HWND.
     // SAFETY: valid top-level HWND owned by this UI thread.
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
-        );
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
+            );
+        }
     }
 }
 
@@ -1287,20 +1356,131 @@ mod tests {
     use super::*;
 
     #[test]
-    fn centered_window_rect_handles_positive_negative_and_undersized_work_areas() {
+    fn centered_window_rect_handles_standard_1080p_positive_negative_and_undersized() {
+        // Standard 1080p primary monitor with bottom 40px taskbar (1920x1040 work area).
+        let primary_1080p = PixelRect::new(0, 0, 1920, 1040);
+        let p = compute_centered_window_rect(primary_1080p, 796, 599);
+        assert_eq!(p, PixelRect::new(562, 220, 1358, 819));
+        assert!(p.left > 0 && p.top > 0);
+        assert!((p.left - primary_1080p.left - (primary_1080p.right - p.right)).abs() <= 1);
+        assert!((p.top - primary_1080p.top - (primary_1080p.bottom - p.bottom)).abs() <= 1);
+
+        // 1080p primary monitor with left or top taskbar (non-zero work_area origin).
+        let left_taskbar = PixelRect::new(80, 0, 1920, 1080);
+        let lt = compute_centered_window_rect(left_taskbar, 780, 560);
+        assert_eq!(lt, PixelRect::new(610, 260, 1390, 820));
+        let top_taskbar = PixelRect::new(0, 48, 1920, 1080);
+        let tt = compute_centered_window_rect(top_taskbar, 780, 560);
+        assert_eq!(tt, PixelRect::new(570, 284, 1350, 844));
+
         // Standard secondary monitor right of primary (2560x1400 work area).
         let right_mon = PixelRect::new(1920, 0, 4480, 1400);
         let r = compute_centered_window_rect(right_mon, 1000, 700);
         assert_eq!(r, PixelRect::new(2700, 350, 3700, 1050));
 
-        // Secondary monitor left of primary (negative coordinates).
+        // Secondary monitor left of primary (negative X coordinates).
         let left_mon = PixelRect::new(-1920, 0, 0, 1040);
         let l = compute_centered_window_rect(left_mon, 780, 560);
         assert_eq!(l, PixelRect::new(-1350, 240, -570, 800));
 
-        // Undersized work area clamps cleanly without overflowing bounds.
-        let small = PixelRect::new(100, 50, 700, 450); // 600x400
-        let c = compute_centered_window_rect(small, 1170, 840);
-        assert_eq!(c, small);
+        // Secondary monitor above primary (negative Y coordinates).
+        let above_mon = PixelRect::new(0, -1440, 2560, -40);
+        let a = compute_centered_window_rect(above_mon, 980, 700);
+        assert_eq!(a, PixelRect::new(790, -1090, 1770, -390));
+
+        // Secondary monitor left & above primary (negative X and Y).
+        let neg_both = PixelRect::new(-3840, -2160, 0, -60);
+        let nb = compute_centered_window_rect(neg_both, 1190, 896);
+        assert_eq!(nb, PixelRect::new(-2515, -1558, -1325, -662));
+
+        // Undersized work areas (positive and negative) clamp cleanly without overflowing bounds.
+        let small_pos = PixelRect::new(100, 50, 700, 450); // 600x400
+        assert_eq!(compute_centered_window_rect(small_pos, 1170, 840), small_pos);
+
+        let small_neg = PixelRect::new(-800, -500, -200, -100); // 600x400
+        assert_eq!(compute_centered_window_rect(small_neg, 1170, 840), small_neg);
+    }
+
+    #[test]
+    fn mixed_dpi_scaling_frame_adjustment_and_centering() {
+        // Logical 780x560 Settings window across 100% (96), 125% (120), 150% (144), and invalid 0 DPI.
+        assert_eq!(scale_logical_client_size(780.0, 560.0, 0), (780, 560));
+        assert_eq!(scale_logical_client_size(780.0, 560.0, 96), (780, 560));
+        assert_eq!(scale_logical_client_size(780.0, 560.0, 120), (975, 700));
+        assert_eq!(scale_logical_client_size(780.0, 560.0, 144), (1170, 840));
+
+        let normal_style =
+            WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+        let normal_ex = WS_EX_APPWINDOW;
+
+        let (c96_w, c96_h) = scale_logical_client_size(780.0, 560.0, 96);
+        let (o96_w, o96_h) =
+            compute_outer_size_for_style_dpi(c96_w, c96_h, normal_style, normal_ex, 96);
+        let (c120_w, c120_h) = scale_logical_client_size(780.0, 560.0, 120);
+        let (o120_w, o120_h) =
+            compute_outer_size_for_style_dpi(c120_w, c120_h, normal_style, normal_ex, 120);
+        let (c144_w, c144_h) = scale_logical_client_size(780.0, 560.0, 144);
+        let (o144_w, o144_h) =
+            compute_outer_size_for_style_dpi(c144_w, c144_h, normal_style, normal_ex, 144);
+
+        // Framed outer size must include non-client chrome and grow strictly with DPI.
+        assert!(o96_w > c96_w && o96_h > c96_h);
+        assert!(o120_w > o96_w && o120_h > o96_h);
+        assert!(o144_w > o120_w && o144_h > o120_h);
+
+        // Transient WS_MAXIMIZE / WS_MINIMIZE bits must not skew normal frame metrics.
+        assert_eq!(
+            compute_outer_size_for_style_dpi(
+                c120_w,
+                c120_h,
+                normal_style | WS_MAXIMIZE | WS_MINIMIZE,
+                normal_ex,
+                120,
+            ),
+            (o120_w, o120_h)
+        );
+
+        // Borderless style adds zero frame overhead.
+        assert_eq!(
+            compute_outer_size_for_style_dpi(
+                c144_w,
+                c144_h,
+                WINDOW_STYLE(0),
+                WINDOW_EX_STYLE(0),
+                144,
+            ),
+            (c144_w, c144_h)
+        );
+
+        // Mixed-DPI centering on 1440p @ 125% (negative left) and 4K @ 150% (positive right).
+        let left_1440p_125 = PixelRect::new(-2560, 0, 0, 1390);
+        let rect_125 = compute_centered_window_rect(left_1440p_125, o120_w, o120_h);
+        assert_eq!(rect_125.width(), o120_w);
+        assert_eq!(rect_125.height(), o120_h);
+        assert!(rect_125.left > left_1440p_125.left && rect_125.right < left_1440p_125.right);
+        assert!(rect_125.top > left_1440p_125.top && rect_125.bottom < left_1440p_125.bottom);
+        assert!(
+            ((rect_125.left - left_1440p_125.left) - (left_1440p_125.right - rect_125.right)).abs()
+                <= 1
+        );
+        assert!(
+            ((rect_125.top - left_1440p_125.top) - (left_1440p_125.bottom - rect_125.bottom)).abs()
+                <= 1
+        );
+
+        let right_4k_150 = PixelRect::new(1920, 0, 5760, 2100);
+        let rect_150 = compute_centered_window_rect(right_4k_150, o144_w, o144_h);
+        assert_eq!(rect_150.width(), o144_w);
+        assert_eq!(rect_150.height(), o144_h);
+        assert!(rect_150.left > right_4k_150.left && rect_150.right < right_4k_150.right);
+        assert!(rect_150.top > right_4k_150.top && rect_150.bottom < right_4k_150.bottom);
+        assert!(
+            ((rect_150.left - right_4k_150.left) - (right_4k_150.right - rect_150.right)).abs()
+                <= 1
+        );
+        assert!(
+            ((rect_150.top - right_4k_150.top) - (right_4k_150.bottom - rect_150.bottom)).abs()
+                <= 1
+        );
     }
 }

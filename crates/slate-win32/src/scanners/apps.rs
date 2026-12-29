@@ -12,11 +12,13 @@ use slate_core::{
     APP_CATALOG_VERSION, AppCatalog, AppCategory, AppEntry, AppPrefEntry, AppsSourceMode,
     ImportLedger, app_icon_cache_hash, build_app_entries, default_cache_dir, default_data_dir,
     has_unsafe_shortcut_chars, is_allowed_app_target_ext, is_app_game_launcher_name,
-    is_app_noise_name, is_eligible_app_url_target, is_excluded_app_target_exe,
-    is_excluded_game_source, is_excluded_start_menu_subdir, is_excluded_start_menu_target_exe,
-    is_start_menu_noise_name, is_uwp_appsfolder_target, load_manual_apps, merge_extra_app_entries,
-    normalize_app_target_key, normalize_dir_key, ordered_app_favorites, parse_apps_preferences,
-    parse_shortcuts_csv, parse_url_shortcut_ini, save_app_catalog, write_bytes_atomic,
+    is_app_noise_name, is_apps_folder_target, is_eligible_app_url_target,
+    is_excluded_app_target_exe, is_excluded_game_source, is_excluded_start_menu_subdir,
+    is_excluded_start_menu_target_exe, is_noisy_store_app, is_packaged_store_aumid,
+    is_start_menu_noise_name, is_uwp_appsfolder_target, load_game_catalog, load_manual_apps,
+    merge_extra_app_entries, normalize_app_target_key, normalize_dir_key, ordered_app_favorites,
+    parse_apps_preferences, parse_shortcuts_csv, parse_url_shortcut_ini, save_app_catalog,
+    write_bytes_atomic,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{
@@ -25,24 +27,25 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::UI::Shell::{
-    CSIDL_DESKTOP, SHCNE_UPDATEDIR, SHCNF_IDLIST, SHCNF_PATHW, SHChangeNotify,
-    SHGetSpecialFolderLocation,
+    BHID_EnumItems, CSIDL_DESKTOP, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItem2,
+    KF_FLAG_DEFAULT, SHCNE_UPDATEDIR, SHCNF_IDLIST, SHCNF_PATHW, SHChangeNotify,
+    SHGetKnownFolderItem, SHGetSpecialFolderLocation, SIGDN_NORMALDISPLAY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, PostMessageW, WM_COMMAND,
 };
-use windows::core::{BOOL, HSTRING, PCWSTR, w};
+use windows::core::{BOOL, HSTRING, Interface as _, PCWSTR, w};
 
 use crate::icons::{
     ICON_CACHE_GC_MAX_AGE_SECS, OwnedPidl, ensure_fallback_icon, extract_icon_png_atomic,
     gc_icon_cache,
 };
 use crate::scanners::{
-    LnkShortcutInfo, default_common_start_menu_programs_dir, default_desktop_dir,
-    default_public_desktop_dir, default_user_start_menu_programs_dir, delete_reg_value,
-    file_mtime_dotnet_ticks, read_lnk_shortcut, read_reg_dword, write_reg_dword,
+    LnkShortcutInfo, PKEY_APP_USER_MODEL_ID, default_common_start_menu_programs_dir,
+    default_desktop_dir, default_public_desktop_dir, default_user_start_menu_programs_dir,
+    delete_reg_value, file_mtime_dotnet_ticks, read_lnk_shortcut, read_reg_dword, write_reg_dword,
 };
-use crate::window_class_name;
+use crate::{ComInitGuard, OwnedCoTaskMem, pwstr_to_string, window_class_name};
 
 const HIDE_DESKTOP_ICONS_ROOT: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons";
@@ -53,11 +56,13 @@ const DESKTOP_TIDY_GUIDS: &[&str] = &[
 ];
 const IDM_REFRESH: usize = 0x7103;
 const START_MENU_MAX_DEPTH: usize = 4;
+const APPS_FOLDER_ENUM_CAP: usize = 1024;
 
 /// Configuration for `scan_apps`.
 #[derive(Debug, Clone)]
 pub struct AppScanOptions {
     pub source_mode: AppsSourceMode,
+    pub include_store: bool,
     pub auto_import: bool,
     pub desktop_tidy: bool,
     pub games_folder: PathBuf,
@@ -87,6 +92,7 @@ impl Default for AppScanOptions {
         let apps_folder = user_desktop.as_ref().map(|d| d.join("Apps"));
         Self {
             source_mode: AppsSourceMode::Auto,
+            include_store: true,
             auto_import: false,
             desktop_tidy: false,
             games_folder: PathBuf::from(r"C:\Games"),
@@ -250,16 +256,45 @@ pub fn scan_apps(opts: &AppScanOptions) -> Result<AppScanReport> {
         Vec::new()
     };
 
-    let start_menu_links = if scan_start_menu {
-        scan_start_menu_shortcuts(
+    let discovered_links = if scan_start_menu {
+        let mut seen_stems: HashSet<String> = apps
+            .iter()
+            .map(|a| a.name.to_ascii_lowercase())
+            .collect();
+        let mut seen_targets: HashSet<String> = HashSet::new();
+        for app in &apps {
+            if let Some(tk) = shortcut_target_dedup_key(&app.path) {
+                seen_targets.insert(tk);
+            }
+        }
+
+        let mut links = scan_start_menu_shortcuts(
             opts,
             user_start_menu.as_deref(),
             common_start_menu.as_deref(),
             user_desktop.as_deref(),
             public_desktop.as_deref(),
-            &apps,
+            &mut seen_stems,
+            &mut seen_targets,
             &mut warnings,
-        )
+        );
+
+        if opts.include_store {
+            // Skip known Xbox/MS Store games already present in the cached Game Hub catalog
+            // without running any cross-scanner crawling or blocking I/O.
+            if let Ok(Some(games_cat)) = load_game_catalog(&opts.data_dir.join("games-catalog.json"))
+            {
+                for g in &games_cat.games {
+                    if is_apps_folder_target(&g.path) {
+                        seen_targets.insert(g.path.trim().to_ascii_lowercase());
+                    }
+                }
+            }
+            let store_links =
+                scan_apps_folder_com(&mut seen_stems, &mut seen_targets, &mut warnings);
+            links.extend(store_links);
+        }
+        links
     } else {
         Vec::new()
     };
@@ -276,8 +311,8 @@ pub fn scan_apps(opts: &AppScanOptions) -> Result<AppScanReport> {
         }
     };
 
-    if !start_menu_links.is_empty() || !manual_entries.is_empty() {
-        merge_extra_app_entries(&mut apps, &start_menu_links, &manual_entries, &prefs);
+    if !discovered_links.is_empty() || !manual_entries.is_empty() {
+        merge_extra_app_entries(&mut apps, &discovered_links, &manual_entries, &prefs);
     }
 
     let effective_shortcut_folder = if !scan_apps_folder && scan_start_menu {
@@ -485,6 +520,10 @@ fn has_shortcut_files(dir: &Path) -> bool {
 }
 
 fn shortcut_target_dedup_key(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    if is_apps_folder_target(&raw) {
+        return Some(raw.trim().to_ascii_lowercase());
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -511,6 +550,9 @@ fn shortcut_target_dedup_key(path: &Path) -> Option<String> {
             }
             return None;
         }
+        if is_apps_folder_target(target) {
+            return Some(target.trim().to_ascii_lowercase());
+        }
         if is_explorer_exe(target)
             && let Some(uri) = extract_uwp_appsfolder_arg(&info.arguments)
         {
@@ -527,6 +569,117 @@ fn shortcut_target_dedup_key(path: &Path) -> Option<String> {
     } else {
         None
     }
+}
+
+fn is_obvious_store_game_aumid(aumid: &str) -> bool {
+    aumid.split_once('!').is_some_and(|(_, app_id)| {
+        let lower = app_id.trim().to_ascii_lowercase();
+        lower == "game"
+            || lower.ends_with("clientshipping")
+            || lower.ends_with("win64shipping")
+            || lower.ends_with("-win64-shipping")
+    })
+}
+
+/// Enumerates packaged Store/MSIX/UWP apps natively via COM (`FOLDERID_AppsFolder`),
+/// running strictly off the GPUI UI thread inside `scan_apps`.
+fn scan_apps_folder_com(
+    seen_stems: &mut HashSet<String>,
+    seen_targets: &mut HashSet<String>,
+    warnings: &mut Vec<String>,
+) -> Vec<(String, PathBuf)> {
+    let _com = ComInitGuard::init_sta();
+
+    // SAFETY: `ComInitGuard::init_sta()` initialized COM (or observed an existing apartment
+    // without calling `CoUninitialize` on `RPC_E_CHANGED_MODE`). COM smart pointers release on drop.
+    let folder_item: IShellItem =
+        match unsafe { SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None) } {
+            Ok(item) => item,
+            Err(err) => {
+                warnings.push(format!("FOLDERID_AppsFolder lookup failed: {err}"));
+                return Vec::new();
+            }
+        };
+
+    let enumerator: IEnumShellItems =
+        match unsafe { folder_item.BindToHandler(None, &BHID_EnumItems) } {
+            Ok(e) => e,
+            Err(err) => {
+                warnings.push(format!("FOLDERID_AppsFolder BindToHandler failed: {err}"));
+                return Vec::new();
+            }
+        };
+
+    let mut out = Vec::new();
+    let mut batch: [Option<IShellItem>; 16] = Default::default();
+    let mut enumerated = 0usize;
+
+    loop {
+        if enumerated >= APPS_FOLDER_ENUM_CAP {
+            break;
+        }
+        let mut fetched = 0u32;
+        // SAFETY: `batch` holds empty `Option<IShellItem>` slots; COM populates `fetched` entries
+        // which are taken and released automatically.
+        let hr = unsafe { enumerator.Next(&mut batch, Some(&mut fetched)) };
+        if hr.is_err() || fetched == 0 {
+            break;
+        }
+        let count = (fetched as usize).min(batch.len());
+        for slot in batch.iter_mut().take(count) {
+            let Some(item) = slot.take() else {
+                continue;
+            };
+            enumerated += 1;
+            if enumerated > APPS_FOLDER_ENUM_CAP {
+                break;
+            }
+
+            let Ok(item2) = item.cast::<IShellItem2>() else {
+                continue;
+            };
+            // `IShellItem2::GetString` reads `PKEY_AppUserModel_ID` directly as `PWSTR`
+            // without requiring `Win32_System_Variant`.
+            let Ok(raw_aumid) = (unsafe { item2.GetString(&PKEY_APP_USER_MODEL_ID) }) else {
+                continue;
+            };
+            let aumid = {
+                let _mem = OwnedCoTaskMem(raw_aumid.0.cast());
+                // SAFETY: COM-allocated NUL-terminated UTF-16 string freed by `_mem`.
+                unsafe { pwstr_to_string(raw_aumid.0) }
+            };
+            let aumid_trim = aumid.trim();
+            if !is_packaged_store_aumid(aumid_trim) || is_obvious_store_game_aumid(aumid_trim) {
+                continue;
+            }
+
+            let Ok(raw_name) = (unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }) else {
+                continue;
+            };
+            let display_name = {
+                let _mem = OwnedCoTaskMem(raw_name.0.cast());
+                // SAFETY: COM-allocated NUL-terminated UTF-16 string freed by `_mem`.
+                unsafe { pwstr_to_string(raw_name.0) }
+            };
+            let name_trim = display_name.trim();
+            if is_noisy_store_app(aumid_trim, name_trim) {
+                continue;
+            }
+
+            let target = format!("shell:AppsFolder\\{aumid_trim}");
+            let target_key = target.to_ascii_lowercase();
+            let stem_key = name_trim.to_ascii_lowercase();
+
+            if seen_stems.contains(&stem_key) || seen_targets.contains(&target_key) {
+                continue;
+            }
+            seen_stems.insert(stem_key);
+            seen_targets.insert(target_key);
+            out.push((name_trim.to_string(), PathBuf::from(target)));
+        }
+    }
+
+    out
 }
 
 fn build_no_probe_dirs(
@@ -556,20 +709,10 @@ fn scan_start_menu_shortcuts(
     common_start_menu: Option<&Path>,
     user_desktop: Option<&Path>,
     public_desktop: Option<&Path>,
-    existing_apps: &[AppEntry],
+    seen_stems: &mut HashSet<String>,
+    seen_targets: &mut HashSet<String>,
     warnings: &mut Vec<String>,
 ) -> Vec<(String, PathBuf)> {
-    let mut seen_stems: HashSet<String> = existing_apps
-        .iter()
-        .map(|a| a.name.to_ascii_lowercase())
-        .collect();
-    let mut seen_targets: HashSet<String> = HashSet::new();
-    for app in existing_apps {
-        if let Some(tk) = shortcut_target_dedup_key(&app.path) {
-            seen_targets.insert(tk);
-        }
-    }
-
     let mut game_roots: Vec<String> = Vec::new();
     game_roots.push(opts.games_folder.to_string_lossy().into_owned());
     for extra in &opts.extra_game_folders {
@@ -596,8 +739,8 @@ fn scan_start_menu_shortcuts(
             xxmi_str.as_deref(),
             &no_probe_exact,
             windir_norm.as_deref(),
-            &mut seen_stems,
-            &mut seen_targets,
+            seen_stems,
+            seen_targets,
             &mut collected,
             warnings,
         );
@@ -763,6 +906,24 @@ fn resolve_and_cache_app_icon(
     fallback: Option<&Path>,
     warnings: &mut Vec<String>,
 ) -> (Option<PathBuf>, bool) {
+    let raw_target = shortcut_path.to_string_lossy();
+    if is_apps_folder_target(&raw_target) {
+        let target_path = raw_target.trim();
+        let hash = app_icon_cache_hash(target_path, target_path, 0, 0);
+        let candidate = icon_cache_dir.join(format!("{hash}.png"));
+        if candidate.is_file() {
+            return (Some(candidate), false);
+        }
+        return match extract_icon_png_atomic(None, target_path, 0, &candidate) {
+            Ok(true) if candidate.is_file() => (Some(candidate), false),
+            Ok(_) => (fallback.map(Path::to_path_buf), true),
+            Err(err) => {
+                warnings.push(format!("icon extract '{target_path}': {err:#}"));
+                (fallback.map(Path::to_path_buf), true)
+            }
+        };
+    }
+
     let ext = shortcut_path
         .extension()
         .and_then(|e| e.to_str())
@@ -1215,6 +1376,7 @@ mod tests {
         let empty_dir = base.join("empty_dir");
         let opts = AppScanOptions {
             source_mode: AppsSourceMode::AppsFolder,
+            include_store: false,
             auto_import: true,
             desktop_tidy: false,
             games_folder: base.join("Games"),
@@ -1384,8 +1546,9 @@ mod tests {
         )
         .unwrap();
 
-        let make_opts = |mode: AppsSourceMode| AppScanOptions {
+        let make_opts = |mode: AppsSourceMode, include_store: bool| AppScanOptions {
             source_mode: mode,
+            include_store,
             auto_import: false,
             desktop_tidy: false,
             games_folder: base.join("Games"),
@@ -1408,20 +1571,20 @@ mod tests {
         };
 
         // Empty Desktop\Apps -> Auto falls back to Start Menu + merges manual entry.
-        let auto_sm = scan_apps(&make_opts(AppsSourceMode::Auto)).unwrap();
+        let auto_sm = scan_apps(&make_opts(AppsSourceMode::Auto, false)).unwrap();
         assert_eq!(auto_sm.apps.len(), 2);
         assert!(auto_sm.apps.iter().any(|a| a.name == "DisplaySettings" && !a.is_manual));
         assert!(auto_sm.apps.iter().any(|a| a.name == "Everything" && a.is_manual));
         assert_eq!(auto_sm.shortcut_folder, user_sm);
 
-        // Once Desktop\Apps has a shortcut, Auto stays on Desktop\Apps (+ manual).
+        // Once Desktop\Apps has a shortcut, Auto stays on Desktop\Apps (+ manual) and skips COM Store scan even when `include_store == true`.
         let curated = apps_dir.join("CuratedSound.url");
         fs::write(
             &curated,
             "[InternetShortcut]\r\nURL=ms-settings:sound\r\n",
         )
         .unwrap();
-        let auto_curated = scan_apps(&make_opts(AppsSourceMode::Auto)).unwrap();
+        let auto_curated = scan_apps(&make_opts(AppsSourceMode::Auto, true)).unwrap();
         assert_eq!(auto_curated.apps.len(), 2);
         assert!(auto_curated.apps.iter().any(|a| a.name == "CuratedSound"));
         assert!(!auto_curated.apps.iter().any(|a| a.name == "DisplaySettings"));
@@ -1429,17 +1592,116 @@ mod tests {
         assert_eq!(auto_curated.shortcut_folder, apps_dir);
 
         // Both merges Desktop\Apps + Start Menu + manual.
-        let both = scan_apps(&make_opts(AppsSourceMode::Both)).unwrap();
+        let both = scan_apps(&make_opts(AppsSourceMode::Both, false)).unwrap();
         assert_eq!(both.apps.len(), 3);
         assert!(both.apps.iter().any(|a| a.name == "CuratedSound"));
         assert!(both.apps.iter().any(|a| a.name == "DisplaySettings"));
         assert!(both.apps.iter().any(|a| a.name == "Everything" && a.is_manual));
 
-        // AppsFolder excludes Start Menu.
-        let folder_only = scan_apps(&make_opts(AppsSourceMode::AppsFolder)).unwrap();
+        // AppsFolder excludes Start Menu and COM Store discovery even when `include_store == true`.
+        let folder_only = scan_apps(&make_opts(AppsSourceMode::AppsFolder, true)).unwrap();
         assert_eq!(folder_only.apps.len(), 2);
         assert!(!folder_only.apps.iter().any(|a| a.name == "DisplaySettings"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apps_folder_icon_cache_early_branch_and_default_options() {
+        assert!(AppScanOptions::default().include_store);
+        assert!(is_obvious_store_game_aumid("Foo.Game_8wekyb3d8bbwe!Game"));
+        assert!(is_obvious_store_game_aumid(
+            "Microsoft.SeaofThieves_8wekyb3d8bbwe!AthenaClientShipping"
+        ));
+        assert!(!is_obvious_store_game_aumid(
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
+        ));
+
+        let cache_dir = std::env::temp_dir().join(format!(
+            "slatehud_appsfolder_icon_cache_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache_dir);
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let target = r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App";
+        let expected_hash = app_icon_cache_hash(target, target, 0, 0);
+        let expected_png = cache_dir.join(format!("{expected_hash}.png"));
+        fs::write(&expected_png, b"fake-png").unwrap();
+
+        let mut warnings = Vec::new();
+        let (resolved, is_fallback) = resolve_and_cache_app_icon(
+            Path::new(target),
+            &cache_dir,
+            None,
+            &mut warnings,
+        );
+        assert_eq!(resolved, Some(expected_png));
+        assert!(!is_fallback);
+        assert!(warnings.is_empty());
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn scan_apps_folder_com_enumerates_valid_packaged_entries_and_dedups() {
+        let mut seen_stems = HashSet::new();
+        let mut seen_targets = HashSet::new();
+        let mut warnings = Vec::new();
+        let first = scan_apps_folder_com(&mut seen_stems, &mut seen_targets, &mut warnings);
+
+        assert!(first.len() <= APPS_FOLDER_ENUM_CAP);
+        for (name, path) in &first {
+            let path_str = path.to_string_lossy();
+            assert!(
+                is_apps_folder_target(&path_str),
+                "unexpected non-AppsFolder path: {path_str}"
+            );
+            let aumid = path_str
+                .strip_prefix("shell:AppsFolder\\")
+                .expect("canonical shell:AppsFolder\\ prefix");
+            assert!(
+                is_packaged_store_aumid(aumid),
+                "non-packaged AUMID leaked through COM scanner: {aumid}"
+            );
+            assert!(
+                !is_noisy_store_app(aumid, name),
+                "noisy Store app leaked through COM scanner: {aumid} / {name}"
+            );
+            assert!(
+                !is_obvious_store_game_aumid(aumid),
+                "obvious game AUMID leaked through COM scanner: {aumid}"
+            );
+        }
+
+        // Re-running with the populated dedup sets yields zero duplicates.
+        let mut warnings2 = Vec::new();
+        let second = scan_apps_folder_com(&mut seen_stems, &mut seen_targets, &mut warnings2);
+        assert!(second.is_empty());
+
+        // Pre-populating a single target or stem excludes that exact item on a fresh pass.
+        if let Some((sample_name, sample_path)) = first.first() {
+            let sample_target = sample_path.to_string_lossy().to_ascii_lowercase();
+            let mut target_only = HashSet::from([sample_target.clone()]);
+            let mut empty_stems = HashSet::new();
+            let mut w3 = Vec::new();
+            let by_target = scan_apps_folder_com(&mut empty_stems, &mut target_only, &mut w3);
+            assert!(
+                !by_target
+                    .iter()
+                    .any(|(_, p)| p.to_string_lossy().eq_ignore_ascii_case(&sample_target))
+            );
+
+            let sample_stem = sample_name.to_ascii_lowercase();
+            let mut stem_only = HashSet::from([sample_stem.clone()]);
+            let mut empty_targets = HashSet::new();
+            let mut w4 = Vec::new();
+            let by_stem = scan_apps_folder_com(&mut stem_only, &mut empty_targets, &mut w4);
+            assert!(
+                !by_stem
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case(&sample_stem))
+            );
+        }
     }
 }

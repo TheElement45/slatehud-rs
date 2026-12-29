@@ -420,12 +420,16 @@ impl CardVisibilityMask {
     }
 
     /// Returns `true` when `BatteryMonitor::poll` is needed by `Battery` card or battery policies.
+    /// Returns `false` when the entire HUD is hidden (`self.0 == 0`).
     pub const fn battery_poll_needed(
         self,
         slow_poll_on_battery: bool,
         sys_gpu_battery_saver: bool,
         visualizer_battery_saver: bool,
     ) -> bool {
+        if self.0 == 0 {
+            return false;
+        }
         self.show_battery()
             || slow_poll_on_battery
             || sys_gpu_battery_saver
@@ -1966,6 +1970,17 @@ mod tests {
         let vis_hidden = CardVisibilityMask::from_config(&cfg);
         assert!(!vis_hidden.battery_poll_needed(false, false, true));
         assert_eq!(CardVisibilityMask::from_bits(vis_hidden.bits()), vis_hidden);
+
+        // Zeroed mask (used while master `hud_hidden` is active) parks all telemetry, media, and battery polling.
+        let zeroed = CardVisibilityMask::from_bits(0);
+        assert!(!zeroed.show_system());
+        assert!(!zeroed.show_disks());
+        assert!(!zeroed.show_network());
+        assert!(!zeroed.show_battery());
+        assert!(!zeroed.show_now_playing());
+        assert!(!zeroed.show_visualizer());
+        assert!(!zeroed.media_worker_active());
+        assert!(!zeroed.battery_poll_needed(true, true, true));
     }
 
     #[test]

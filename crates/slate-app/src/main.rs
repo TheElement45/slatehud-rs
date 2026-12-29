@@ -30,6 +30,13 @@ fn main() {
             };
             app::run_shell(debug_desktop);
         }
+        cli::CliAction::Quit => {
+            std::process::exit(cli::run_quit());
+        }
+        cli::CliAction::Help => {
+            slate_win32::attach_parent_console();
+            std::process::exit(cli::run_help());
+        }
         cli::CliAction::DumpTelemetry {
             ticks,
             provider_override,

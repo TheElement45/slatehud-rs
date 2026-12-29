@@ -12,13 +12,17 @@ use slate_core::{
 };
 use slate_win32::{
     AppScanOptions, AudioController, BatteryMonitor, GameScanOptions, MediaEngine, NetworkMonitor,
-    TelemetryEngine, TelemetryPollOptions, VisualizerEngine, apply_dns_command,
+    TelemetryEngine, TelemetryPollOptions, VisualizerEngine, apply_dns_command, icmp_ping_ipv4,
     install_start_menu_shortcut, read_legacy_scan_settings, remove_start_menu_shortcut, scan_apps,
-    scan_games, system_boot_unix_secs, telemetry::disk_raw_map,
+    scan_games, signal_existing_instance_quit, system_boot_unix_secs, telemetry::disk_raw_map,
+    wait_for_single_instance_release,
 };
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum CliAction {
     RunGui { debug_desktop: bool },
+    Quit,
+    Help,
     DumpTelemetry {
         ticks: u32,
         provider_override: Option<SensorProvider>,
@@ -97,6 +101,12 @@ pub fn parse_cli(args: &[String]) -> CliAction {
             }
             "--uninstall-shortcut" => {
                 return CliAction::UninstallShortcut;
+            }
+            "--quit" => {
+                return CliAction::Quit;
+            }
+            "--help" | "-h" => {
+                return CliAction::Help;
             }
             "--provider" => {
                 let Some(val) = args.get(i + 1) else {
@@ -273,7 +283,7 @@ pub fn run_dump_telemetry(
         init_batt.has_battery && !init_batt.on_ac,
         TelemetryPollOptions::all(false),
     );
-    let _ = net_mon.poll(&cfg, false);
+    let _ = net_mon.poll(false, None);
     thread::sleep(Duration::from_secs(1));
 
     for tick in 1..=ticks {
@@ -291,7 +301,12 @@ pub fn run_dump_telemetry(
             on_battery,
             TelemetryPollOptions::all(debug_sensors),
         );
-        let (net, net_raw) = net_mon.poll(&cfg, tick == 1);
+        let ping_ms = if cfg.net_ping_enabled {
+            icmp_ping_ipv4(cfg.effective_ping_host())
+        } else {
+            None
+        };
+        let (net, net_raw) = net_mon.poll(tick == 1, ping_ms);
         let disk_raw = disk_raw_map(&reading.disks.drives);
         let u = usage.step(now_unix, boot_unix, &local_now, &disk_raw, &net_raw, 1.0);
 
@@ -752,9 +767,12 @@ fn default_legacy_rainmeter_skin_dir() -> Option<PathBuf> {
 
 pub fn run_scan_apps(auto_import: bool) -> i32 {
     let cfg = Config::load_or_default(&default_config_path()).unwrap_or_default();
-    let mut opts = AppScanOptions::default();
-    opts.source_mode = cfg.apps_source_mode;
-    opts.auto_import = auto_import;
+    let mut opts = AppScanOptions {
+        source_mode: cfg.apps_source_mode,
+        include_store: cfg.apps_include_store,
+        auto_import,
+        ..Default::default()
+    };
 
     if let Some(skin_dir) = default_legacy_rainmeter_skin_dir() {
         let settings = read_legacy_scan_settings(&skin_dir.join("@Resources"));
@@ -1103,5 +1121,74 @@ pub fn run_uninstall_shortcut() -> i32 {
             eprintln!("Failed to remove Start Menu shortcut: {err:#}");
             1
         }
+    }
+}
+
+pub fn help_text() -> &'static str {
+    concat!(
+        "SlateHUD Native Desktop Suite\n\n",
+        "USAGE:\n",
+        "  SlateHUD.exe [FLAG]\n\n",
+        "FLAGS:\n",
+        "  (none)                                              Launch the desktop HUD (focuses Settings if already running)\n",
+        "  --debug-desktop                                     Launch GUI with desktop z-order, Win+D, and fullscreen logs\n",
+        "  --quit                                              Gracefully shut down a running SlateHUD instance and wait for exit\n",
+        "  --dump-telemetry [ticks] [--provider <p>] [--debug-sensors]\n",
+        "                                                      Poll CPU/GPU/RAM/Pagefile/Disks/Net/Battery at 1 Hz\n",
+        "                                                      (<p> = auto|hwinfo|afterburner|lhm|nvml)\n",
+        "  --dump-media [ticks]                                Dump WinRT SMTC sessions, cover art, and Core Audio volume\n",
+        "  --dump-visualizer [seconds]                         Live ASCII WASAPI loopback visualizer probe\n",
+        "  --scan-apps [--import | --no-import]                Run Apps Hub scanner\n",
+        "  --scan-games [--no-network]                         Run Game Hub scanner\n",
+        "  --dump-notes                                        Read-only Notes dump + isolated temp round-trip self-test\n",
+        "  --dry-run-migrate <rainmeter_skin_dir>              Read-only inspection of legacy Rainmeter SlateHUD data\n",
+        "  --install-shortcut                                  Install Start Menu shortcut (SlateHUD.lnk)\n",
+        "  --uninstall-shortcut                                Remove Start Menu shortcut (SlateHUD.lnk)\n",
+        "  --apply-dns <adapter> <mode> [primary] [secondary]  Internal elevated DNS update helper\n",
+        "  -h, --help                                          Show this help message"
+    )
+}
+
+pub fn run_help() -> i32 {
+    println!("{}", help_text());
+    0
+}
+
+pub fn run_quit() -> i32 {
+    if signal_existing_instance_quit() {
+        let _ = wait_for_single_instance_release(3000);
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_cli_recognizes_quit_and_help() {
+        assert_eq!(parse_cli(&args(&["SlateHUD.exe", "--quit"])), CliAction::Quit);
+        assert_eq!(parse_cli(&args(&["SlateHUD.exe", "--help"])), CliAction::Help);
+        assert_eq!(parse_cli(&args(&["SlateHUD.exe", "-h"])), CliAction::Help);
+        assert_eq!(
+            parse_cli(&args(&["SlateHUD.exe"])),
+            CliAction::RunGui {
+                debug_desktop: false
+            }
+        );
+    }
+
+    #[test]
+    fn help_text_documents_quit_and_core_flags() {
+        let help = help_text();
+        assert!(help.contains("--quit"));
+        assert!(help.contains("--help"));
+        assert!(help.contains("--debug-desktop"));
+        assert!(help.contains("--install-shortcut"));
+        assert!(help.contains("--uninstall-shortcut"));
     }
 }

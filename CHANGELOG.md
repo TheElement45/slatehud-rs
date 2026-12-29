@@ -4,6 +4,33 @@ All notable changes to **SlateHUD (`slatehud-rs`)** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-29
+
+### Added
+- **Global Hotkeys & Master Show/Hide HUD (`slate-core`, `slate-win32`, `slate-app`):**
+  - Added Win32 `RegisterHotKey` / `WM_HOTKEY` bindings on the existing tray HWND (`0` extra threads, `0%` idle cost) for **Show / Hide HUD**, **Toggle Privacy Mode**, **Reload Layout**, and **Open Settings** (all unset by default, persisted in `config.toml`), with an interactive chord recorder in **Settings → App & Startup** showing live `Active` / `Conflict` / `Invalid` status and automatic suspend/resume safety.
+  - Added master **Hide HUD / Show HUD** toggle (tray menu + hotkey) that hides all 9 card HWNDs, zeroes `CardVisibilityMask`, and parks background workers at `0%` idle while keeping Settings accessible.
+- **Native `FOLDERID_AppsFolder` Store / MSIX Discovery (`slate-core`, `slate-win32`, `slate-app`):**
+  - Added off-thread STA COM enumeration of `FOLDERID_AppsFolder` (`SHGetKnownFolderItem` / `IEnumShellItems` / `IShellItem2::GetString(&PKEY_APP_USER_MODEL_ID)`) with packaged MSIX/UWP filtering, Windows system-host noise suppression, Start Menu `.lnk` + cached Game Hub deduplication, stable AUMID keys (`appsfolder|<aumid>`), 128×128 `IShellItemImageFactory` icon caching, **"Include Store / MSIX apps"** Settings toggle (`apps_include_store`, default `true`), and clean omission of `"Open shortcut location"` on virtual Store entries.
+- **Drag-and-Drop Tile Reordering (`slate-core`, `slate-app`):**
+  - Added custom pointer drag-and-drop (`6.0 px` threshold, launch-on-release, `WS_EX_NOACTIVATE` capture-loss safety, Dark & Daylight accent drop indicators, mid-drag tooltip suppression) for Pinned bars and Classic/Shelf grids across both Apps Hub and Game Hub (keeping Game Hub `Recent` strict MRU).
+  - Persists custom order in `Data\apps-order.txt` and `Data\games-order.txt` keyed by stable `AppEntry::key` / `GameRecord::id` via an off-thread serialized `AsyncFileSaver` (surviving background rescans and Store AUMIDs), plus `"Reset custom tile order"` in both card menus.
+- **Per-User Windows Installer, Dual-Asset Releases & Graceful Shutdown IPC (`installer/slatehud.iss`, `.github/workflows/release.yml`, `slate-win32`, `slate-app`):**
+  - Added a zero-UAC per-user Inno Setup 6 installer (`SlateHUD-Setup-1.5.0-x64.exe`, installing to `%LOCALAPPDATA%\Programs\SlateHUD`) with Start Menu and optional `HKCU\...\Run` autostart alignment, graceful upgrade/uninstall shutdown, and an interactive keep-or-remove `%LOCALAPPDATA%\SlateHUD` uninstall prompt (defaulting to keep; skipped on silent uninstalls).
+  - Updated `.github/workflows/release.yml` to build and publish both `SlateHUD-Setup-<ver>-x64.exe` and the standalone portable `SlateHUD.exe` with a combined lowercase `SHA256SUMS.txt`.
+  - Added graceful shutdown IPC (`SlateHUD.Quit` / `QUIT_MESSAGE_NAME`), `--quit` and `--help` CLI flags, and an external `WM_CLOSE` fix on `SlateHudTrayMessageWindow` (distinguishing internal `WM_APP_SHUTDOWN_TRAY` teardown so Restart Manager / external closes cleanly exit GPUI instead of stranding it).
+
+### Changed
+- **Async ICMP Ping Worker (`slate-win32`, `slate-app`):**
+  - Moved ICMP latency probes off the 1 Hz telemetry loop onto a dedicated `slate-ping-worker` using a persistent `OwnedIcmpHandle`, event-driven `IcmpSendEcho2` + `IcmpParseReplies`, and `CancelIoEx` + completion wait for instant non-blocking shutdown.
+  - Parks at `0 wakeups/sec` when the Network card is hidden or ping is disabled, uses a zero-DNS IPv4 literal fast path with a 5-minute TTL hostname cache, and clears stale RTT immediately on host switch.
+
+### Fixed
+- **Settings window top-left `(0, 0)` placement (`slate-app`, `slate-win32`):**
+  - Matched the HUD's active target monitor to GPUI's `DisplayId` and opened the Settings window with `show: true` + `WindowBounds::centered` so `gpui_platform_windows` never stashes a deferred `(0, 0)` `initial_placement` that `window.activate_window()` later re-applies via `SetWindowPlacement`, followed by exact mixed-DPI physical-pixel centering via `center_window_on_work_area` (`AdjustWindowRectExForDpi` + live non-client frame delta) and `window.bounds_changed`.
+- **Standalone `slate-win32` offline feature declarations (`slate-win32`):**
+  - Declared pre-existing `Win32_Security` and `Win32_System_Variant` features in `crates/slate-win32/Cargo.toml` so standalone `-p slate-win32` builds pass cleanly offline.
+
 ## [1.4.0] - 2026-12-28
 
 ### Added

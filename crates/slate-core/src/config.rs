@@ -9,6 +9,8 @@ use std::time::SystemTime;
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::hotkey::{HotkeyAction, normalize_hotkey_string, parse_hotkey};
+
 /// Bounded ring buffer storing sparkline history samples (e.g. 60 samples for CPU/GPU/Net).
 #[derive(Debug, Clone)]
 pub struct HistoryRing {
@@ -904,6 +906,16 @@ pub struct Config {
     #[serde(default)]
     pub slow_poll_on_battery: bool,
 
+    // --- Global hotkeys (v1.5 Track 1; empty by default) ---
+    #[serde(default)]
+    pub hotkey_toggle_hud: String,
+    #[serde(default)]
+    pub hotkey_toggle_privacy: String,
+    #[serde(default)]
+    pub hotkey_reload_layout: String,
+    #[serde(default)]
+    pub hotkey_open_settings: String,
+
     // --- Per-card visibility & auto-hide (v1.1) ---
     #[serde(default = "default_true")]
     pub show_system: bool,
@@ -958,6 +970,8 @@ pub struct Config {
     pub media_launch_target: String,
     #[serde(default)]
     pub apps_source_mode: AppsSourceMode,
+    #[serde(default = "default_true")]
+    pub apps_include_store: bool,
     pub apps_auto_import: bool,
     #[serde(default = "default_game_favorite_limit")]
     pub game_favorite_limit: usize,
@@ -1023,6 +1037,10 @@ impl Default for Config {
             card_corner_radius: default_card_corner_radius(),
             telemetry_poll_ms: DEFAULT_TELEMETRY_POLL_MS,
             slow_poll_on_battery: false,
+            hotkey_toggle_hud: String::new(),
+            hotkey_toggle_privacy: String::new(),
+            hotkey_reload_layout: String::new(),
+            hotkey_open_settings: String::new(),
             show_system: true,
             show_disks: true,
             show_network: true,
@@ -1047,6 +1065,7 @@ impl Default for Config {
             media_cover_accent: false,
             media_launch_target: String::new(),
             apps_source_mode: AppsSourceMode::Auto,
+            apps_include_store: true,
             apps_auto_import: false,
             game_favorite_limit: default_game_favorite_limit(),
             games_folder: String::new(),
@@ -1098,6 +1117,10 @@ impl Config {
         self.telemetry_poll_ms = self
             .telemetry_poll_ms
             .clamp(MIN_TELEMETRY_POLL_MS, MAX_TELEMETRY_POLL_MS);
+        self.hotkey_toggle_hud = normalize_hotkey_string(&self.hotkey_toggle_hud);
+        self.hotkey_toggle_privacy = normalize_hotkey_string(&self.hotkey_toggle_privacy);
+        self.hotkey_reload_layout = normalize_hotkey_string(&self.hotkey_reload_layout);
+        self.hotkey_open_settings = normalize_hotkey_string(&self.hotkey_open_settings);
         self.temp_warn_c = self.temp_warn_c.clamp(50, 95);
         self.temp_crit_c = self.temp_crit_c.clamp((self.temp_warn_c + 5).max(60), 105);
         self.disk_warn_pct = self.disk_warn_pct.clamp(60, 95);
@@ -1378,6 +1401,7 @@ impl Config {
         let d = Self::default();
         self.desktop_tidy = d.desktop_tidy;
         self.apps_source_mode = d.apps_source_mode;
+        self.apps_include_store = d.apps_include_store;
         self.apps_auto_import = d.apps_auto_import;
         self.game_favorite_limit = d.game_favorite_limit;
         self.games_folder = d.games_folder;
@@ -1387,11 +1411,51 @@ impl Config {
         self.daily_reset_hour = d.daily_reset_hour;
     }
 
-    /// Restores only App & Startup performance/power fields to `Config::default()`.
+    /// Returns the configured raw hotkey binding string for `action`.
+    pub fn hotkey_binding(&self, action: HotkeyAction) -> &str {
+        match action {
+            HotkeyAction::ToggleHud => &self.hotkey_toggle_hud,
+            HotkeyAction::TogglePrivacy => &self.hotkey_toggle_privacy,
+            HotkeyAction::ReloadLayout => &self.hotkey_reload_layout,
+            HotkeyAction::OpenSettings => &self.hotkey_open_settings,
+        }
+    }
+
+    /// Sets the configured hotkey binding string for `action`.
+    pub fn set_hotkey_binding(&mut self, action: HotkeyAction, value: String) {
+        match action {
+            HotkeyAction::ToggleHud => self.hotkey_toggle_hud = value,
+            HotkeyAction::TogglePrivacy => self.hotkey_toggle_privacy = value,
+            HotkeyAction::ReloadLayout => self.hotkey_reload_layout = value,
+            HotkeyAction::OpenSettings => self.hotkey_open_settings = value,
+        }
+    }
+
+    /// Assigns `chord` to `action` and clears any other SlateHUD action that holds the same parsed chord.
+    pub fn assign_hotkey_dedup(&mut self, action: HotkeyAction, chord: String) {
+        let normalized = normalize_hotkey_string(&chord);
+        if let Ok(Some(target_spec)) = parse_hotkey(&normalized) {
+            for other in HotkeyAction::ALL {
+                if other != action
+                    && let Ok(Some(other_spec)) = parse_hotkey(self.hotkey_binding(other))
+                    && other_spec == target_spec
+                {
+                    self.set_hotkey_binding(other, String::new());
+                }
+            }
+        }
+        self.set_hotkey_binding(action, normalized);
+    }
+
+    /// Restores only App & Startup performance/power and hotkey fields to `Config::default()`.
     pub fn reset_app(&mut self) {
         let d = Self::default();
         self.telemetry_poll_ms = d.telemetry_poll_ms;
         self.slow_poll_on_battery = d.slow_poll_on_battery;
+        self.hotkey_toggle_hud = d.hotkey_toggle_hud;
+        self.hotkey_toggle_privacy = d.hotkey_toggle_privacy;
+        self.hotkey_reload_layout = d.hotkey_reload_layout;
+        self.hotkey_open_settings = d.hotkey_open_settings;
     }
 
     /// Applies one of the quick starter presets without resetting unrelated preferences.
@@ -1973,6 +2037,7 @@ privacy_mode = true
             // Apps, Games & Notes
             desktop_tidy: true,
             apps_source_mode: AppsSourceMode::Both,
+            apps_include_store: false,
             apps_auto_import: true,
             game_favorite_limit: 4,
             games_folder: r"D:\Games".to_string(),
@@ -2074,6 +2139,8 @@ privacy_mode = true
         c.reset_apps_games_notes();
         assert_eq!(c.desktop_tidy, d.desktop_tidy);
         assert_eq!(c.apps_source_mode, AppsSourceMode::Auto);
+        assert_eq!(c.apps_include_store, d.apps_include_store);
+        assert!(c.apps_include_store);
         assert_eq!(c.apps_auto_import, d.apps_auto_import);
         assert_eq!(c.game_favorite_limit, d.game_favorite_limit);
         assert_eq!(c.games_folder, d.games_folder);
@@ -2482,6 +2549,10 @@ privacy_mode = true
             card_corner_radius: 18,
             telemetry_poll_ms: 2500,
             slow_poll_on_battery: true,
+            hotkey_toggle_hud: "Ctrl+Shift+H".to_string(),
+            hotkey_toggle_privacy: "Ctrl+Shift+P".to_string(),
+            hotkey_reload_layout: "Ctrl+Shift+R".to_string(),
+            hotkey_open_settings: "Ctrl+Shift+S".to_string(),
             show_system: false,
             show_disks: false,
             show_network: false,
@@ -2506,6 +2577,7 @@ privacy_mode = true
             media_cover_accent: true,
             media_launch_target: r"C:\Music\player.exe".to_string(),
             apps_source_mode: AppsSourceMode::Both,
+            apps_include_store: false,
             apps_auto_import: true,
             game_favorite_limit: 4,
             games_folder: r"D:\Games".to_string(),
@@ -2632,5 +2704,80 @@ layout_target_id = "  \\\\?\\DISPLAY#GIG2414#0  "
         let legacy = Config::from_toml_str(r#"layout_placement = "auto""#).unwrap();
         assert_eq!(legacy.layout_placement, LayoutPlacement::Auto);
         assert!(legacy.layout_target_id.is_empty());
+    }
+
+    #[test]
+    fn hotkeys_default_empty_round_trip_normalize_dedup_and_reset() {
+        let def = Config::default();
+        assert!(def.hotkey_toggle_hud.is_empty());
+        assert!(def.hotkey_toggle_privacy.is_empty());
+        assert!(def.hotkey_reload_layout.is_empty());
+        assert!(def.hotkey_open_settings.is_empty());
+
+        // Legacy TOML missing hotkey fields defaults all 4 to empty.
+        let legacy = Config::from_toml_str(r#"theme = "TokyoNight""#).unwrap();
+        assert!(legacy.hotkey_toggle_hud.is_empty());
+        assert!(legacy.hotkey_toggle_privacy.is_empty());
+        assert!(legacy.hotkey_reload_layout.is_empty());
+        assert!(legacy.hotkey_open_settings.is_empty());
+
+        // Normalization canonicalizes valid chords and preserves trimmed invalid strings.
+        let toml_in = r#"
+hotkey_toggle_hud = "  shift + ctrl + h  "
+hotkey_toggle_privacy = "alt+win+p"
+hotkey_reload_layout = "f15"
+hotkey_open_settings = "  not-a-valid-hotkey  "
+"#;
+        let cfg = Config::from_toml_str(toml_in).unwrap();
+        assert_eq!(cfg.hotkey_toggle_hud, "Ctrl+Shift+H");
+        assert_eq!(cfg.hotkey_toggle_privacy, "Alt+Win+P");
+        assert_eq!(cfg.hotkey_reload_layout, "F15");
+        assert_eq!(cfg.hotkey_open_settings, "not-a-valid-hotkey");
+
+        let serialized = cfg.to_toml_string().unwrap();
+        let reparsed = Config::from_toml_str(&serialized).unwrap();
+        assert_eq!(cfg, reparsed);
+
+        // assign_hotkey_dedup clears duplicate chord held by another action (order/case-insensitive).
+        let mut dedup = cfg.clone();
+        dedup.assign_hotkey_dedup(HotkeyAction::TogglePrivacy, "shift+ctrl+h".to_string());
+        assert_eq!(dedup.hotkey_toggle_hud, "");
+        assert_eq!(dedup.hotkey_toggle_privacy, "Ctrl+Shift+H");
+        assert_eq!(dedup.hotkey_reload_layout, "F15");
+
+        // reset_app clears all 4 hotkey fields without disturbing other sections.
+        dedup.theme = ThemeId::Cyberpunk;
+        dedup.reset_app();
+        assert!(dedup.hotkey_toggle_hud.is_empty());
+        assert!(dedup.hotkey_toggle_privacy.is_empty());
+        assert!(dedup.hotkey_reload_layout.is_empty());
+        assert!(dedup.hotkey_open_settings.is_empty());
+        assert_eq!(dedup.theme, ThemeId::Cyberpunk);
+    }
+
+    #[test]
+    fn apps_include_store_defaults_true_toml_round_trip_and_reset() {
+        assert!(Config::default().apps_include_store);
+
+        // Legacy TOML missing `apps_include_store` defaults to `true`.
+        let legacy = Config::from_toml_str(r#"apps_source_mode = "start_menu""#).unwrap();
+        assert!(legacy.apps_include_store);
+
+        // Explicit `false` round-trips cleanly through TOML and JSON.
+        let disabled = Config::from_toml_str("apps_include_store = false\n").unwrap();
+        assert!(!disabled.apps_include_store);
+        let toml_out = disabled.to_toml_string().unwrap();
+        assert!(toml_out.contains("apps_include_store = false"));
+        let reparsed_toml = Config::from_toml_str(&toml_out).unwrap();
+        assert!(!reparsed_toml.apps_include_store);
+
+        let json_out = disabled.to_json_string().unwrap();
+        let reparsed_json = Config::from_json_bytes(json_out.as_bytes()).unwrap();
+        assert!(!reparsed_json.apps_include_store);
+
+        // `reset_apps_games_notes` restores `apps_include_store` to `true`.
+        let mut cfg = disabled;
+        cfg.reset_apps_games_notes();
+        assert!(cfg.apps_include_store);
     }
 }

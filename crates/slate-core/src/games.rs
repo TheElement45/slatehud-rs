@@ -12,7 +12,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::apps::{normalize_dir_key, sha256_hex};
+use crate::apps::{normalize_dir_key, reorder_order_list, sha256_hex};
 use crate::config::write_bytes_atomic;
 use crate::media::percent_encode_query;
 use crate::migrate::{GameFavoriteEntry, GamePrefEntry};
@@ -2873,8 +2873,51 @@ pub fn save_recent_games(path: &Path, recents: &[String]) -> Result<()> {
     write_bytes_atomic(path, out.as_bytes())
 }
 
+/// Sorts `games` using case-insensitive `GameRecord::id` matching so games present in
+/// `custom_order` appear first in that exact order, followed by unlisted/newly discovered
+/// games in default `(category, title, id)` order.
+pub fn apply_custom_game_order(games: &mut [GameRecord], custom_order: &[String]) {
+    let mut rank_by_id: BTreeMap<String, usize> = BTreeMap::new();
+    for raw in custom_order {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let next_rank = rank_by_id.len();
+        rank_by_id
+            .entry(trimmed.to_ascii_lowercase())
+            .or_insert(next_rank);
+    }
+    games.sort_by_cached_key(|g| {
+        let id_lower = g.id.to_ascii_lowercase();
+        let rank = rank_by_id.get(&id_lower).copied().unwrap_or(usize::MAX);
+        (
+            rank,
+            g.category.sort_order(),
+            g.title.to_ascii_lowercase(),
+            g.id.clone(),
+        )
+    });
+}
+
+/// Case-insensitively reorders `favorites` (`GameRecord::id` and `PlatformEntry::id`)
+/// by moving `from_id` to the slot of `to_id`. Returns `true` when order changed.
+pub fn reorder_game_favorites(favorites: &mut Vec<String>, from_id: &str, to_id: &str) -> bool {
+    let next = reorder_order_list(favorites, favorites, from_id, to_id, true);
+    if next == *favorites {
+        return false;
+    }
+    *favorites = next;
+    true
+}
+
+/// Serializes `games-catalog.json` to pretty-printed UTF-8 JSON bytes.
+pub fn serialize_game_catalog_json(catalog: &GameCatalog) -> Result<Vec<u8>> {
+    serde_json::to_vec_pretty(catalog).context("serializing games-catalog.json")
+}
+
 pub fn save_game_catalog(path: &Path, catalog: &GameCatalog) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(catalog).context("serializing games-catalog.json")?;
+    let bytes = serialize_game_catalog_json(catalog)?;
     write_bytes_atomic(path, &bytes)
 }
 
@@ -3710,5 +3753,65 @@ steam:730 | CS2 Bare ID | ACTION |
             GameCategory::Action
         );
         assert_eq!(categorize_game_by_title("ragtag"), GameCategory::Other);
+    }
+
+    #[test]
+    fn apply_custom_game_order_and_reorder_game_favorites_case_insensitive() {
+        let mk_game = |id: &str, title: &str, cat: GameCategory| GameRecord {
+            id: id.to_string(),
+            title: title.to_string(),
+            path: format!("steam://rungameid/{id}"),
+            source: "steam:c".to_string(),
+            source_kind: GameSourceKind::Steam,
+            folder: r"C:\Steam".to_string(),
+            category: cat,
+            arguments: String::new(),
+            working_directory: String::new(),
+            confidence: "platform".to_string(),
+            available: true,
+            aliases: Vec::new(),
+            override_applied: false,
+            steam_install_missing: false,
+            presentation_override: false,
+            hidden: false,
+            favorite: false,
+            is_manual: false,
+            icon_path: None,
+            icon_is_fallback: true,
+        };
+
+        let mut games = vec![
+            mk_game("steam:20", "Zeta", GameCategory::Action),
+            mk_game("steam:10", "Alpha", GameCategory::Rpg),
+            mk_game("hoyo:genshin", "Genshin Impact", GameCategory::Rpg),
+            mk_game("steam:30", "Beta", GameCategory::Action),
+        ];
+
+        // Case-insensitive custom order places listed IDs first, then unlisted in default (category, title, id) order.
+        let custom = vec!["STEAM:30".to_string(), "HOYO:GENSHIN".to_string()];
+        apply_custom_game_order(&mut games, &custom);
+        let ids: Vec<&str> = games.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(ids, vec!["steam:30", "hoyo:genshin", "steam:10", "steam:20"]);
+
+        // Empty custom order restores default (category, title, id) order.
+        apply_custom_game_order(&mut games, &[]);
+        let default_ids: Vec<&str> = games.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(
+            default_ids,
+            vec!["steam:10", "hoyo:genshin", "steam:30", "steam:20"]
+        );
+
+        // Reorder favorites with both GameRecord::id and PlatformEntry::id case-insensitively.
+        let mut favs = vec![
+            "steam:10".to_string(),
+            "platform:steam".to_string(),
+            "hoyo:genshin".to_string(),
+        ];
+        assert!(reorder_game_favorites(&mut favs, "HOYO:GENSHIN", "STEAM:10"));
+        assert_eq!(favs, vec!["hoyo:genshin", "steam:10", "platform:steam"]);
+        assert!(reorder_game_favorites(&mut favs, "hoyo:genshin", "PLATFORM:STEAM"));
+        assert_eq!(favs, vec!["steam:10", "platform:steam", "hoyo:genshin"]);
+        assert!(!reorder_game_favorites(&mut favs, "steam:10", "STEAM:10"));
+        assert!(!reorder_game_favorites(&mut favs, "steam:10", "steam:999"));
     }
 }

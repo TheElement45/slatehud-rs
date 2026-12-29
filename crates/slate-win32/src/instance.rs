@@ -1,19 +1,23 @@
-//! Single-instance mutex guard, second-launch `OpenSettings` IPC message,
+//! Single-instance mutex guard, `OpenSettings` / `Quit` IPC messages,
 //! Start Menu shortcut COM helper (`IShellLinkW` + `IPersistFile`),
 //! per-user Windows Startup (`HKCU\...\Run`) toggle, and release console attachment.
 
 use std::fs;
 use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM,
+};
 use windows::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
 };
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows::Win32::UI::Shell::{
     FOLDERID_Programs, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellLink,
 };
@@ -32,6 +36,8 @@ pub const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\SlateHUD.SingleInstance";
 pub const TRAY_WINDOW_CLASS: &str = "SlateHudTrayMessageWindow";
 /// Registered window message posted by a second GUI launch to open/focus Settings.
 pub const OPEN_SETTINGS_MESSAGE_NAME: &str = "SlateHUD.OpenSettings";
+/// Registered window message posted to request a running instance to quit gracefully.
+pub const QUIT_MESSAGE_NAME: &str = "SlateHUD.Quit";
 
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const AUTOSTART_VALUE_NAME: &str = "SlateHUD";
@@ -41,6 +47,13 @@ const START_MENU_SHORTCUT_FILENAME: &str = "SlateHUD.lnk";
 pub fn register_open_settings_message() -> u32 {
     // SAFETY: static NUL-terminated UTF-16 message name.
     unsafe { RegisterWindowMessageW(w!("SlateHUD.OpenSettings")) }
+}
+
+/// Registers (or retrieves) the system-wide `SlateHUD.Quit` window message ID.
+pub fn register_quit_message() -> u32 {
+    let name_w = HSTRING::from(QUIT_MESSAGE_NAME);
+    // SAFETY: `name_w` is a valid NUL-terminated UTF-16 message name.
+    unsafe { RegisterWindowMessageW(&name_w) }
 }
 
 /// Posts `SlateHUD.OpenSettings` to the already-running instance's hidden tray/message HWND.
@@ -67,6 +80,59 @@ pub fn notify_running_instance_open_settings() -> bool {
         }
         PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)).is_ok()
     }
+}
+
+/// Posts `SlateHUD.Quit` to the already-running instance's hidden tray/message HWND.
+/// Returns `true` if the running instance window was found and the message was queued.
+pub fn signal_existing_instance_quit() -> bool {
+    let class_w = HSTRING::from(TRAY_WINDOW_CLASS);
+    // SAFETY: locating the running SlateHUD hidden message window by class name.
+    let Ok(hwnd) = (unsafe { FindWindowW(PCWSTR(class_w.as_ptr()), PCWSTR::null()) }) else {
+        return false;
+    };
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let msg = register_quit_message();
+    if msg == 0 {
+        return false;
+    }
+    // SAFETY: posting our registered quit IPC message to the running instance's tray HWND.
+    unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)).is_ok() }
+}
+
+fn is_named_mutex_held(name: &str) -> bool {
+    let name_w = HSTRING::from(name);
+    // SAFETY: `name_w` is a valid NUL-terminated UTF-16 mutex name; any opened handle
+    // is closed immediately when `OwnedHandle` drops.
+    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &name_w) } {
+        Ok(handle) => {
+            let _owned = OwnedHandle(handle);
+            true
+        }
+        Err(err) => err.code() == ERROR_ACCESS_DENIED.to_hresult(),
+    }
+}
+
+fn wait_for_named_mutex_release(name: &str, timeout_ms: u64) -> bool {
+    if !is_named_mutex_held(name) {
+        return true;
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(remaining.min(Duration::from_millis(50)));
+        if !is_named_mutex_held(name) {
+            return true;
+        }
+    }
+    !is_named_mutex_held(name)
+}
+
+/// Polls the single-instance mutex in short (~50 ms) sleeps until no running instance
+/// holds it or `timeout_ms` elapses. Returns `true` once the mutex is no longer held.
+pub fn wait_for_single_instance_release(timeout_ms: u64) -> bool {
+    wait_for_named_mutex_release(SINGLE_INSTANCE_MUTEX_NAME, timeout_ms)
 }
 
 /// RAII handle holding the process's single-instance named mutex.
@@ -195,5 +261,40 @@ pub fn attach_parent_console() {
     // SAFETY: harmless best-effort attach; fails silently if launched without a parent console.
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quit_message_registers_non_zero_distinct_id() {
+        assert_eq!(QUIT_MESSAGE_NAME, "SlateHUD.Quit");
+        let quit_msg = register_quit_message();
+        let open_msg = register_open_settings_message();
+        assert_ne!(quit_msg, 0, "RegisterWindowMessageW should return non-zero");
+        assert_ne!(
+            quit_msg, open_msg,
+            "quit and open-settings IPC messages must be distinct"
+        );
+    }
+
+    #[test]
+    fn wait_for_mutex_release_handles_absent_and_released_mutex() {
+        let test_mutex = format!("Local\\SlateHUD.Test.Release.{}", std::process::id());
+        assert!(wait_for_named_mutex_release(&test_mutex, 50));
+
+        let guard = SingleInstanceGuard::acquire(&test_mutex)
+            .expect("acquire test mutex")
+            .expect("first acquire should succeed");
+        assert!(!wait_for_named_mutex_release(&test_mutex, 60));
+
+        drop(guard);
+        assert!(wait_for_named_mutex_release(&test_mutex, 100));
+
+        if !is_named_mutex_held(SINGLE_INSTANCE_MUTEX_NAME) {
+            assert!(wait_for_single_instance_release(50));
+        }
     }
 }

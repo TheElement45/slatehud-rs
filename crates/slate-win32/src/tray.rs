@@ -1,15 +1,20 @@
 //! RAII native Win32 system tray icon with embedded `IDI_APP_ICON`, left-click/double-click
-//! opening Settings, `SlateHUD.OpenSettings` second-launch IPC listener, and streamlined
-//! right-click menu (`Open Settings`, `Reload Layout`, `Start with Windows`, `Quit`).
+//! opening Settings, `SlateHUD.OpenSettings` / `SlateHUD.Quit` IPC listeners, global `RegisterHotKey`
+//! / `WM_HOTKEY` dispatch on the tray HWND thread, and streamlined right-click menu
+//! (`Open Settings`, `Hide/Show HUD`, `Reload Layout`, `Privacy Mode`, `Start with Windows`, `Quit`).
 
 use std::cell::RefCell;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
+use slate_core::{HotkeyAction, HotkeyRegState, HotkeySpec};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
@@ -18,35 +23,52 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics,
     GetWindowLongPtrW, HMENU, IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetMenuDefaultItem, SetWindowLongPtrW, SM_CXSMICON, SM_CYSMICON,
-    SPI_SETWORKAREA, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, UnregisterClassW, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WNDCLASSW, WS_EX_TOOLWINDOW,
+    SM_CXSMICON, SM_CYSMICON, SPI_SETWORKAREA, SetForegroundWindow, SetMenuDefaultItem,
+    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnregisterClassW, WM_APP, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::icons::{OwnedHIcon, load_embedded_icon};
-use crate::instance::{TRAY_WINDOW_CLASS, register_open_settings_message};
+use crate::instance::{
+    TRAY_WINDOW_CLASS, register_open_settings_message, register_quit_message,
+};
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 42;
+const WM_APP_SYNC_HOTKEYS: u32 = WM_APP + 43;
+const WM_APP_SHUTDOWN_TRAY: u32 = WM_APP + 44;
 const CMD_OPEN_SETTINGS: usize = 1001;
 const CMD_RELOAD_LAYOUT: usize = 1002;
 const CMD_TOGGLE_AUTOSTART: usize = 1003;
 const CMD_QUIT: usize = 1004;
 const CMD_TOGGLE_PRIVACY: usize = 1005;
+const CMD_TOGGLE_HUD: usize = 1006;
 const TRAY_ICON_ID: u32 = 1;
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static OPEN_SETTINGS_MSG: AtomicU32 = AtomicU32::new(0);
+static QUIT_MSG: AtomicU32 = AtomicU32::new(0);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+type HotkeyBindingEntry = (HotkeyAction, Result<Option<HotkeySpec>, String>);
+
+#[derive(Default)]
+struct HotkeySyncPayload {
+    bindings: Vec<HotkeyBindingEntry>,
+    suspended: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayEvent {
     OpenSettings,
+    ToggleHudVisibility,
     ReloadLayout,
     TogglePrivacyMode,
     ToggleAutostart,
     DisplayTopologyChanged,
+    Hotkey(HotkeyAction),
+    HotkeysSynced(Vec<(HotkeyAction, HotkeyRegState)>),
     Quit,
 }
 
@@ -143,16 +165,21 @@ impl Drop for NotifyIconGuard {
 struct TrayContext {
     tx: Sender<TrayEvent>,
     tooltip: String,
+    hud_hidden: Arc<AtomicBool>,
     privacy_enabled: Arc<AtomicBool>,
     autostart_enabled: Arc<AtomicBool>,
+    hotkey_payload: Arc<Mutex<HotkeySyncPayload>>,
+    registered_hotkey_ids: RefCell<Vec<i32>>,
     icon_guard: RefCell<NotifyIconGuard>,
 }
 
 /// System tray handle running a dedicated message-only Win32 thread.
 pub struct SystemTray {
     hwnd_raw: Arc<AtomicIsize>,
+    hud_hidden: Arc<AtomicBool>,
     privacy_enabled: Arc<AtomicBool>,
     autostart_enabled: Arc<AtomicBool>,
+    hotkey_payload: Arc<Mutex<HotkeySyncPayload>>,
     events_rx: Receiver<TrayEvent>,
     thread: Option<JoinHandle<()>>,
 }
@@ -160,19 +187,31 @@ pub struct SystemTray {
 impl SystemTray {
     pub fn start(tooltip: impl Into<String>) -> Self {
         let tooltip = tooltip.into();
-        let (tx, events_rx) = bounded::<TrayEvent>(16);
+        let (tx, events_rx) = bounded::<TrayEvent>(32);
         let (ready_tx, ready_rx) = bounded::<isize>(1);
         let hwnd_raw = Arc::new(AtomicIsize::new(0));
+        let hud_hidden = Arc::new(AtomicBool::new(false));
         let privacy_enabled = Arc::new(AtomicBool::new(false));
         let autostart_enabled = Arc::new(AtomicBool::new(false));
+        let hotkey_payload = Arc::new(Mutex::new(HotkeySyncPayload::default()));
         let thread_hwnd = Arc::clone(&hwnd_raw);
+        let thread_hud_hidden = Arc::clone(&hud_hidden);
         let thread_privacy = Arc::clone(&privacy_enabled);
         let thread_autostart = Arc::clone(&autostart_enabled);
+        let thread_hotkeys = Arc::clone(&hotkey_payload);
 
         let thread = thread::Builder::new()
             .name("slate-tray".to_string())
             .spawn(move || {
-                tray_thread_main(tx, tooltip, thread_privacy, thread_autostart, ready_tx);
+                tray_thread_main(
+                    tx,
+                    tooltip,
+                    thread_hud_hidden,
+                    thread_privacy,
+                    thread_autostart,
+                    thread_hotkeys,
+                    ready_tx,
+                );
             })
             .expect("failed to spawn slate-tray thread");
 
@@ -182,11 +221,18 @@ impl SystemTray {
 
         Self {
             hwnd_raw,
+            hud_hidden,
             privacy_enabled,
             autostart_enabled,
+            hotkey_payload,
             events_rx,
             thread: Some(thread),
         }
+    }
+
+    /// Updates the `"Hide HUD"` / `"Show HUD"` label for the tray menu item.
+    pub fn set_hud_hidden(&self, hidden: bool) {
+        self.hud_hidden.store(hidden, Ordering::Release);
     }
 
     /// Updates the checkmark state for the `Privacy Mode` tray menu item.
@@ -199,6 +245,45 @@ impl SystemTray {
         self.autostart_enabled.store(enabled, Ordering::Release);
     }
 
+    /// Replaces desired global hotkey bindings and requests registration sync on the tray HWND thread.
+    pub fn set_hotkeys(&self, bindings: Vec<(HotkeyAction, Result<Option<HotkeySpec>, String>)>) {
+        {
+            let mut guard = self
+                .hotkey_payload
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.bindings = bindings;
+        }
+        self.post_sync_hotkeys();
+    }
+
+    /// Temporarily suspends or resumes global hotkey registration (used while recording chords in Settings).
+    pub fn set_hotkeys_suspended(&self, suspended: bool) {
+        {
+            let mut guard = self
+                .hotkey_payload
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.suspended == suspended {
+                return;
+            }
+            guard.suspended = suspended;
+        }
+        self.post_sync_hotkeys();
+    }
+
+    fn post_sync_hotkeys(&self) {
+        let raw = self.hwnd_raw.load(Ordering::Acquire);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut std::ffi::c_void);
+            // SAFETY: posting our custom `WM_APP_SYNC_HOTKEYS` message to the live tray HWND
+            // so `RegisterHotKey` / `UnregisterHotKey` always execute on the tray thread.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APP_SYNC_HOTKEYS, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     pub fn events(&self) -> &Receiver<TrayEvent> {
         &self.events_rx
     }
@@ -209,10 +294,10 @@ impl Drop for SystemTray {
         let raw = self.hwnd_raw.swap(0, Ordering::AcqRel);
         if raw != 0 {
             let hwnd = HWND(raw as *mut std::ffi::c_void);
-            // SAFETY: posting `WM_CLOSE` to our hidden message-only tray window cleanly
-            // deletes the icon and exits its `GetMessageW` loop.
+            // SAFETY: posting our internal `WM_APP_SHUTDOWN_TRAY` message cleanly unregisters
+            // hotkeys, deletes the tray icon, destroys the owner HWND, and exits `GetMessageW`.
             unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(hwnd), WM_APP_SHUTDOWN_TRAY, WPARAM(0), LPARAM(0));
             }
         }
         if let Some(handle) = self.thread.take() {
@@ -224,8 +309,10 @@ impl Drop for SystemTray {
 fn tray_thread_main(
     tx: Sender<TrayEvent>,
     tooltip: String,
+    hud_hidden: Arc<AtomicBool>,
     privacy_enabled: Arc<AtomicBool>,
     autostart_enabled: Arc<AtomicBool>,
+    hotkey_payload: Arc<Mutex<HotkeySyncPayload>>,
     ready_tx: Sender<isize>,
 ) {
     // SAFETY: retrieving current module handle.
@@ -236,10 +323,12 @@ fn tray_thread_main(
     let hinstance = HINSTANCE(hmodule.0);
 
     // SAFETY: register `TaskbarCreated` once so the icon survives Explorer restarts,
-    // and `SlateHUD.OpenSettings` so a second GUI launch wakes Settings.
+    // `SlateHUD.OpenSettings` so a second GUI launch wakes Settings, and `SlateHUD.Quit`
+    // so `--quit` or the installer can request a graceful shutdown.
     let taskbar_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     TASKBAR_CREATED_MSG.store(taskbar_msg, Ordering::Relaxed);
     OPEN_SETTINGS_MSG.store(register_open_settings_message(), Ordering::Relaxed);
+    QUIT_MSG.store(register_quit_message(), Ordering::Relaxed);
 
     let class_name = HSTRING::from(TRAY_WINDOW_CLASS);
     let wc = WNDCLASSW {
@@ -291,8 +380,11 @@ fn tray_thread_main(
     let ctx = Box::new(TrayContext {
         tx,
         tooltip,
+        hud_hidden,
         privacy_enabled,
         autostart_enabled,
+        hotkey_payload,
+        registered_hotkey_ids: RefCell::new(Vec::new()),
         icon_guard: RefCell::new(NotifyIconGuard {
             hwnd,
             added: false,
@@ -307,6 +399,10 @@ fn tray_thread_main(
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
     }
+
+    // Perform initial hotkey sync on the tray thread after HWND creation.
+    // SAFETY: `ctx_ptr` was just allocated and remains valid until after the message loop exits.
+    sync_registered_hotkeys(hwnd, unsafe { &*ctx_ptr });
 
     let _ = ready_tx.send(hwnd.0 as isize);
 
@@ -330,9 +426,69 @@ fn tray_thread_main(
     }
 }
 
+fn unregister_all_hotkeys(hwnd: HWND, registered_ids: &RefCell<Vec<i32>>) {
+    // Take ownership of the registered ID list and drop the RefCell borrow before Win32 calls.
+    let ids = match registered_ids.try_borrow_mut() {
+        Ok(mut guard) => std::mem::take(&mut *guard),
+        Err(_) => return,
+    };
+    for id in ids {
+        // SAFETY: `id` was registered on this tray `hwnd` on the same thread.
+        let _ = unsafe { UnregisterHotKey(Some(hwnd), id) };
+    }
+}
+
+fn sync_registered_hotkeys(hwnd: HWND, ctx: &TrayContext) {
+    unregister_all_hotkeys(hwnd, &ctx.registered_hotkey_ids);
+
+    // Clone payload and release mutex before calling Win32 APIs.
+    let (bindings, suspended) = {
+        let guard = ctx
+            .hotkey_payload
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (guard.bindings.clone(), guard.suspended)
+    };
+    if suspended || bindings.is_empty() {
+        return;
+    }
+
+    let mut newly_registered = Vec::with_capacity(bindings.len());
+    let mut report = Vec::with_capacity(bindings.len());
+
+    for (action, parsed) in bindings {
+        match parsed {
+            Ok(None) => {
+                report.push((action, HotkeyRegState::Unset));
+            }
+            Err(reason) => {
+                report.push((action, HotkeyRegState::Invalid(reason)));
+            }
+            Ok(Some(spec)) => {
+                let id = action.id();
+                let mods = HOT_KEY_MODIFIERS(spec.modifiers | MOD_NOREPEAT.0);
+                // SAFETY: registering a global hotkey on our own tray HWND from its owning thread.
+                let res = unsafe { RegisterHotKey(Some(hwnd), id, mods, spec.vk) };
+                if res.is_ok() {
+                    newly_registered.push(id);
+                    report.push((action, HotkeyRegState::Active));
+                } else {
+                    report.push((action, HotkeyRegState::Conflict));
+                }
+            }
+        }
+    }
+
+    if let Ok(mut guard) = ctx.registered_hotkey_ids.try_borrow_mut() {
+        *guard = newly_registered;
+    }
+    let _ = ctx.tx.try_send(TrayEvent::HotkeysSynced(report));
+}
+
 fn show_tray_menu(
     hwnd: HWND,
     tx: &Sender<TrayEvent>,
+    hud_hidden: &Arc<AtomicBool>,
     privacy_enabled: &Arc<AtomicBool>,
     autostart_enabled: &Arc<AtomicBool>,
 ) {
@@ -341,6 +497,11 @@ fn show_tray_menu(
         return;
     };
     let menu = OwnedMenu(hmenu);
+    let hud_label = if hud_hidden.load(Ordering::Acquire) {
+        w!("Show HUD")
+    } else {
+        w!("Hide HUD")
+    };
     let privacy_flags = MF_STRING
         | if privacy_enabled.load(Ordering::Acquire) {
             MF_CHECKED
@@ -358,6 +519,7 @@ fn show_tray_menu(
     unsafe {
         let _ = AppendMenuW(menu.0, MF_STRING, CMD_OPEN_SETTINGS, w!("Open Settings"));
         let _ = SetMenuDefaultItem(menu.0, CMD_OPEN_SETTINGS as u32, 0);
+        let _ = AppendMenuW(menu.0, MF_STRING, CMD_TOGGLE_HUD, hud_label);
         let _ = AppendMenuW(menu.0, MF_STRING, CMD_RELOAD_LAYOUT, w!("Reload Layout"));
         let _ = AppendMenuW(menu.0, privacy_flags, CMD_TOGGLE_PRIVACY, w!("Privacy Mode"));
         let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
@@ -393,6 +555,9 @@ fn show_tray_menu(
         CMD_OPEN_SETTINGS => {
             let _ = tx.try_send(TrayEvent::OpenSettings);
         }
+        CMD_TOGGLE_HUD => {
+            let _ = tx.try_send(TrayEvent::ToggleHudVisibility);
+        }
         CMD_RELOAD_LAYOUT => {
             let _ = tx.try_send(TrayEvent::ReloadLayout);
         }
@@ -427,16 +592,23 @@ unsafe extern "system" fn tray_wnd_proc(
             let _ = ctx.tx.try_send(TrayEvent::OpenSettings);
         } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
             // Clone handles and drop `&TrayContext` before entering `TrackPopupMenu`'s nested loop.
-            let (tx, privacy_enabled, autostart_enabled) = {
+            let (tx, hud_hidden, privacy_enabled, autostart_enabled) = {
                 let ctx = unsafe { &*ctx_ptr };
                 (
                     ctx.tx.clone(),
+                    Arc::clone(&ctx.hud_hidden),
                     Arc::clone(&ctx.privacy_enabled),
                     Arc::clone(&ctx.autostart_enabled),
                 )
             };
-            show_tray_menu(hwnd, &tx, &privacy_enabled, &autostart_enabled);
+            show_tray_menu(hwnd, &tx, &hud_hidden, &privacy_enabled, &autostart_enabled);
         }
+        return LRESULT(0);
+    }
+
+    if msg == WM_APP_SYNC_HOTKEYS && !ctx_ptr.is_null() {
+        let ctx = unsafe { &*ctx_ptr };
+        sync_registered_hotkeys(hwnd, ctx);
         return LRESULT(0);
     }
 
@@ -444,6 +616,13 @@ unsafe extern "system" fn tray_wnd_proc(
     if open_settings_msg != 0 && msg == open_settings_msg && !ctx_ptr.is_null() {
         let ctx = unsafe { &*ctx_ptr };
         let _ = ctx.tx.try_send(TrayEvent::OpenSettings);
+        return LRESULT(0);
+    }
+
+    let quit_msg = QUIT_MSG.load(Ordering::Relaxed);
+    if quit_msg != 0 && msg == quit_msg && !ctx_ptr.is_null() {
+        let ctx = unsafe { &*ctx_ptr };
+        let _ = ctx.tx.try_send(TrayEvent::Quit);
         return LRESULT(0);
     }
 
@@ -457,6 +636,16 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 
     match msg {
+        WM_HOTKEY => {
+            if !ctx_ptr.is_null()
+                && let Ok(id) = i32::try_from(wparam.0)
+                && let Some(action) = HotkeyAction::from_id(id)
+            {
+                let ctx = unsafe { &*ctx_ptr };
+                let _ = ctx.tx.try_send(TrayEvent::Hotkey(action));
+            }
+            LRESULT(0)
+        }
         WM_DISPLAYCHANGE => {
             if !ctx_ptr.is_null() {
                 let ctx = unsafe { &*ctx_ptr };
@@ -473,8 +662,18 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         WM_CLOSE => {
             if !ctx_ptr.is_null() {
-                // SAFETY: remove tray icon before destroying its owner HWND; drop borrow first.
+                // External close requests (e.g. Restart Manager / taskkill) must shut down the
+                // GPUI app cleanly rather than destroying the tray HWND and stranding the shell.
                 let ctx = unsafe { &*ctx_ptr };
+                let _ = ctx.tx.try_send(TrayEvent::Quit);
+            }
+            LRESULT(0)
+        }
+        WM_APP_SHUTDOWN_TRAY => {
+            if !ctx_ptr.is_null() {
+                // SAFETY: unregister hotkeys and remove tray icon before destroying owner HWND.
+                let ctx = unsafe { &*ctx_ptr };
+                unregister_all_hotkeys(hwnd, &ctx.registered_hotkey_ids);
                 if let Ok(mut guard) = ctx.icon_guard.try_borrow_mut() {
                     guard.delete();
                 }
@@ -485,6 +684,10 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            if !ctx_ptr.is_null() {
+                let ctx = unsafe { &*ctx_ptr };
+                unregister_all_hotkeys(hwnd, &ctx.registered_hotkey_ids);
+            }
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }

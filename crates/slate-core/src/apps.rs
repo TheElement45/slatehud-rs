@@ -252,6 +252,148 @@ pub fn app_shortcut_key(base_name: &str) -> String {
     sha256_hex(base_name.to_lowercase().as_bytes())
 }
 
+const APPS_FOLDER_URI_PREFIX: &str = "shell:AppsFolder\\";
+
+/// Extracts the trimmed AUMID suffix after `shell:AppsFolder\` (case-insensitive, UTF-8 safe).
+fn apps_folder_suffix(path: &str) -> Option<&str> {
+    let trimmed = path.trim();
+    if trimmed
+        .get(..APPS_FOLDER_URI_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(APPS_FOLDER_URI_PREFIX))
+    {
+        let suffix = trimmed[APPS_FOLDER_URI_PREFIX.len()..].trim();
+        (!suffix.is_empty()).then_some(suffix)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if `path` has a `shell:AppsFolder\` prefix (case-insensitive, non-empty target).
+pub fn is_apps_folder_target(path: &str) -> bool {
+    apps_folder_suffix(path).is_some()
+}
+
+/// Display-name-independent stable key for a `FOLDERID_AppsFolder` Store/MSIX entry:
+/// `SHA256("appsfolder|" + aumid.trim().to_ascii_lowercase())`.
+pub fn appsfolder_entry_key(aumid: &str) -> String {
+    sha256_hex(format!("appsfolder|{}", aumid.trim().to_ascii_lowercase()).as_bytes())
+}
+
+/// Validates a packaged Store/MSIX/UWP AUMID (`<PackageFamilyName>!<AppId>`):
+/// non-empty parts on both sides of `!`, `<PackageName>_<PublisherId>` containing `_` in the
+/// PackageFamilyName segment, and no path separators, quotes, braces, colons, or whitespace.
+/// Selects true Store/MSIX/UWP apps and excludes Win32 Start Menu / Control Panel items.
+pub fn is_packaged_store_aumid(aumid: &str) -> bool {
+    let trimmed = aumid.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '\\' | '/' | '"' | '\'' | '{' | '}' | ':')
+    }) {
+        return false;
+    }
+    let Some((family, app_id)) = trimmed.split_once('!') else {
+        return false;
+    };
+    if family.is_empty() || app_id.is_empty() || app_id.contains('!') {
+        return false;
+    }
+    let Some((pkg_name, publisher_id)) = family.rsplit_once('_') else {
+        return false;
+    };
+    if pkg_name.is_empty() || publisher_id.is_empty() {
+        return false;
+    }
+    let ok_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    family.chars().all(ok_char) && app_id.chars().all(ok_char)
+}
+
+/// Filters out non-user Windows system hosts, inbox framework/codec extensions, unresolved
+/// resource-string display names (`@{...}` / `ms-resource:`), and noise/game-launcher entries
+/// while keeping real user-facing Store/MSIX apps (Terminal, WhatsApp, Spotify, Calculator, etc.).
+pub fn is_noisy_store_app(aumid: &str, display_name: &str) -> bool {
+    let name = display_name.trim();
+    if name.is_empty()
+        || name.starts_with("@{")
+        || name
+            .get(..12)
+            .is_some_and(|p| p.eq_ignore_ascii_case("ms-resource:"))
+        || has_unsafe_shortcut_chars(name)
+        || is_app_noise_name(name)
+        || is_app_game_launcher_name(name)
+    {
+        return true;
+    }
+
+    let raw_aumid = apps_folder_suffix(aumid).unwrap_or(aumid.trim());
+    let family = raw_aumid.split('!').next().unwrap_or(raw_aumid);
+    let pkg = family
+        .rsplit_once('_')
+        .map_or(family, |(p, _)| p)
+        .to_ascii_lowercase();
+    if pkg.is_empty() {
+        return true;
+    }
+
+    const NOISY_EXACT_PACKAGES: &[&str] = &[
+        "microsoft.windows.sechealthui",
+        "microsoft.windows.cloudexperiencehost",
+        "microsoft.windows.startmenuexperiencehost",
+        "microsoft.windows.search",
+        "microsoft.windows.shellexperiencehost",
+        "microsoft.windows.contentdeliverymanager",
+        "microsoft.windows.apprep.chxapp",
+        "microsoft.windows.assignedaccesslockapp",
+        "microsoft.windows.parentalcontrols",
+        "microsoft.windows.peopleexperiencehost",
+        "microsoft.windows.pinningconfirmationdialog",
+        "microsoft.windows.narratorquickstart",
+        "microsoft.windows.capturepicker",
+        "microsoft.windows.xgpuejectdialog",
+        "microsoft.aad.brokerplugin",
+        "microsoft.accountscontrol",
+        "microsoft.asynctextservice",
+        "microsoft.bioenrollment",
+        "microsoft.creddialoghost",
+        "microsoft.ecapp",
+        "microsoft.lockapp",
+        "microsoft.win32webviewhost",
+        "windows.cbspreview",
+        "windows.immersivecontrolpanel",
+        "microsoft.gethelp",
+        "microsoft.getstarted",
+        "microsoft.windowsfeedbackhub",
+        "microsoft.xboxgamingoverlay",
+        "microsoft.xboxidentityprovider",
+        "microsoft.xboxspeechtotextoverlay",
+        "microsoft.gamingservices",
+        "microsoft.services.store.engagement",
+    ];
+    if NOISY_EXACT_PACKAGES.contains(&pkg.as_str()) {
+        return true;
+    }
+
+    const NOISY_PACKAGE_PREFIXES: &[&str] = &[
+        "microsoft.windows.oobenetwork",
+        "microsoft.ui.xaml",
+        "microsoft.vclibs",
+        "microsoft.net.native",
+        "microsoft.windowsappruntime",
+        "microsoft.webmediaextensions",
+        "microsoft.av1videoextension",
+        "microsoft.heifimageextension",
+        "microsoft.hevcvideoextension",
+        "microsoft.mpeg2videoextension",
+        "microsoft.rawimageextension",
+        "microsoft.vp9videoextensions",
+        "microsoft.webpimageextension",
+    ];
+    NOISY_PACKAGE_PREFIXES.iter().any(|prefix| pkg.starts_with(prefix))
+}
+
 /// Cache filename stem for an app icon (versioned so extractor upgrades invalidate stale PNGs).
 pub fn app_icon_cache_hash(path: &str, source: &str, icon_index: i32, mtime_ticks: i64) -> String {
     sha256_hex(
@@ -1006,9 +1148,19 @@ pub fn build_app_entries(
     entries
 }
 
-/// Appends deduplicated Start Menu discoveries and manual app entries onto `entries`
-/// (giving existing `Desktop\Apps` entries higher precedence), applies `Preferences.txt`
-/// overrides, renumbers `id`/`catalog_index`, and re-enforces `APP_MAX_FAVORITES`.
+fn normalized_merge_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(aumid) = apps_folder_suffix(&raw) {
+        format!("shell:appsfolder\\{}", aumid.to_ascii_lowercase())
+    } else {
+        normalize_app_target_key(path)
+    }
+}
+
+/// Appends deduplicated Start Menu / Store discoveries and manual app entries onto `entries`
+/// (giving existing `Desktop\Apps` entries higher precedence), preserves `appsfolder_entry_key`
+/// for `shell:AppsFolder\` entries, applies `Preferences.txt` overrides, renumbers
+/// `id`/`catalog_index`, and re-enforces `APP_MAX_FAVORITES`.
 pub fn merge_extra_app_entries(
     entries: &mut Vec<AppEntry>,
     start_menu_links: &[(String, PathBuf)],
@@ -1026,15 +1178,20 @@ pub fn merge_extra_app_entries(
         .collect();
     let mut seen_paths: BTreeSet<String> = entries
         .iter()
-        .map(|e| normalize_app_target_key(&e.path))
+        .map(|e| normalized_merge_path_key(&e.path))
         .collect();
 
     let mut sorted_sm: Vec<&(String, PathBuf)> = start_menu_links.iter().collect();
-    sorted_sm.sort_by_cached_key(|(a, _)| a.to_ascii_lowercase());
+    sorted_sm.sort_by_cached_key(|(name, path)| {
+        (
+            name.to_ascii_lowercase(),
+            is_apps_folder_target(&path.to_string_lossy()),
+        )
+    });
 
     for (name, path) in sorted_sm {
         let stem_key = name.to_ascii_lowercase();
-        let path_key = normalize_app_target_key(path);
+        let path_key = normalized_merge_path_key(path);
         if seen_stems.contains(&stem_key) || seen_paths.contains(&path_key) {
             continue;
         }
@@ -1055,7 +1212,7 @@ pub fn merge_extra_app_entries(
     }
 
     for manual in manual_entries {
-        let path_key = normalize_app_target_key(&manual.path);
+        let path_key = normalized_merge_path_key(&manual.path);
         if path_key.is_empty() || seen_paths.contains(&path_key) {
             continue;
         }
@@ -1112,7 +1269,10 @@ fn make_app_entry(
     secondary_label: String,
     pref_by_key: &BTreeMap<String, &AppPrefEntry>,
 ) -> AppEntry {
-    let key = app_shortcut_key(name);
+    let key = match apps_folder_suffix(&path.to_string_lossy()) {
+        Some(aumid) => appsfolder_entry_key(aumid),
+        None => app_shortcut_key(name),
+    };
     let (favorite, category, hidden, rank) = if let Some(pref) = pref_by_key.get(&key) {
         let cat = AppCategory::parse(&pref.category).unwrap_or(default_cat);
         (pref.favorite, cat, pref.hidden, pref.rank)
@@ -1163,9 +1323,185 @@ pub fn ordered_app_favorites(entries: &[AppEntry]) -> Vec<&AppEntry> {
     favs
 }
 
+fn order_keys_match(a: &str, b: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+fn normalize_order_key(key: &str, case_insensitive: bool) -> String {
+    if case_insensitive {
+        key.to_ascii_lowercase()
+    } else {
+        key.to_string()
+    }
+}
+
+/// Reorders `from_key` to the position of `to_key` in a canonical list seeded from
+/// `current_order` plus any unseen keys from `visible_keys` (appended in visible order,
+/// deduplicated). Dragging forward places `from_key` right after `to_key`; dragging backward
+/// places `from_key` right before `to_key`. Preserves the relative order of all non-visible /
+/// other-category keys untouched. Returns `current_order` unchanged if `from_key == to_key`
+/// or either key is missing from `visible_keys`.
+pub fn reorder_order_list(
+    visible_keys: &[String],
+    current_order: &[String],
+    from_key: &str,
+    to_key: &str,
+    case_insensitive: bool,
+) -> Vec<String> {
+    let from_trimmed = from_key.trim();
+    let to_trimmed = to_key.trim();
+    if from_trimmed.is_empty()
+        || to_trimmed.is_empty()
+        || order_keys_match(from_trimmed, to_trimmed, case_insensitive)
+    {
+        return current_order.to_vec();
+    }
+
+    let Some(vis_from) = visible_keys
+        .iter()
+        .position(|k| order_keys_match(k.trim(), from_trimmed, case_insensitive))
+    else {
+        return current_order.to_vec();
+    };
+    let Some(vis_to) = visible_keys
+        .iter()
+        .position(|k| order_keys_match(k.trim(), to_trimmed, case_insensitive))
+    else {
+        return current_order.to_vec();
+    };
+    if vis_from == vis_to {
+        return current_order.to_vec();
+    }
+
+    let mut order: Vec<String> = Vec::with_capacity(current_order.len() + visible_keys.len());
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for raw in current_order.iter().chain(visible_keys.iter()) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(normalize_order_key(trimmed, case_insensitive)) {
+            order.push(trimmed.to_string());
+        }
+    }
+
+    let Some(from_idx) = order
+        .iter()
+        .position(|k| order_keys_match(k, from_trimmed, case_insensitive))
+    else {
+        return current_order.to_vec();
+    };
+    let moved = order.remove(from_idx);
+    let Some(to_idx) = order
+        .iter()
+        .position(|k| order_keys_match(k, to_trimmed, case_insensitive))
+    else {
+        order.insert(from_idx, moved);
+        return current_order.to_vec();
+    };
+
+    let insert_idx = if vis_from < vis_to {
+        to_idx + 1
+    } else {
+        to_idx
+    };
+    order.insert(insert_idx, moved);
+    order
+}
+
+/// Parses a line-based order file (`apps-order.txt` / `games-order.txt`): one stable key/ID
+/// per non-empty trimmed line (ignoring UTF-8 BOM and `#` comments), deduplicated preserving
+/// first occurrence.
+pub fn parse_order_file(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim_start_matches('\u{feff}').trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Serializes an order list into a line-based file: one trimmed non-empty key/ID per line
+/// (`\n`-terminated when non-empty), deduplicated preserving first occurrence.
+pub fn serialize_order_file(keys: &[String]) -> String {
+    let mut out = String::new();
+    let mut seen = BTreeSet::new();
+    for raw in keys {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Sorts `entries` so keys present in `custom_order` appear first in that exact order,
+/// followed by any unlisted/newly discovered entries preserving their existing relative order,
+/// and renumbers `catalog_index` cleanly (`0..entries.len()`).
+pub fn apply_custom_app_order(entries: &mut [AppEntry], custom_order: &[String]) {
+    let mut rank_by_key: BTreeMap<&str, usize> = BTreeMap::new();
+    for raw in custom_order {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let next_rank = rank_by_key.len();
+        rank_by_key.entry(trimmed).or_insert(next_rank);
+    }
+    if !rank_by_key.is_empty() {
+        entries.sort_by_key(|e| {
+            rank_by_key
+                .get(e.key.as_str())
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+    }
+    for (idx, entry) in entries.iter_mut().enumerate() {
+        entry.catalog_index = idx;
+    }
+}
+
+/// Reorders pinned Apps Hub favorites directly by stable `AppEntry::key`, updating favorite
+/// `rank` values deterministically to `0..n`. Returns `true` when order changed.
+pub fn reorder_app_favorites(entries: &mut [AppEntry], from_key: &str, to_key: &str) -> bool {
+    let visible_keys: Vec<String> = ordered_app_favorites(entries)
+        .into_iter()
+        .map(|e| e.key.clone())
+        .collect();
+    let next_keys = reorder_order_list(&visible_keys, &visible_keys, from_key, to_key, false);
+    if next_keys == visible_keys {
+        return false;
+    }
+    for (idx, key) in next_keys.iter().enumerate() {
+        if let Some(entry) = entries.iter_mut().find(|e| e.key == *key) {
+            entry.rank = idx as u32;
+        }
+    }
+    true
+}
+
+/// Serializes `apps-catalog.json` to pretty-printed UTF-8 JSON bytes.
+pub fn serialize_app_catalog_json(catalog: &AppCatalog) -> Result<Vec<u8>> {
+    serde_json::to_vec_pretty(catalog).context("serializing apps-catalog.json")
+}
+
 /// Saves `apps-catalog.json` atomically.
 pub fn save_app_catalog(path: &Path, catalog: &AppCatalog) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(catalog).context("serializing apps-catalog.json")?;
+    let bytes = serialize_app_catalog_json(catalog)?;
     write_bytes_atomic(path, &bytes)
 }
 
@@ -1416,5 +1752,397 @@ mod tests {
         assert!(!is_uwp_appsfolder_target("shell:AppsFolder\\"));
         assert!(is_uwp_appsfolder_target("SHELL:appsfolder\\App中文"));
         assert!(is_uwp_appsfolder_target("Microsoft.WindowsStore_8wekyb3d8bbwe!App"));
+    }
+
+    #[test]
+    fn apps_folder_target_key_and_packaged_aumid_helpers() {
+        assert!(is_apps_folder_target(
+            r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
+        ));
+        assert!(is_apps_folder_target(
+            r"  SHELL:APPSFOLDER\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify  "
+        ));
+        assert!(!is_apps_folder_target(r"shell:AppsFolder\"));
+        assert!(!is_apps_folder_target(r"shell:AppsFolder\   "));
+        assert!(!is_apps_folder_target(r"C:\Windows\notepad.exe"));
+        assert!(!is_apps_folder_target("中文应用路径测试没有叹号"));
+
+        // Deterministic & case/whitespace-insensitive `appsfolder_entry_key`.
+        let k1 = appsfolder_entry_key("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App");
+        let k2 = appsfolder_entry_key("  MICROSOFT.WINDOWSTERMINAL_8WEKYB3D8BBWE!APP ");
+        assert_eq!(k1, k2);
+        assert_eq!(k1.len(), 64);
+        assert_eq!(
+            k1,
+            sha256_hex(b"appsfolder|microsoft.windowsterminal_8wekyb3d8bbwe!app")
+        );
+        assert_ne!(k1, app_shortcut_key("Windows Terminal"));
+
+        // Valid packaged Store/MSIX AUMIDs.
+        for valid in [
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+            "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App",
+            "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            "CanonicalGroupLimited.Ubuntu22.04LTS_79rhkp1fndgsc!ubuntu2204",
+        ] {
+            assert!(
+                is_packaged_store_aumid(valid),
+                "expected packaged Store AUMID: {valid}"
+            );
+        }
+
+        // Win32 exe paths, shell GUIDs, quoted strings, and malformed AUMIDs are rejected.
+        for invalid in [
+            "",
+            "   ",
+            r"C:\Windows\System32\notepad.exe",
+            r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\notepad.exe",
+            r"{6D809377-6AF0-444B-8957-A3773F02200E}\Foo_Bar!App",
+            "Microsoft.AutoGenerated.{12345678-1234-1234-1234-1234567890AB}",
+            "Chrome",
+            "com.squirrel.Discord.Discord",
+            "NoUnderscore!App",
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe",
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!",
+            "!App",
+            "_8wekyb3d8bbwe!App",
+            "Microsoft.WindowsTerminal_!App",
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App!Extra",
+            r#""Microsoft.WindowsTerminal_8wekyb3d8bbwe!App""#,
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App/Sub",
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App Sub",
+        ] {
+            assert!(
+                !is_packaged_store_aumid(invalid),
+                "expected rejection for non-packaged AUMID: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn noisy_store_app_filter_removes_hosts_and_keeps_user_apps() {
+        for (aumid, name) in [
+            ("Microsoft.Windows.SecHealthUI_cw5n1h2txyewy!SecHealthUI", "Windows Security"),
+            ("Microsoft.Windows.CloudExperienceHost_cw5n1h2txyewy!App", "Cloud Experience"),
+            ("Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy!App", "Start"),
+            ("Microsoft.Windows.Search_cw5n1h2txyewy!CortanaUI", "Search"),
+            ("Microsoft.Windows.ShellExperienceHost_cw5n1h2txyewy!App", "Shell Host"),
+            ("Microsoft.Windows.ContentDeliveryManager_cw5n1h2txyewy!App", "Content Delivery"),
+            ("Microsoft.Windows.OOBENetworkCaptivePortal_cw5n1h2txyewy!App", "Captive Portal"),
+            ("Microsoft.Windows.Apprep.ChxApp_cw5n1h2txyewy!App", "SmartScreen"),
+            ("Microsoft.Windows.AssignedAccessLockApp_cw5n1h2txyewy!App", "Assigned Access"),
+            ("Microsoft.Windows.ParentalControls_cw5n1h2txyewy!App", "Family Safety"),
+            ("Microsoft.Windows.PeopleExperienceHost_cw5n1h2txyewy!App", "People"),
+            ("Microsoft.Windows.PinningConfirmationDialog_cw5n1h2txyewy!App", "Pinning"),
+            ("Microsoft.Windows.NarratorQuickStart_8wekyb3d8bbwe!App", "Narrator"),
+            ("Microsoft.BioEnrollment_cw5n1h2txyewy!App", "Windows Hello"),
+            ("Microsoft.CredDialogHost_cw5n1h2txyewy!App", "Credential Dialog"),
+            ("Microsoft.ECApp_8wekyb3d8bbwe!App", "Eye Control"),
+            ("Microsoft.LockApp_cw5n1h2txyewy!WindowsDefaultLockScreen", "Lock"),
+            ("Microsoft.Win32WebViewHost_cw5n1h2txyewy!DPI.PerMonitorAware", "WebView Host"),
+            ("Windows.CBSPreview_cw5n1h2txyewy!App", "CBS Preview"),
+            ("Windows.ImmersiveControlPanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel", "Settings"),
+            ("Microsoft.GetHelp_8wekyb3d8bbwe!App", "Get Help"),
+            ("Microsoft.Getstarted_8wekyb3d8bbwe!App", "Tips"),
+            ("Microsoft.WindowsFeedbackHub_8wekyb3d8bbwe!App", "Feedback Hub"),
+            ("Microsoft.XboxGamingOverlay_8wekyb3d8bbwe!App", "Game Bar"),
+            ("Microsoft.XboxIdentityProvider_8wekyb3d8bbwe!App", "Xbox Identity Provider"),
+            ("Microsoft.XboxSpeechToTextOverlay_8wekyb3d8bbwe!App", "Xbox Speech"),
+            ("Microsoft.GamingServices_8wekyb3d8bbwe!App", "Gaming Services"),
+            ("Microsoft.Services.Store.Engagement_8wekyb3d8bbwe!App", "Store Engagement"),
+            ("Microsoft.UI.Xaml.2.8_8wekyb3d8bbwe!App", "UI Xaml"),
+            ("Microsoft.VCLibs.140.00_8wekyb3d8bbwe!App", "VCLibs"),
+            ("Microsoft.NET.Native.Framework.2.2_8wekyb3d8bbwe!App", ".NET Native"),
+            ("Microsoft.WebMediaExtensions_8wekyb3d8bbwe!App", "Web Media Extensions"),
+            ("Microsoft.AV1VideoExtension_8wekyb3d8bbwe!App", "AV1 Video Extension"),
+            ("Microsoft.HEIFImageExtension_8wekyb3d8bbwe!App", "HEIF Image Extensions"),
+            ("Microsoft.VP9VideoExtensions_8wekyb3d8bbwe!App", "VP9 Video Extensions"),
+            ("Microsoft.WebpImageExtension_8wekyb3d8bbwe!App", "Webp Image Extensions"),
+            ("Contoso.SomeApp_8wekyb3d8bbwe!App", ""),
+            ("Contoso.SomeApp_8wekyb3d8bbwe!App", "   "),
+            ("Contoso.SomeApp_8wekyb3d8bbwe!App", "@{Contoso.SomeApp_1.0?ms-resource://AppName}"),
+            ("Contoso.SomeApp_8wekyb3d8bbwe!App", "ms-resource:DisplayName"),
+        ] {
+            assert!(
+                is_noisy_store_app(aumid, name),
+                "expected noisy store app to be filtered: {aumid} / {name:?}"
+            );
+        }
+
+        for (aumid, name) in [
+            ("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", "Windows Terminal"),
+            ("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", "WhatsApp"),
+            ("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", "Spotify"),
+            ("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "Calculator"),
+            ("Microsoft.Paint_8wekyb3d8bbwe!App", "Paint"),
+            ("Microsoft.Windows.Photos_8wekyb3d8bbwe!App", "Photos"),
+            ("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", "Notepad"),
+            ("Microsoft.ScreenSketch_8wekyb3d8bbwe!App", "Snipping Tool"),
+            ("Microsoft.WindowsAlarms_8wekyb3d8bbwe!App", "Clock"),
+            ("Microsoft.WindowsStore_8wekyb3d8bbwe!App", "Microsoft Store"),
+            ("Microsoft.PowerToys_8wekyb3d8bbwe!PowerToys", "PowerToys"),
+        ] {
+            assert!(
+                !is_noisy_store_app(aumid, name),
+                "expected useful Store/MSIX app to be preserved: {aumid} / {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_extra_app_entries_preserves_appsfolder_key_prefs_and_dedups() {
+        let term_aumid = "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App";
+        let wa_aumid = "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App";
+        let spot_aumid = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify";
+        let calc_aumid = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+
+        // Seed existing entries: one Start Menu `.lnk` (matching stem "WhatsApp") and one
+        // existing `shell:AppsFolder\` entry (matching target with different display name).
+        let mut entries = vec![
+            AppEntry {
+                id: "App01".to_string(),
+                key: app_shortcut_key("WhatsApp"),
+                name: "WhatsApp".to_string(),
+                label: "WhatsApp".to_string(),
+                path: PathBuf::from(
+                    r"C:\Users\Test\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\WhatsApp.lnk",
+                ),
+                category: AppCategory::Communication,
+                favorite: false,
+                rank: 0,
+                hidden: false,
+                catalog_index: 0,
+                icon_path: None,
+                icon_is_fallback: true,
+                secondary_path: None,
+                secondary_label: String::new(),
+                is_manual: false,
+            },
+            AppEntry {
+                id: "App02".to_string(),
+                key: appsfolder_entry_key(spot_aumid),
+                name: "Spotify Music".to_string(),
+                label: "Spotify Music".to_string(),
+                path: PathBuf::from(format!(r"shell:AppsFolder\{spot_aumid}")),
+                category: AppCategory::Creative,
+                favorite: false,
+                rank: 0,
+                hidden: false,
+                catalog_index: 1,
+                icon_path: None,
+                icon_is_fallback: true,
+                secondary_path: None,
+                secondary_label: String::new(),
+                is_manual: false,
+            },
+        ];
+
+        let extra_links = vec![
+            // Duplicate by stem against existing Start Menu `.lnk` -> must be skipped.
+            (
+                "whatsapp".to_string(),
+                PathBuf::from(format!(r"shell:AppsFolder\{wa_aumid}")),
+            ),
+            // Duplicate by normalized target against existing Spotify entry -> must be skipped.
+            (
+                "Spotify".to_string(),
+                PathBuf::from(format!(r"SHELL:APPSFOLDER\{}", spot_aumid.to_ascii_uppercase())),
+            ),
+            // New Store entry with Preferences override keyed by `appsfolder_entry_key`.
+            (
+                "Windows Terminal".to_string(),
+                PathBuf::from(format!(r"shell:AppsFolder\{term_aumid}")),
+            ),
+            // Same stem appearing in both COM and Start Menu `.lnk` inside `extra_links` -> `.lnk` wins.
+            (
+                "Calculator".to_string(),
+                PathBuf::from(format!(r"shell:AppsFolder\{calc_aumid}")),
+            ),
+            (
+                "Calculator".to_string(),
+                PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Calculator.lnk"),
+            ),
+        ];
+
+        let prefs = vec![AppPrefEntry {
+            key: appsfolder_entry_key(term_aumid),
+            favorite: true,
+            category: "Development".to_string(),
+            hidden: false,
+            rank: 2,
+        }];
+
+        merge_extra_app_entries(&mut entries, &extra_links, &[], &prefs);
+
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.name.eq_ignore_ascii_case("WhatsApp"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.path.to_string_lossy().to_ascii_lowercase().contains("spotify"))
+                .count(),
+            1
+        );
+
+        let term = entries
+            .iter()
+            .find(|e| e.name == "Windows Terminal")
+            .unwrap();
+        assert_eq!(term.key, appsfolder_entry_key(term_aumid));
+        assert!(term.favorite);
+        assert_eq!(term.category, AppCategory::Development);
+        assert_eq!(term.rank, 2);
+
+        let calc = entries.iter().find(|e| e.name == "Calculator").unwrap();
+        assert!(calc.path.to_string_lossy().ends_with("Calculator.lnk"));
+    }
+
+    #[test]
+    fn reorder_order_list_handles_forward_backward_subsets_and_invalid_keys() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        // Forward drag (from before to -> places from right after to).
+        let vis = s(&["a", "b", "c", "d"]);
+        assert_eq!(
+            reorder_order_list(&vis, &[], "a", "c", false),
+            s(&["b", "c", "a", "d"])
+        );
+        // Forward adjacent swap.
+        assert_eq!(
+            reorder_order_list(&vis, &[], "a", "b", false),
+            s(&["b", "a", "c", "d"])
+        );
+        // Backward drag (from after to -> places from right before to).
+        assert_eq!(
+            reorder_order_list(&vis, &[], "d", "b", false),
+            s(&["a", "d", "b", "c"])
+        );
+        // Backward adjacent swap.
+        assert_eq!(
+            reorder_order_list(&vis, &[], "b", "a", false),
+            s(&["b", "a", "c", "d"])
+        );
+
+        // Same-item and missing-key no-ops preserve current_order unchanged.
+        let cur = s(&["x", "y"]);
+        assert_eq!(reorder_order_list(&vis, &cur, "a", "a", false), cur);
+        assert_eq!(reorder_order_list(&vis, &cur, "a", "missing", false), cur);
+        assert_eq!(reorder_order_list(&vis, &cur, "missing", "a", false), cur);
+
+        // Filtered category subset preserves non-visible / other-category items untouched.
+        let mixed_cur = s(&["h1", "v1", "h2", "v2", "h3", "v3", "h4"]);
+        let subset = s(&["v1", "v2", "v3"]);
+        let fwd = reorder_order_list(&subset, &mixed_cur, "v1", "v3", false);
+        assert_eq!(fwd, s(&["h1", "h2", "v2", "h3", "v3", "v1", "h4"]));
+        let bwd = reorder_order_list(&subset, &mixed_cur, "v3", "v1", false);
+        assert_eq!(bwd, s(&["h1", "v3", "v1", "h2", "v2", "h3", "h4"]));
+
+        // Case-insensitive matching.
+        let ci_vis = s(&["steam:1", "Steam:2", "STEAM:3"]);
+        let ci_cur = s(&["steam:1", "steam:2"]);
+        let ci_res = reorder_order_list(&ci_vis, &ci_cur, "STEAM:3", "STEAM:1", true);
+        assert_eq!(ci_res, s(&["STEAM:3", "steam:1", "steam:2"]));
+        assert_eq!(
+            reorder_order_list(&ci_vis, &ci_cur, "steam:1", "STEAM:1", true),
+            ci_cur
+        );
+    }
+
+    #[test]
+    fn order_file_parse_serialize_round_trip_and_dedup() {
+        let raw = "\u{feff}  k1  \r\n\n# comment\nk2\nk1\n  k3\t\nk2\n";
+        let parsed = parse_order_file(raw);
+        assert_eq!(parsed, vec!["k1", "k2", "k3"]);
+
+        let serialized = serialize_order_file(&[
+            " k1 ".to_string(),
+            "".to_string(),
+            "k2".to_string(),
+            "k1".to_string(),
+            "k3".to_string(),
+        ]);
+        assert_eq!(serialized, "k1\nk2\nk3\n");
+        assert_eq!(parse_order_file(&serialized), vec!["k1", "k2", "k3"]);
+        assert_eq!(serialize_order_file(&[]), "");
+        assert!(parse_order_file("").is_empty());
+    }
+
+    #[test]
+    fn apply_custom_app_order_and_reorder_app_favorites() {
+        let mk = |name: &str, cat: AppCategory, fav: bool, rank: u32, idx: usize| AppEntry {
+            id: format!("App{:02}", idx + 1),
+            key: app_shortcut_key(name),
+            name: name.to_string(),
+            label: name.to_string(),
+            path: PathBuf::from(format!(r"C:\Apps\{name}.lnk")),
+            category: cat,
+            favorite: fav,
+            rank,
+            hidden: false,
+            catalog_index: idx,
+            icon_path: None,
+            icon_is_fallback: true,
+            secondary_path: None,
+            secondary_label: String::new(),
+            is_manual: false,
+        };
+
+        let mut entries = vec![
+            mk("Alpha", AppCategory::Utilities, true, 1, 0),
+            mk("Beta", AppCategory::Utilities, true, 2, 1),
+            mk("Gamma", AppCategory::Utilities, true, 3, 2),
+            mk("Delta", AppCategory::Utilities, false, 0, 3),
+        ];
+
+        // Custom order puts Gamma then Alpha first, keeping unlisted Beta and Delta in existing order.
+        let order = vec![app_shortcut_key("Gamma"), app_shortcut_key("Alpha")];
+        apply_custom_app_order(&mut entries, &order);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["Gamma", "Alpha", "Beta", "Delta"]);
+        let indices: Vec<usize> = entries.iter().map(|e| e.catalog_index).collect();
+        assert_eq!(indices, vec![0, 1, 2, 3]);
+
+        // Reorder favorites backward: Gamma onto Alpha -> [Gamma, Alpha, Beta] with ranks 0..3.
+        assert!(reorder_app_favorites(
+            &mut entries,
+            &app_shortcut_key("Gamma"),
+            &app_shortcut_key("Alpha")
+        ));
+        let fav_names: Vec<(&str, u32)> = ordered_app_favorites(&entries)
+            .into_iter()
+            .map(|e| (e.name.as_str(), e.rank))
+            .collect();
+        assert_eq!(fav_names, vec![("Gamma", 0), ("Alpha", 1), ("Beta", 2)]);
+
+        // Reorder favorites forward: Gamma onto Beta -> [Alpha, Beta, Gamma] with ranks 0..3.
+        assert!(reorder_app_favorites(
+            &mut entries,
+            &app_shortcut_key("Gamma"),
+            &app_shortcut_key("Beta")
+        ));
+        let fav_names2: Vec<(&str, u32)> = ordered_app_favorites(&entries)
+            .into_iter()
+            .map(|e| (e.name.as_str(), e.rank))
+            .collect();
+        assert_eq!(fav_names2, vec![("Alpha", 0), ("Beta", 1), ("Gamma", 2)]);
+
+        // Same key or non-favorite key returns false cleanly.
+        assert!(!reorder_app_favorites(
+            &mut entries,
+            &app_shortcut_key("Alpha"),
+            &app_shortcut_key("Alpha")
+        ));
+        assert!(!reorder_app_favorites(
+            &mut entries,
+            &app_shortcut_key("Delta"),
+            &app_shortcut_key("Alpha")
+        ));
     }
 }

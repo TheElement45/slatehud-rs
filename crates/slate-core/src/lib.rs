@@ -4,6 +4,7 @@ pub mod apps;
 pub mod config;
 pub mod display;
 pub mod games;
+pub mod hotkey;
 pub mod layout;
 pub mod media;
 pub mod migrate;
@@ -16,15 +17,18 @@ pub use apps::{
     APP_CATALOG_VERSION, APP_ICON_CACHE_VERSION, APP_MAX_FAVORITES, AppCatalog, AppCategory,
     AppEntry, AppShortcutRow, DOTNET_TICKS_UNIX_OFFSET, ImportLedger, MANUAL_APPS_SCHEMA_VERSION,
     ManualAppEntry, ManualAppsFile, UrlShortcutInfo, app_icon_cache_hash, app_shortcut_key,
-    build_app_entries, categorize_app, dedup_manual_apps, default_manual_apps_path,
-    enforce_app_favorite_cap, expand_env_vars, format_apps_preferences, format_shortcuts_csv,
-    has_unsafe_shortcut_chars, is_allowed_app_target_ext, is_app_game_launcher_name,
-    is_app_noise_name, is_eligible_app_url_target, is_excluded_app_target_exe,
-    is_excluded_start_menu_subdir, is_excluded_start_menu_target_exe, is_start_menu_noise_name,
-    is_uwp_appsfolder_target, load_app_catalog, load_manual_apps, manual_app_key,
-    merge_extra_app_entries, normalize_app_target_key, normalize_dir_key, ordered_app_favorites,
-    parse_icon_location, parse_shortcuts_csv, parse_url_shortcut_ini, remove_manual_app,
-    save_app_catalog, save_apps_preferences, save_manual_apps, sha256_hex, upsert_manual_app,
+    apply_custom_app_order, appsfolder_entry_key, build_app_entries, categorize_app,
+    dedup_manual_apps, default_manual_apps_path, enforce_app_favorite_cap, expand_env_vars,
+    format_apps_preferences, format_shortcuts_csv, has_unsafe_shortcut_chars,
+    is_allowed_app_target_ext, is_app_game_launcher_name, is_app_noise_name,
+    is_apps_folder_target, is_eligible_app_url_target, is_excluded_app_target_exe,
+    is_excluded_start_menu_subdir, is_excluded_start_menu_target_exe, is_noisy_store_app,
+    is_packaged_store_aumid, is_start_menu_noise_name, is_uwp_appsfolder_target, load_app_catalog,
+    load_manual_apps, manual_app_key, merge_extra_app_entries, normalize_app_target_key,
+    normalize_dir_key, ordered_app_favorites, parse_icon_location, parse_order_file,
+    parse_shortcuts_csv, parse_url_shortcut_ini, remove_manual_app, reorder_app_favorites,
+    reorder_order_list, save_app_catalog, save_apps_preferences, save_manual_apps,
+    serialize_app_catalog_json, serialize_order_file, sha256_hex, upsert_manual_app,
 };
 pub use config::{
     AppsSourceMode, Config, ConfigLoader, CustomDnsEntry, DEFAULT_CARD_CORNER_RADIUS,
@@ -59,9 +63,9 @@ pub use games::{
     GameOverrideRule, GameRecord, GameSourceKind, GameTargetChoice, GenreCache, GenreCacheEntry,
     HoyoGameInfo, MANUAL_GAMES_SCHEMA_VERSION, ManualGameEntry, ManualGamesFile, PinnedGameItem,
     PlatformEntry, ResolvedOverride, RiotClientInstalls, RiotProductInfo, SourceScanResult,
-    SteamManifest, XboxGameConfig, apply_game_override, battlenet_slug, categorize_game_by_title,
-    choose_game_target, clamp_favorite_limit, clean_game_title, clean_steam_title,
-    dedup_manual_games, default_manual_games_path, extract_battlenet_uid,
+    SteamManifest, XboxGameConfig, apply_custom_game_order, apply_game_override, battlenet_slug,
+    categorize_game_by_title, choose_game_target, clamp_favorite_limit, clean_game_title,
+    clean_steam_title, dedup_manual_games, default_manual_games_path, extract_battlenet_uid,
     filter_available_platforms, format_game_favorites, format_game_override_rule,
     format_game_preferences, format_riot_launch_args, game_icon_cache_hash, game_id,
     is_battlenet_client_entry, is_battlenet_uninstall_string, is_excluded_game_exe,
@@ -74,10 +78,16 @@ pub use games::{
     parse_excluded_drives, parse_game_overrides_rules, parse_launcher_ini_target,
     parse_microsoft_game_config, parse_riot_client_installs_json, parse_riot_uninstall_product,
     parse_steam_appmanifest_acf, parse_steam_library_folders_vdf, parse_steam_store_category_json,
-    parse_steamspy_category_json, push_recent_game, remove_manual_game, resolve_metadata_category,
-    resolve_pinned_favorites, sanitize_override_field, save_game_catalog, save_game_favorites,
-    save_game_preferences, save_manual_games, save_recent_games, score_game_exe, source_id,
-    upsert_manual_game, xbox_game_display_title, xbox_game_id,
+    parse_steamspy_category_json, push_recent_game, remove_manual_game, reorder_game_favorites,
+    resolve_metadata_category, resolve_pinned_favorites, sanitize_override_field,
+    save_game_catalog, save_game_favorites, save_game_preferences, save_manual_games,
+    save_recent_games, score_game_exe, serialize_game_catalog_json, source_id, upsert_manual_game,
+    xbox_game_display_title, xbox_game_id,
+};
+pub use hotkey::{
+    HotkeyAction, HotkeyRegState, HotkeySpec, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    MOD_WIN, default_hotkey_states, format_hotkey, is_f13_to_f24, normalize_hotkey_string,
+    parse_hotkey, parse_key_token,
 };
 pub use media::{
     ARTWORK_HTTP_TIMEOUT_MS, ARTWORK_MAX_REDIRECTS, AudioEndpointState, COVER_CACHE_KEEP_NEWEST,

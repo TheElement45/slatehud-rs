@@ -37,18 +37,19 @@ pub use icons::{
     gc_icon_cache, load_embedded_icon, set_window_immersive_dark_mode,
 };
 pub use instance::{
-    OPEN_SETTINGS_MESSAGE_NAME, SINGLE_INSTANCE_MUTEX_NAME, SingleInstanceGuard, TRAY_WINDOW_CLASS,
-    attach_parent_console, install_start_menu_shortcut, is_autostart_enabled,
-    is_start_menu_shortcut_installed, notify_running_instance_open_settings,
-    register_open_settings_message, remove_start_menu_shortcut, set_autostart_enabled,
-    start_menu_shortcut_path,
+    OPEN_SETTINGS_MESSAGE_NAME, QUIT_MESSAGE_NAME, SINGLE_INSTANCE_MUTEX_NAME,
+    SingleInstanceGuard, TRAY_WINDOW_CLASS, attach_parent_console, install_start_menu_shortcut,
+    is_autostart_enabled, is_start_menu_shortcut_installed, notify_running_instance_open_settings,
+    register_open_settings_message, register_quit_message, remove_start_menu_shortcut,
+    set_autostart_enabled, signal_existing_instance_quit, start_menu_shortcut_path,
+    wait_for_single_instance_release,
 };
 pub use launcher::{
     launch_app_or_uri, open_folder, pick_app_target, pick_config_export_json,
     pick_config_import_json, pick_game_target_exe, pick_manual_game_target, reveal_in_explorer,
 };
 pub use media::MediaEngine;
-pub use network::{NetworkMonitor, icmp_ping_ipv4};
+pub use network::{NetworkMonitor, PingWorker, icmp_ping_ipv4};
 pub use scanners::{
     AppScanOptions, AppScanReport, GameScanOptions, GameScanReport, LegacyScanSettings,
     LnkShortcutInfo, apply_desktop_tidy, default_common_start_menu_programs_dir,

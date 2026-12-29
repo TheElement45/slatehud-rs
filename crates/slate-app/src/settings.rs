@@ -13,30 +13,32 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use gpui::{
-    AnyWindowHandle, App, AsyncApp, Bounds, Context, Entity, FocusHandle, FontWeight, Hsla, Image,
-    ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels,
-    Render, ScrollHandle, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, canvas, div, fill, img, point, prelude::*, px, size,
+    AnyWindowHandle, App, AsyncApp, Bounds, Context, DisplayId, Entity, FocusHandle, FontWeight,
+    Hsla, Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    Pixels, PlatformDisplay, Render, ScrollHandle, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowOptions, canvas, div, fill, img, point, prelude::*, px, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slate_core::{
-    AppsSourceMode, CardId, Config, DiskDisplayMode, DiskIoScale, FullscreenState, LayoutPlacement,
-    MAX_CARD_CORNER_RADIUS, MAX_CARD_OPACITY_PCT, MIN_CARD_OPACITY_PCT, MonitorInfo, OpacityPreset,
-    QuickPreset, Rgba as CoreRgba, SecondaryContrast, SensorProvider, StatCardStyle, ThemeId,
-    TrafficScale, UiScale, VisualizerDecay, VisualizerStyle, find_monitor_by_id,
-    monitor_dpi_scale, normalize_accent_hex, parse_accent_hex, parse_custom_dns_input,
+    AppsSourceMode, CardId, Config, DiskDisplayMode, DiskIoScale, FullscreenState, HotkeyAction,
+    HotkeyRegState, HotkeySpec, LayoutPlacement, MAX_CARD_CORNER_RADIUS, MAX_CARD_OPACITY_PCT,
+    MIN_CARD_OPACITY_PCT, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MonitorInfo, OpacityPreset,
+    PixelRect, QuickPreset, Rgba as CoreRgba, SecondaryContrast, SensorProvider, StatCardStyle,
+    ThemeId, TrafficScale, UiScale, VisualizerDecay, VisualizerStyle, find_monitor_by_id,
+    format_hotkey, is_f13_to_f24, monitor_dpi_scale, normalize_accent_hex, parse_accent_hex,
+    parse_custom_dns_input, parse_key_token,
 };
 use slate_win32::{
-    WindowIconGuard, apply_window_icon, bring_window_to_foreground, center_window_on_work_area,
-    is_autostart_enabled, is_start_menu_shortcut_installed, open_folder, repin_all_widgets,
-    set_autostart_enabled, set_window_immersive_dark_mode, start_menu_shortcut_path,
+    SystemTray, WindowIconGuard, apply_window_icon, bring_window_to_foreground,
+    center_window_on_work_area, is_autostart_enabled, is_start_menu_shortcut_installed,
+    open_folder, set_autostart_enabled, set_window_immersive_dark_mode, start_menu_shortcut_path,
 };
 
 use crate::state::{
     AppState, DNS_PRESETS, ShortcutTaskResult, apply_desktop_tidy_async, flush_pending_config_save,
-    monitor_stable_id, mutate_config, mutate_config_deferred_save, notify_all_cards, notify_card,
-    refresh_cards_after_uncover, reset_config_to_defaults, resolve_active_monitor,
-    sync_all_viewports, toggle_apps_auto_import, toggle_desktop_tidy,
+    monitor_stable_id, mutate_config, mutate_config_deferred_save, notify_card,
+    reload_layout_shell, reset_config_to_defaults, resolve_active_monitor, toggle_apps_auto_import,
+    toggle_desktop_tidy,
 };
 use crate::text_input::{InlineTextInput, TextInputOptions};
 use crate::theme::{FONT_ICON, FONT_TEXT, TextTooltip, ThemeColors, to_hsla, with_alpha};
@@ -89,7 +91,7 @@ impl SettingsSection {
             Self::NetworkDns => "Traffic scale, ICMP ping, DNS presets, and custom servers.",
             Self::MediaVisualizer => "Idle card sizing, album-art sync, and battery saver.",
             Self::AppsGamesNotes => "Desktop tidy, import rules, game folders, and reset hour.",
-            Self::AppStartup => "Windows startup, Start Menu shortcut, and config files.",
+            Self::AppStartup => "Windows startup, global hotkeys, shortcut, and config files.",
         }
     }
 
@@ -351,6 +353,80 @@ pub(crate) fn build_monitor_picker_model(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LogicalDisplayCandidate {
+    id: DisplayId,
+    bounds: Bounds<Pixels>,
+    visible_bounds: Bounds<Pixels>,
+}
+
+/// Converts a physical `PixelRect` into GPUI's logical display space at `dpi_x`
+/// (`gpui_platform_windows` divides physical monitor rects by `dpi_x / 96.0`).
+fn pixel_rect_to_logical_bounds(rect: PixelRect, dpi_x: u32) -> Bounds<Pixels> {
+    let scale = (dpi_x.max(96) as f32) / 96.0;
+    Bounds::new(
+        point(px(rect.left as f32 / scale), px(rect.top as f32 / scale)),
+        size(
+            px(rect.width().max(0) as f32 / scale),
+            px(rect.height().max(0) as f32 / scale),
+        ),
+    )
+}
+
+fn bounds_max_edge_delta(a: Bounds<Pixels>, b: Bounds<Pixels>) -> f32 {
+    let dx = (a.origin.x.as_f32() - b.origin.x.as_f32()).abs();
+    let dy = (a.origin.y.as_f32() - b.origin.y.as_f32()).abs();
+    let dw = (a.size.width.as_f32() - b.size.width.as_f32()).abs();
+    let dh = (a.size.height.as_f32() - b.size.height.as_f32()).abs();
+    dx.max(dy).max(dw).max(dh)
+}
+
+/// Matches a `MonitorInfo`'s physical `bounds` / `work_area` at `target_dpi_x` against GPUI's
+/// logical display candidates so `WindowOptions::display_id` and `WindowBounds::centered` open
+/// directly on the HUD's active monitor on frame 0.
+fn match_display_id_from_candidates(
+    candidates: &[LogicalDisplayCandidate],
+    mon_bounds: PixelRect,
+    mon_work_area: PixelRect,
+    target_dpi_x: u32,
+) -> Option<DisplayId> {
+    const MAX_LOGICAL_DELTA_PX: f32 = 2.0;
+
+    let expected_bounds = pixel_rect_to_logical_bounds(mon_bounds, target_dpi_x);
+    let expected_visible = pixel_rect_to_logical_bounds(mon_work_area, target_dpi_x);
+
+    candidates
+        .iter()
+        .filter_map(|cand| {
+            let db = bounds_max_edge_delta(cand.bounds, expected_bounds);
+            if db > MAX_LOGICAL_DELTA_PX {
+                return None;
+            }
+            let dv = bounds_max_edge_delta(cand.visible_bounds, expected_visible);
+            let visible_exact = dv <= MAX_LOGICAL_DELTA_PX;
+            Some((cand.id, visible_exact, db + dv))
+        })
+        .min_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.total_cmp(&b.2)))
+        .map(|(id, _, _)| id)
+}
+
+fn match_gpui_display_id(
+    displays: &[Rc<dyn PlatformDisplay>],
+    mon_bounds: PixelRect,
+    mon_work_area: PixelRect,
+    target_dpi_x: u32,
+) -> Option<DisplayId> {
+    let candidates: Vec<LogicalDisplayCandidate> = displays
+        .iter()
+        .map(|d| LogicalDisplayCandidate {
+            id: d.id(),
+            bounds: d.bounds(),
+            visible_bounds: d.visible_bounds(),
+        })
+        .collect();
+    match_display_id_from_candidates(&candidates, mon_bounds, mon_work_area, target_dpi_x)
+}
+
 /// Opens the Settings window if closed, or restores & focuses it if already open.
 pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
     let controller = state.borrow().settings.clone();
@@ -387,22 +463,23 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
                 } else {
                     (monitor_dpi_scale(m) * 96.0).round() as u32
                 };
-                (m.work_area, dpi.max(96))
+                (m.bounds, m.work_area, dpi.max(96))
             });
         (is_dark, target)
     };
-    let window_bounds = if target_monitor.is_some() {
-        Some(WindowBounds::Windowed(Bounds::new(
-            point(px(0.0), px(0.0)),
-            size(px(SETTINGS_WIDTH_PX), px(SETTINGS_HEIGHT_PX)),
-        )))
-    } else {
-        Some(WindowBounds::centered(
-            None,
-            size(px(SETTINGS_WIDTH_PX), px(SETTINGS_HEIGHT_PX)),
-            cx,
-        ))
-    };
+    // Match the HUD's active monitor to GPUI's `DisplayId` and keep `show: true`.
+    // In `gpui_platform_windows v0.3.0`, `show: false` stashes `initial_placement` in
+    // `WindowsWindowState`, and any subsequent `window.activate_window()` calls
+    // `SetWindowPlacement` with that stashed rect—overwriting any `SetWindowPos` move.
+    let target_display_id = target_monitor.and_then(|(bounds, work_area, target_dpi)| {
+        let displays = cx.displays();
+        match_gpui_display_id(&displays, bounds, work_area, target_dpi)
+    });
+    let window_bounds = Some(WindowBounds::centered(
+        target_display_id,
+        size(px(SETTINGS_WIDTH_PX), px(SETTINGS_HEIGHT_PX)),
+        cx,
+    ));
     let opts = WindowOptions {
         window_bounds,
         titlebar: Some(gpui::TitlebarOptions {
@@ -411,11 +488,12 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
             traffic_light_position: None,
         }),
         focus: true,
-        show: target_monitor.is_none(),
+        show: true,
         kind: WindowKind::Normal,
         is_movable: true,
         is_resizable: true,
         is_minimizable: true,
+        display_id: target_display_id,
         window_min_size: Some(size(px(640.0), px(440.0))),
         window_background: WindowBackgroundAppearance::Opaque,
         ..Default::default()
@@ -443,6 +521,8 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
         let st_close = Rc::clone(&st_open);
         window.on_window_should_close(cx, move |_window, cx| {
             closed_early_close.set(true);
+            // Never leave global hotkeys suspended if the window closes mid-recording.
+            st_close.borrow().tray.set_hotkeys_suspended(false);
             // Flush any pending debounced slider save and release window state (0% idle).
             flush_pending_config_save(&st_close, cx);
             let mut slot = active_close.borrow_mut();
@@ -484,9 +564,10 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
             last_is_dark: is_dark,
             _icon_guard: icon_guard,
         });
-        if let (Some(h), Some((work_area, target_dpi))) = (hwnd, target_monitor) {
-            // Center on the HUD's active monitor outside any RefCell/GPUI borrow so
-            // cross-monitor WM_DPICHANGED handling cannot re-enter cleanly borrowed state.
+        if let (Some(h), Some((_, work_area, target_dpi))) = (hwnd, target_monitor) {
+            // Refine to exact physical-pixel centering on the HUD's active monitor outside any
+            // RefCell/GPUI borrow so cross-monitor WM_DPICHANGED handling cannot re-enter borrowed
+            // state (corrects mixed-DPI frames, top/left taskbar offsets, and fallback displays).
             center_window_on_work_area(
                 h,
                 work_area,
@@ -512,6 +593,7 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
 
 /// Cleanly closes and destroys the Settings window if open.
 pub fn close_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    state.borrow().tray.set_hotkeys_suspended(false);
     flush_pending_config_save(state, cx);
     let controller = state.borrow().settings.clone();
     let open_opt = controller.active.borrow_mut().take();
@@ -602,6 +684,7 @@ pub fn refresh_all_settings_inputs(state: &Rc<RefCell<AppState>>, cx: &mut App) 
 
 pub struct SettingsView {
     state: Rc<RefCell<AppState>>,
+    tray: Rc<SystemTray>,
     section: SettingsSection,
     scroll_handle: ScrollHandle,
     root_focus_handle: FocusHandle,
@@ -620,6 +703,10 @@ pub struct SettingsView {
     opacity_track_bounds: Rc<Cell<(f32, f32)>>,
     radius_track_bounds: Rc<Cell<(f32, f32)>>,
 
+    // Global hotkey chord recorder state (always resumed on exit / tab switch / Drop).
+    recording_hotkey: Option<HotkeyAction>,
+    hotkey_record_hint: Option<String>,
+
     // Inline feedback messages strictly scoped to Settings controls.
     accent_hex_error: Option<String>,
     accent_preview_rgb: Option<(u8, u8, u8)>,
@@ -635,11 +722,162 @@ pub struct SettingsView {
     shortcut_path_display: String,
 }
 
+impl Drop for SettingsView {
+    fn drop(&mut self) {
+        if self.recording_hotkey.take().is_some() {
+            self.tray.set_hotkeys_suspended(false);
+        }
+    }
+}
+
+fn is_pure_modifier_key(key_lower: &str) -> bool {
+    matches!(
+        key_lower,
+        "control"
+            | "ctrl"
+            | "shift"
+            | "alt"
+            | "platform"
+            | "super"
+            | "meta"
+            | "win"
+            | "windows"
+            | "capslock"
+            | "numlock"
+    )
+}
+
+/// Maps a GPUI keystroke into a validated `HotkeySpec`, restoring `MOD_SHIFT` when GPUI's
+/// Windows backend substitutes shifted punctuation/digit symbols (e.g. `Ctrl+Shift+1` -> `"!"`).
+pub(crate) fn keystroke_to_hotkey_spec(
+    control: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+    key: &str,
+) -> Result<HotkeySpec, String> {
+    let mut modifiers = 0u32;
+    if control {
+        modifiers |= MOD_CONTROL;
+    }
+    if alt {
+        modifiers |= MOD_ALT;
+    }
+    if shift {
+        modifiers |= MOD_SHIFT;
+    }
+    if platform {
+        modifiers |= MOD_WIN;
+    }
+
+    let base_key = match key {
+        "!" => {
+            modifiers |= MOD_SHIFT;
+            "1"
+        }
+        "@" => {
+            modifiers |= MOD_SHIFT;
+            "2"
+        }
+        "#" => {
+            modifiers |= MOD_SHIFT;
+            "3"
+        }
+        "$" => {
+            modifiers |= MOD_SHIFT;
+            "4"
+        }
+        "%" => {
+            modifiers |= MOD_SHIFT;
+            "5"
+        }
+        "^" => {
+            modifiers |= MOD_SHIFT;
+            "6"
+        }
+        "&" => {
+            modifiers |= MOD_SHIFT;
+            "7"
+        }
+        "*" => {
+            modifiers |= MOD_SHIFT;
+            "8"
+        }
+        "(" => {
+            modifiers |= MOD_SHIFT;
+            "9"
+        }
+        ")" => {
+            modifiers |= MOD_SHIFT;
+            "0"
+        }
+        "~" => {
+            modifiers |= MOD_SHIFT;
+            "`"
+        }
+        "_" => {
+            modifiers |= MOD_SHIFT;
+            "-"
+        }
+        "+" => {
+            modifiers |= MOD_SHIFT;
+            "="
+        }
+        "{" => {
+            modifiers |= MOD_SHIFT;
+            "["
+        }
+        "}" => {
+            modifiers |= MOD_SHIFT;
+            "]"
+        }
+        "|" => {
+            modifiers |= MOD_SHIFT;
+            "\\"
+        }
+        ":" => {
+            modifiers |= MOD_SHIFT;
+            ";"
+        }
+        "\"" => {
+            modifiers |= MOD_SHIFT;
+            "'"
+        }
+        "<" => {
+            modifiers |= MOD_SHIFT;
+            ","
+        }
+        ">" => {
+            modifiers |= MOD_SHIFT;
+            "."
+        }
+        "?" => {
+            modifiers |= MOD_SHIFT;
+            "/"
+        }
+        other => other,
+    };
+
+    let vk = parse_key_token(base_key).ok_or_else(|| {
+        "Unsupported key \u{2014} try A\u{2013}Z, 0\u{2013}9, F1\u{2013}F24, navigation, or punctuation keys."
+            .to_string()
+    })?;
+
+    if modifiers == 0 && !is_f13_to_f24(vk) {
+        return Err(
+            "Include a modifier (Ctrl, Alt, Shift, or Win), or press F13\u{2013}F24.".to_string(),
+        );
+    }
+
+    Ok(HotkeySpec { modifiers, vk })
+}
+
 impl SettingsView {
     fn new(state: Rc<RefCell<AppState>>, cx: &mut Context<Self>) -> Self {
-        let (colors, accent_hex, drives_str, media_target, games_folder, resolved_games) = {
+        let (tray, colors, accent_hex, drives_str, media_target, games_folder, resolved_games) = {
             let st = state.borrow();
             (
+                Rc::clone(&st.tray),
                 SettingsPalette::from_state(&st).colors,
                 st.cfg.custom_accent_hex.clone().unwrap_or_default(),
                 st.cfg.disk_drives.join(", "),
@@ -810,6 +1048,7 @@ impl SettingsView {
 
         Self {
             state,
+            tray,
             section: SettingsSection::Appearance,
             scroll_handle: ScrollHandle::new(),
             root_focus_handle: cx.focus_handle(),
@@ -823,6 +1062,8 @@ impl SettingsView {
             extra_game_folder_input,
             opacity_track_bounds: Rc::new(Cell::new((0.0, 0.0))),
             radius_track_bounds: Rc::new(Cell::new((0.0, 0.0))),
+            recording_hotkey: None,
+            hotkey_record_hint: None,
             accent_hex_error: None,
             accent_preview_rgb: None,
             drives_note: None,
@@ -1055,17 +1296,100 @@ impl SettingsView {
     }
 
     fn reload_layout(&self, cx: &mut Context<Self>) {
-        let _ = repin_all_widgets("settings_reload");
-        {
-            let st = self.state.borrow();
-            st.probe.request_refresh();
+        reload_layout_shell(&self.state, "settings_reload", cx);
+    }
+
+    fn start_hotkey_recording(
+        &mut self,
+        action: HotkeyAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.recording_hotkey == Some(action) {
+            self.cancel_hotkey_recording(cx);
+            return;
         }
-        let uncovered = self.state.borrow_mut().apply_layout();
-        sync_all_viewports(&self.state, cx);
-        if uncovered {
-            refresh_cards_after_uncover(&self.state, cx);
+        self.recording_hotkey = Some(action);
+        self.hotkey_record_hint = None;
+        self.root_focus_handle.focus(window, cx);
+        self.tray.set_hotkeys_suspended(true);
+        cx.notify();
+    }
+
+    fn cancel_hotkey_recording(&mut self, cx: &mut Context<Self>) {
+        let was_recording = self.recording_hotkey.take().is_some();
+        let had_hint = self.hotkey_record_hint.take().is_some();
+        if was_recording {
+            self.tray.set_hotkeys_suspended(false);
+        }
+        if was_recording || had_hint {
+            cx.notify();
+        }
+    }
+
+    fn clear_hotkey_binding(&mut self, action: HotkeyAction, cx: &mut Context<Self>) {
+        let resume = if self.recording_hotkey == Some(action) {
+            self.recording_hotkey = None;
+            self.hotkey_record_hint = None;
+            true
         } else {
-            notify_all_cards(&self.state, cx);
+            false
+        };
+        let st = Rc::clone(&self.state);
+        mutate_config(&st, cx, |c| c.set_hotkey_binding(action, String::new()));
+        if resume {
+            self.tray.set_hotkeys_suspended(false);
+        }
+        cx.notify();
+    }
+
+    fn handle_hotkey_recording_key(
+        &mut self,
+        action: HotkeyAction,
+        ev: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        let ks = &ev.keystroke;
+        let mods = ks.modifiers;
+        let key_lower = ks.key.to_ascii_lowercase();
+
+        if key_lower == "escape" {
+            self.cancel_hotkey_recording(cx);
+            return;
+        }
+        if is_pure_modifier_key(&key_lower) {
+            return;
+        }
+        if (key_lower == "backspace" || key_lower == "delete")
+            && !mods.control
+            && !mods.alt
+            && !mods.shift
+            && !mods.platform
+        {
+            self.recording_hotkey = None;
+            self.hotkey_record_hint = None;
+            let st = Rc::clone(&self.state);
+            mutate_config(&st, cx, |c| c.set_hotkey_binding(action, String::new()));
+            self.tray.set_hotkeys_suspended(false);
+            cx.notify();
+            return;
+        }
+
+        match keystroke_to_hotkey_spec(mods.control, mods.alt, mods.shift, mods.platform, &ks.key) {
+            Ok(spec) => {
+                let chord = format_hotkey(&spec);
+                self.recording_hotkey = None;
+                self.hotkey_record_hint = None;
+                let st = Rc::clone(&self.state);
+                mutate_config(&st, cx, |c| c.assign_hotkey_dedup(action, chord));
+                self.tray.set_hotkeys_suspended(false);
+                cx.notify();
+            }
+            Err(hint) => {
+                self.hotkey_record_hint = Some(hint);
+                cx.notify();
+            }
         }
     }
 
@@ -2856,6 +3180,7 @@ impl SettingsView {
         let (
             tidy,
             apps_source_mode,
+            apps_include_store,
             auto_import,
             fav_limit,
             extra_folders,
@@ -2867,6 +3192,7 @@ impl SettingsView {
             (
                 st.cfg.desktop_tidy,
                 st.cfg.apps_source_mode,
+                st.cfg.apps_include_store,
                 st.cfg.apps_auto_import,
                 st.cfg.game_favorite_limit,
                 st.cfg.extra_games_folders.clone(),
@@ -2878,6 +3204,7 @@ impl SettingsView {
 
         let st_td = Rc::clone(&self.state);
         let st_src = Rc::clone(&self.state);
+        let st_store = Rc::clone(&self.state);
         let st_ai = Rc::clone(&self.state);
         let st_fm = Rc::clone(&self.state);
         let st_fp = Rc::clone(&self.state);
@@ -3083,6 +3410,17 @@ impl SettingsView {
                     .child(hairline(pal))
                     .child(setting_row(
                         pal,
+                        "Include Store / MSIX apps",
+                        "Also discover Microsoft Store and MSIX apps when Start Menu or Auto discovery is active.",
+                        toggle_switch("settings-apps-include-store", apps_include_store, pal, move |cx| {
+                            mutate_config(&st_store, cx, |c| {
+                                c.apps_include_store = !c.apps_include_store;
+                            });
+                        }),
+                    ))
+                    .child(hairline(pal))
+                    .child(setting_row(
+                        pal,
                         "Tidy desktop",
                         "Hides desktop icons and the Apps folder immediately; re-applied on startup.",
                         toggle_switch("settings-desktop-tidy", tidy, pal, move |cx| {
@@ -3176,9 +3514,20 @@ impl SettingsView {
             dialog_open,
             shortcut_busy,
             backup_status,
+            hotkey_rows,
         ) = {
             let st = self.state.borrow();
             let on_batt = st.battery.has_battery && !st.battery.on_ac;
+            let hk_rows: Vec<(HotkeyAction, String, HotkeyRegState)> = HotkeyAction::ALL
+                .iter()
+                .map(|&action| {
+                    (
+                        action,
+                        st.cfg.hotkey_binding(action).to_string(),
+                        st.hotkey_state(action).clone(),
+                    )
+                })
+                .collect();
             (
                 st.cfg_path.clone(),
                 st.cfg.privacy_mode,
@@ -3189,6 +3538,7 @@ impl SettingsView {
                 st.config_dialog_open.load(Ordering::Acquire),
                 st.shortcut_busy.load(Ordering::Acquire),
                 st.config_backup_status.clone(),
+                hk_rows,
             )
         };
         let st_pv = Rc::clone(&self.state);
@@ -3472,11 +3822,214 @@ impl SettingsView {
             factory_reset_control,
         ));
 
+        let mut hotkeys_card = section_card(pal, "Global Hotkeys").child(
+            div()
+                .text_size(px(11.0))
+                .text_color(pal.text_muted)
+                .child("Optional system-wide shortcuts (unset by default). Click a binding to record, or press Backspace while recording to clear."),
+        );
+        for (idx, (action, binding, reg_state)) in hotkey_rows.into_iter().enumerate() {
+            let is_recording = self.recording_hotkey == Some(action);
+            let is_bound = !binding.is_empty();
+            let button_label = if is_recording {
+                "Press keys\u{2026} (Esc to cancel)".to_string()
+            } else if is_bound {
+                binding.clone()
+            } else {
+                "Not set".to_string()
+            };
+
+            let status_pill: Option<gpui::AnyElement> = match reg_state {
+                HotkeyRegState::Unset => None,
+                HotkeyRegState::Active => Some(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(pal.accent_soft)
+                        .border_1()
+                        .border_color(with_alpha(pal.accent, 0.45))
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.accent)
+                        .whitespace_nowrap()
+                        .child("Active")
+                        .into_any_element(),
+                ),
+                HotkeyRegState::Conflict => Some(
+                    div()
+                        .id(("settings-hotkey-conflict", idx))
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(pal.colors.warn, 0.16))
+                        .border_1()
+                        .border_color(with_alpha(pal.colors.warn, 0.55))
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.colors.warn)
+                        .whitespace_nowrap()
+                        .tooltip(TextTooltip::factory(
+                            "This key combination is already registered by Windows or another app.",
+                            pal.colors,
+                        ))
+                        .child("Conflict \u{2014} in use")
+                        .into_any_element(),
+                ),
+                HotkeyRegState::Invalid(err_msg) => Some(
+                    div()
+                        .id(("settings-hotkey-invalid", idx))
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(pal.crit, 0.16))
+                        .border_1()
+                        .border_color(with_alpha(pal.crit, 0.55))
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.crit)
+                        .whitespace_nowrap()
+                        .tooltip(TextTooltip::factory(err_msg, pal.colors))
+                        .child("Invalid")
+                        .into_any_element(),
+                ),
+            };
+
+            let chord_btn = div()
+                .id(("settings-hotkey-chord", idx))
+                .min_w(px(132.0))
+                .h(px(26.0))
+                .px(px(10.0))
+                .rounded(px(6.0))
+                .bg(if is_recording {
+                    pal.accent_soft
+                } else {
+                    pal.control_bg
+                })
+                .border_1()
+                .border_color(if is_recording { pal.accent } else { pal.border })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .font_weight(if is_recording {
+                    FontWeight::SEMIBOLD
+                } else if is_bound {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if is_recording {
+                    pal.accent
+                } else if is_bound {
+                    pal.text_primary
+                } else {
+                    pal.text_muted
+                })
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .hover(move |s| {
+                    s.bg(if is_recording {
+                        pal.accent_soft
+                    } else {
+                        pal.control_hover
+                    })
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.start_hotkey_recording(action, window, cx);
+                    }),
+                )
+                .child(button_label);
+
+            let clear_btn = is_bound.then(|| {
+                div()
+                    .id(("settings-hotkey-clear", idx))
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .rounded(px(6.0))
+                    .bg(pal.control_bg)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.5))
+                    .text_color(pal.text_muted)
+                    .cursor_pointer()
+                    .tooltip(TextTooltip::factory("Clear hotkey", pal.colors))
+                    .hover(move |s| s.bg(pal.control_hover).text_color(pal.text_primary))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.clear_hotkey_binding(action, cx);
+                        }),
+                    )
+                    .child("\u{00D7}")
+            });
+
+            if idx > 0 {
+                hotkeys_card = hotkeys_card.child(hairline(pal));
+            }
+            hotkeys_card = hotkeys_card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text_body)
+                                    .whitespace_nowrap()
+                                    .child(action.label()),
+                            )
+                            .when_some(status_pill, |d, pill| d.child(pill)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(chord_btn)
+                            .when_some(clear_btn, |d, btn| d.child(btn)),
+                    ),
+            );
+        }
+        if let Some(ref hint) = self.hotkey_record_hint {
+            hotkeys_card = hotkeys_card.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(pal.colors.warn)
+                    .child(hint.clone()),
+            );
+        }
+
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
             .child(integration_card)
+            .child(hotkeys_card)
             .child(perf_card)
             .child(config_card)
             .child(
@@ -3538,6 +4091,7 @@ impl Render for SettingsView {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             if this.section != sec {
+                                this.cancel_hotkey_recording(cx);
                                 this.section = sec;
                                 this.reset_confirm_pending = false;
                                 this.scroll_handle.set_offset(point(px(0.0), px(0.0)));
@@ -3764,6 +4318,10 @@ impl Render for SettingsView {
                 }),
             )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                if let Some(action) = this.recording_hotkey {
+                    this.handle_hotkey_recording_key(action, ev, cx);
+                    return;
+                }
                 if ev.keystroke.key.eq_ignore_ascii_case("escape") {
                     if this.reset_confirm_pending {
                         this.reset_confirm_pending = false;
@@ -4418,5 +4976,92 @@ mod tests {
         let headless = build_monitor_picker_model(&[], &cfg_spec, &fs);
         assert!(headless.rows.is_empty());
         assert!(headless.offline_notice.is_some());
+    }
+
+    #[test]
+    fn keystroke_to_hotkey_spec_handles_modifiers_shifted_symbols_f13_and_bare_rejection() {
+        // Normal chord.
+        let spec = keystroke_to_hotkey_spec(true, false, true, false, "h").unwrap();
+        assert_eq!(format_hotkey(&spec), "Ctrl+Shift+H");
+
+        // GPUI Windows shifted-symbol substitution restores MOD_SHIFT + base key.
+        let shifted_num = keystroke_to_hotkey_spec(true, false, false, false, "!").unwrap();
+        assert_eq!(format_hotkey(&shifted_num), "Ctrl+Shift+1");
+        let shifted_slash = keystroke_to_hotkey_spec(true, true, false, false, "?").unwrap();
+        assert_eq!(format_hotkey(&shifted_slash), "Ctrl+Alt+Shift+/");
+
+        // Extended function key F13..=F24 allowed without modifiers.
+        let bare_f13 = keystroke_to_hotkey_spec(false, false, false, false, "f13").unwrap();
+        assert_eq!(format_hotkey(&bare_f13), "F13");
+        let bare_f24 = keystroke_to_hotkey_spec(false, false, false, false, "f24").unwrap();
+        assert_eq!(format_hotkey(&bare_f24), "F24");
+
+        // Bare non-F13..F24 keys and unsupported keys are rejected.
+        assert!(keystroke_to_hotkey_spec(false, false, false, false, "h").is_err());
+        assert!(keystroke_to_hotkey_spec(false, false, false, false, "f12").is_err());
+        assert!(keystroke_to_hotkey_spec(true, false, false, false, "tab").is_err());
+        assert!(is_pure_modifier_key("control"));
+        assert!(is_pure_modifier_key("platform"));
+        assert!(!is_pure_modifier_key("h"));
+    }
+
+    #[test]
+    fn match_display_id_handles_1080p_mixed_dpi_and_negative_coord_monitors() {
+        let mk_cand = |id: u64, bounds: PixelRect, work_area: PixelRect, dpi: u32| {
+            LogicalDisplayCandidate {
+                id: DisplayId::new(id),
+                bounds: pixel_rect_to_logical_bounds(bounds, dpi),
+                visible_bounds: pixel_rect_to_logical_bounds(work_area, dpi),
+            }
+        };
+
+        let primary_bounds = PixelRect::new(0, 0, 1920, 1080);
+        let primary_wa = PixelRect::new(0, 0, 1920, 1040);
+        let right_4k_bounds = PixelRect::new(1920, 0, 5760, 2160);
+        let right_4k_wa = PixelRect::new(1920, 0, 5760, 2100);
+        let left_1440p_bounds = PixelRect::new(-2560, 0, 0, 1440);
+        let left_1440p_wa = PixelRect::new(-2560, 0, 0, 1390);
+        let above_bounds = PixelRect::new(0, -1080, 1920, 0);
+        let above_wa = PixelRect::new(0, -1080, 1920, -40);
+
+        let candidates = [
+            mk_cand(1, primary_bounds, primary_wa, 96),
+            mk_cand(2, right_4k_bounds, right_4k_wa, 144),
+            mk_cand(3, left_1440p_bounds, left_1440p_wa, 120),
+            mk_cand(4, above_bounds, above_wa, 96),
+        ];
+
+        // Standard 1080p @ 100%.
+        assert_eq!(
+            match_display_id_from_candidates(&candidates, primary_bounds, primary_wa, 96),
+            Some(DisplayId::new(1))
+        );
+        // Mixed-DPI 4K @ 150% right of primary.
+        assert_eq!(
+            match_display_id_from_candidates(&candidates, right_4k_bounds, right_4k_wa, 144),
+            Some(DisplayId::new(2))
+        );
+        // Mixed-DPI 1440p @ 125% at negative X coordinates left of primary.
+        assert_eq!(
+            match_display_id_from_candidates(&candidates, left_1440p_bounds, left_1440p_wa, 120),
+            Some(DisplayId::new(3))
+        );
+        // Negative Y coordinates above primary.
+        assert_eq!(
+            match_display_id_from_candidates(&candidates, above_bounds, above_wa, 96),
+            Some(DisplayId::new(4))
+        );
+        // Still matches by outer bounds even if taskbar auto-hide changed work_area between scans.
+        let autohide_wa = PixelRect::new(1920, 0, 5760, 2160);
+        assert_eq!(
+            match_display_id_from_candidates(&candidates, right_4k_bounds, autohide_wa, 144),
+            Some(DisplayId::new(2))
+        );
+        // Disconnected/unknown monitor returns None so caller falls back to centered(None, ...).
+        let disconnected = PixelRect::new(6000, 0, 7920, 1080);
+        assert_eq!(
+            match_display_id_from_candidates(&candidates, disconnected, disconnected, 96),
+            None
+        );
     }
 }

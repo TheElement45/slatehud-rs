@@ -13,30 +13,34 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Sender;
 use gpui::{AnyWindowHandle, App, AsyncApp, Entity};
 use slate_core::{
-    APP_MAX_FAVORITES, AppCatalog, AppCategory, AppPrefEntry, AudioEndpointState, BatterySnapshot,
-    CardId, CardVisibility, CardVisibilityMask, Config, CpuSnapshot, DiskIoSnapshot,
-    FullscreenState, GameCatalog, GameCategory, GameFavoriteEntry, GamePrefEntry, GameRecord,
-    GpuSnapshot, HistoryRing, LayoutInput, LayoutPlacement, LayoutPlan, MEDIA_COMPACT_IDLE_H,
-    ManualAppEntry, ManualGameEntry, MediaCommand, MediaSnapshot, MonitorInfo, NetworkSnapshot,
-    NotesStore, PagefileSnapshot, PixelRect, PlaybackState, RamSnapshot, ThemeId, UsageResetKind,
-    UsageScope, UsageSnapshot, VisualizerMode, VisualizerStyle, categorize_game_by_title,
-    clamp_favorite_limit, classify_monitor_roles, enforce_app_favorite_cap,
-    format_game_override_rule, is_target_monitor_fullscreen_covered, load_manual_apps,
-    load_manual_games, monitor_dpi_scale, ordered_app_favorites, push_recent_game,
-    remove_manual_app as remove_manual_entry, remove_manual_game as remove_manual_game_entry,
-    resolve_monitor_layout, save_app_catalog, save_apps_preferences, save_game_catalog,
-    save_game_favorites, save_game_preferences, save_manual_apps, save_manual_games,
-    save_recent_games, select_target_monitor, should_relocate_for_fullscreen, upsert_manual_app,
-    upsert_manual_game, write_bytes_atomic,
+    APP_CATALOG_VERSION, APP_MAX_FAVORITES, AppCatalog, AppCategory, AppEntry, AppPrefEntry,
+    AudioEndpointState, BatterySnapshot, CardId, CardVisibility, CardVisibilityMask, Config,
+    CpuSnapshot, DiskIoSnapshot, FullscreenState, GAME_CATALOG_VERSION, GAME_MAX_RECENT,
+    GameCatalog, GameCategory, GameFavoriteEntry, GamePrefEntry, GameRecord, GpuSnapshot,
+    HistoryRing, HotkeyAction, HotkeyRegState, HotkeySpec, LayoutInput, LayoutPlacement,
+    LayoutPlan, MEDIA_COMPACT_IDLE_H, ManualAppEntry, ManualGameEntry, MediaCommand,
+    MediaSnapshot, MonitorInfo, NetworkSnapshot, NotesStore, PagefileSnapshot, PixelRect,
+    PlatformEntry, PlaybackState, RamSnapshot, ThemeId, UsageResetKind, UsageScope, UsageSnapshot,
+    VisualizerMode, VisualizerStyle, apply_custom_app_order, apply_custom_game_order,
+    categorize_game_by_title, clamp_favorite_limit, classify_monitor_roles, default_hotkey_states,
+    enforce_app_favorite_cap, format_apps_preferences, format_game_favorites,
+    format_game_override_rule, format_game_preferences, is_target_monitor_fullscreen_covered,
+    load_manual_apps, load_manual_games, monitor_dpi_scale, ordered_app_favorites, parse_hotkey,
+    parse_order_file, push_recent_game, remove_manual_app as remove_manual_entry,
+    remove_manual_game as remove_manual_game_entry, reorder_app_favorites, reorder_game_favorites,
+    reorder_order_list, resolve_monitor_layout, save_manual_apps, save_manual_games,
+    select_target_monitor, serialize_app_catalog_json, serialize_game_catalog_json,
+    serialize_order_file, should_relocate_for_fullscreen, upsert_manual_app, upsert_manual_game,
+    write_bytes_atomic,
 };
 use slate_win32::{
     AppScanOptions, AppScanReport, AudioController, DesktopWidgetPin, DisplayProbe,
-    GameScanOptions, GameScanReport, MediaEngine, SystemTray, VisualizerEngine,
+    GameScanOptions, GameScanReport, MediaEngine, PingWorker, SystemTray, VisualizerEngine,
     VisualizerSnapshot, apply_desktop_tidy, apply_dns_command, default_desktop_dir,
     install_start_menu_shortcut, is_start_menu_shortcut_installed, launch_app_or_uri,
     pick_app_target, pick_config_export_json, pick_config_import_json, pick_game_target_exe,
-    pick_manual_game_target, read_legacy_scan_settings, remove_start_menu_shortcut, scan_apps,
-    scan_games,
+    pick_manual_game_target, read_legacy_scan_settings, remove_start_menu_shortcut,
+    repin_all_widgets, scan_apps, scan_games,
 };
 
 use crate::menu::{ContextMenuController, MenuItem, suite_menu_prefix};
@@ -97,6 +101,205 @@ pub struct ShortcutTaskResult {
 }
 
 const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Serialized, latest-wins off-thread atomic file saver for tile ordering, favorites,
+/// preferences, and catalog snapshots. Never blocks the GPUI UI thread, coalesces rapid
+/// consecutive drops per path, and flushes deterministically on `cx.on_app_quit`.
+#[derive(Clone, Default)]
+pub struct AsyncFileSaver {
+    pending: Arc<Mutex<BTreeMap<PathBuf, Option<Vec<u8>>>>>,
+    io_lock: Arc<Mutex<()>>,
+}
+
+impl AsyncFileSaver {
+    fn drain_pending(
+        pending: &Mutex<BTreeMap<PathBuf, Option<Vec<u8>>>>,
+        io_lock: &Mutex<()>,
+    ) {
+        let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let batch = {
+                let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+                if map.is_empty() {
+                    break;
+                }
+                std::mem::take(&mut *map)
+            };
+            for (path, payload) in batch {
+                match payload {
+                    Some(bytes) => {
+                        if let Err(err) = write_bytes_atomic(&path, &bytes) {
+                            eprintln!("[persist] failed to write {}: {err:#}", path.display());
+                        }
+                    }
+                    None => {
+                        if path.is_file()
+                            && let Err(err) = fs::remove_file(&path)
+                        {
+                            eprintln!("[persist] failed to remove {}: {err:#}", path.display());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn enqueue_batch_only(&self, items: Vec<(PathBuf, Option<Vec<u8>>)>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for (path, payload) in items {
+            map.insert(path, payload);
+        }
+    }
+
+    pub fn enqueue_and_spawn(&self, items: Vec<(PathBuf, Option<Vec<u8>>)>, cx: &App) {
+        if items.is_empty() {
+            return;
+        }
+        self.enqueue_batch_only(items);
+        let pending = Arc::clone(&self.pending);
+        let io_lock = Arc::clone(&self.io_lock);
+        cx.background_executor()
+            .spawn(async move {
+                Self::drain_pending(&pending, &io_lock);
+            })
+            .detach();
+    }
+
+    pub fn write_sync_batch(&self, items: Vec<(PathBuf, Option<Vec<u8>>)>) {
+        self.enqueue_batch_only(items);
+        self.flush_sync();
+    }
+
+    pub fn flush_sync(&self) {
+        Self::drain_pending(&self.pending, &self.io_lock);
+    }
+}
+
+/// Reads a line-based custom tile order file (`apps-order.txt` / `games-order.txt`),
+/// gracefully returning an empty list if missing or unreadable.
+pub fn load_order_file(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .map(|text| parse_order_file(&text))
+        .unwrap_or_default()
+}
+
+pub(crate) fn sort_apps_default_order(apps: &mut [AppEntry]) {
+    apps.sort_by_cached_key(|a| {
+        (
+            a.label.to_ascii_lowercase(),
+            a.name.to_ascii_lowercase(),
+            a.key.clone(),
+        )
+    });
+    for (idx, entry) in apps.iter_mut().enumerate() {
+        entry.catalog_index = idx;
+    }
+}
+
+pub(crate) fn apply_apps_scan_entries(
+    catalog: &mut AppCatalog,
+    custom_order: &[String],
+    shortcut_folder: PathBuf,
+    apps: Vec<AppEntry>,
+    warning_count: usize,
+) {
+    catalog.version = APP_CATALOG_VERSION;
+    catalog.shortcut_folder = shortcut_folder;
+    catalog.apps = apps;
+    catalog.warnings = warning_count;
+    if !custom_order.is_empty() {
+        apply_custom_app_order(&mut catalog.apps, custom_order);
+    }
+}
+
+pub(crate) fn apply_games_scan_entries(
+    catalog: &mut GameCatalog,
+    custom_order: &[String],
+    games: Vec<GameRecord>,
+    platforms: Vec<PlatformEntry>,
+    favorites: Vec<String>,
+    recents: Vec<String>,
+    warnings: Vec<String>,
+) {
+    catalog.version = GAME_CATALOG_VERSION;
+    catalog.games = games;
+    catalog.platforms = platforms;
+    catalog.favorites = favorites;
+    catalog.recents = recents;
+    catalog.warnings = warnings;
+    if !custom_order.is_empty() {
+        apply_custom_game_order(&mut catalog.games, custom_order);
+    }
+}
+
+pub(crate) fn apply_app_tile_reorder(
+    catalog: &mut AppCatalog,
+    custom_order: &mut Vec<String>,
+    is_pinned: bool,
+    visible_keys: &[String],
+    from_key: &str,
+    to_key: &str,
+) -> bool {
+    if is_pinned {
+        reorder_app_favorites(&mut catalog.apps, from_key, to_key)
+    } else {
+        let next = reorder_order_list(visible_keys, custom_order, from_key, to_key, false);
+        if next == *custom_order {
+            return false;
+        }
+        *custom_order = next;
+        apply_custom_app_order(&mut catalog.apps, custom_order);
+        true
+    }
+}
+
+pub(crate) fn apply_game_tile_reorder(
+    catalog: &mut GameCatalog,
+    custom_order: &mut Vec<String>,
+    is_pinned: bool,
+    visible_ids: &[String],
+    from_id: &str,
+    to_id: &str,
+) -> bool {
+    if is_pinned {
+        reorder_game_favorites(&mut catalog.favorites, from_id, to_id)
+    } else {
+        let next = reorder_order_list(visible_ids, custom_order, from_id, to_id, true);
+        if next == *custom_order {
+            return false;
+        }
+        *custom_order = next;
+        apply_custom_game_order(&mut catalog.games, custom_order);
+        true
+    }
+}
+
+pub(crate) fn clear_apps_custom_order(
+    catalog: &mut AppCatalog,
+    custom_order: &mut Vec<String>,
+) -> bool {
+    if custom_order.is_empty() {
+        return false;
+    }
+    custom_order.clear();
+    sort_apps_default_order(&mut catalog.apps);
+    true
+}
+
+pub(crate) fn clear_games_custom_order(
+    catalog: &mut GameCatalog,
+    custom_order: &mut Vec<String>,
+) -> bool {
+    if custom_order.is_empty() {
+        return false;
+    }
+    custom_order.clear();
+    apply_custom_game_order(&mut catalog.games, &[]);
+    true
+}
 
 struct DialogOpenGuard<F: FnOnce()> {
     flag: Arc<AtomicBool>,
@@ -293,6 +496,26 @@ pub(crate) fn resolve_active_monitor<'a>(
     )
 }
 
+/// Computes the effective shared visibility bitmask: zeroes all card & accent bits
+/// when the master `hud_hidden` toggle is active so telemetry, media, and visualizer park at 0%.
+pub(crate) fn effective_visibility_mask(cfg: &Config, hud_hidden: bool) -> CardVisibilityMask {
+    if hud_hidden {
+        CardVisibilityMask::from_bits(0)
+    } else {
+        CardVisibilityMask::from_config(cfg)
+    }
+}
+
+/// Parses all 4 configured global hotkey bindings into the payload expected by `SystemTray::set_hotkeys`.
+pub fn build_hotkey_bindings(
+    cfg: &Config,
+) -> Vec<(HotkeyAction, Result<Option<HotkeySpec>, String>)> {
+    HotkeyAction::ALL
+        .iter()
+        .map(|&action| (action, parse_hotkey(cfg.hotkey_binding(action))))
+        .collect()
+}
+
 /// Outcome of reconciling a newly computed layout snapshot against the previous applied state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LayoutTransitionOutcome {
@@ -378,13 +601,14 @@ pub(crate) fn compute_layout_snapshot_for(
     })
 }
 
-/// Applies a layout snapshot transition (including entering/exiting 0-monitor headless hide),
+/// Applies a layout snapshot transition (including master `hud_hidden` and 0-monitor headless hide),
 /// invoking `apply_pin(card_id, bounds_if_visible, visible)` only for cards whose bounds or
 /// visibility actually changed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_layout_snapshot_transition(
     applied_layout: &mut Option<AppliedLayoutSnapshot>,
     headless_hidden: &mut bool,
+    hud_hidden: bool,
     visualizer_hidden: &mut bool,
     hud_covered_by_fullscreen: &mut bool,
     vis_caps_active: &mut bool,
@@ -394,6 +618,31 @@ pub(crate) fn apply_layout_snapshot_transition(
     force: bool,
     mut apply_pin: impl FnMut(CardId, Option<PixelRect>, bool),
 ) -> LayoutTransitionOutcome {
+    if hud_hidden {
+        let next_headless = next.is_none();
+        let was_active = applied_layout.is_some() || !*visualizer_hidden;
+        *headless_hidden = next_headless;
+        if !force && !was_active {
+            return LayoutTransitionOutcome {
+                geometry_changed: false,
+                uncovered: false,
+                state_updated: false,
+            };
+        }
+        for card_id in CardId::ALL {
+            apply_pin(card_id, None, false);
+        }
+        *applied_layout = None;
+        *visualizer_hidden = true;
+        *vis_caps_active = false;
+        *hud_covered_by_fullscreen = false;
+        return LayoutTransitionOutcome {
+            geometry_changed: was_active || force,
+            uncovered: false,
+            state_updated: true,
+        };
+    }
+
     let Some(next) = next else {
         let was_active = !*headless_hidden || applied_layout.is_some();
         if !force && !was_active {
@@ -499,6 +748,9 @@ pub struct AppState {
     pub visualizer_hidden: bool,
     pub hud_covered_by_fullscreen: bool,
     pub headless_hidden: bool,
+    pub hud_hidden: bool,
+    pub hud_hidden_atomic: Arc<AtomicBool>,
+    pub hotkey_states: [(HotkeyAction, HotkeyRegState); 4],
     pub applied_layout: Option<AppliedLayoutSnapshot>,
     pub vis_caps_active: bool,
 
@@ -526,6 +778,7 @@ pub struct AppState {
     pub config_written_gen: Arc<AtomicU64>,
     pub config_save_pending: bool,
     pub config_save_lock: Arc<Mutex<()>>,
+    pub tile_saver: AsyncFileSaver,
     pub telemetry_poll_ms_atomic: Arc<AtomicU32>,
     pub slow_poll_on_battery_atomic: Arc<AtomicBool>,
     pub visibility_mask: Arc<AtomicU32>,
@@ -536,9 +789,11 @@ pub struct AppState {
     pub audio: AudioEndpointState,
     pub notes_store: NotesStore,
     pub apps_catalog: AppCatalog,
+    pub apps_custom_order: Vec<String>,
     pub apps_scanning: bool,
     pub apps_rescan_pending: bool,
     pub games_catalog: GameCatalog,
+    pub games_custom_order: Vec<String>,
     pub games_scanning: bool,
     pub games_rescan_pending: bool,
 
@@ -568,6 +823,7 @@ pub struct AppState {
     pub vis_engine: Rc<VisualizerEngine>,
     pub media_engine: Rc<MediaEngine>,
     pub audio_ctrl: Option<Arc<AudioController>>,
+    pub ping_worker: Arc<PingWorker>,
 
     pub system_view: Option<Entity<SystemCardView>>,
     pub disks_view: Option<Entity<DisksCardView>>,
@@ -600,7 +856,11 @@ impl AppState {
 
     /// Returns whether the Visualizer card should currently be visible (config + fullscreen + auto-hide).
     pub fn visualizer_effective_visible(&self) -> bool {
-        if !self.cfg.show_visualizer || self.visualizer_hidden {
+        if self.headless_hidden
+            || self.hud_hidden
+            || !self.cfg.show_visualizer
+            || self.visualizer_hidden
+        {
             return false;
         }
         if self.cfg.visualizer_auto_hide {
@@ -617,7 +877,7 @@ impl AppState {
 
     /// Returns whether `id` is currently shown on the desktop.
     pub fn is_card_visible(&self, id: CardId) -> bool {
-        if self.headless_hidden {
+        if self.headless_hidden || self.hud_hidden {
             return false;
         }
         match id {
@@ -653,6 +913,10 @@ impl AppState {
         self.data_dir.join("apps-manual.json")
     }
 
+    pub fn apps_order_path(&self) -> PathBuf {
+        self.data_dir.join("apps-order.txt")
+    }
+
     pub fn games_prefs_path(&self) -> PathBuf {
         self.data_dir.join("games-preferences.txt")
     }
@@ -675,6 +939,10 @@ impl AppState {
 
     pub fn games_manual_path(&self) -> PathBuf {
         self.data_dir.join("games-manual.json")
+    }
+
+    pub fn games_order_path(&self) -> PathBuf {
+        self.data_dir.join("games-order.txt")
     }
 
     pub fn effective_media_accent(&self) -> Option<[u8; 3]> {
@@ -703,17 +971,57 @@ impl AppState {
         PathBuf::from(r"C:\Games")
     }
 
-    /// Synchronizes the shared `AtomicU32` visibility bitmask with `self.cfg`, waking
-    /// `media_worker` immediately if `show_now_playing` or `media_cover_accent` flipped on
-    /// relative to either the previous shared bitmask or `prev_media_active`.
-    pub fn sync_visibility_mask(&self, prev_media_active: bool) {
-        let next = CardVisibilityMask::from_config(&self.cfg);
+    /// Synchronizes the shared `AtomicU32` visibility bitmask with `self.cfg` and `self.hud_hidden`,
+    /// waking `media_worker` and `PingWorker` immediately whenever their visibility gates flip
+    /// (either to park at 0 wakeups/sec or to resume active polling).
+    pub fn sync_visibility_mask(&self, prev_mask: CardVisibilityMask) {
+        let next = effective_visibility_mask(&self.cfg, self.hud_hidden);
         let prev = CardVisibilityMask::from_bits(
             self.visibility_mask.swap(next.bits(), Ordering::AcqRel),
         );
-        if (!prev.media_worker_active() || !prev_media_active) && next.media_worker_active() {
+        if prev.media_worker_active() != next.media_worker_active()
+            || (!prev_mask.media_worker_active() && next.media_worker_active())
+        {
             self.media_engine.wake();
         }
+        if prev.show_network() != next.show_network()
+            || (!prev_mask.show_network() && next.show_network())
+        {
+            self.ping_worker.wake();
+        }
+    }
+
+    /// Pushes current ping configuration to `PingWorker` and clears any stale UI-side RTT
+    /// immediately when ping is disabled or the effective ping target changes.
+    pub fn sync_ping_worker(&mut self, prev_host: Option<&str>) {
+        let on_battery = self.battery.has_battery && !self.battery.on_ac;
+        let interval_ms = u64::from(self.cfg.effective_telemetry_poll_ms(on_battery));
+        let host = self.cfg.effective_ping_host().to_string();
+        if !self.cfg.net_ping_enabled
+            || prev_host.is_some_and(|prev| !prev.eq_ignore_ascii_case(&host))
+        {
+            self.network.ping_ms = None;
+        }
+        self.ping_worker
+            .update_config(self.cfg.net_ping_enabled, host, interval_ms);
+    }
+
+    /// Pushes all 4 configured global hotkeys to the tray HWND thread for `RegisterHotKey` sync.
+    pub fn sync_hotkeys(&self) {
+        self.tray.set_hotkeys(build_hotkey_bindings(&self.cfg));
+    }
+
+    /// Updates cached Win32 hotkey registration states reported back from `SystemTray`.
+    pub fn apply_hotkeys_synced(&mut self, report: &[(HotkeyAction, HotkeyRegState)]) {
+        self.hotkey_states = default_hotkey_states();
+        for (action, state) in report {
+            self.hotkey_states[action.index()] = (*action, state.clone());
+        }
+    }
+
+    /// Returns the latest reported registration status for `action`.
+    pub fn hotkey_state(&self, action: HotkeyAction) -> &HotkeyRegState {
+        &self.hotkey_states[action.index()].1
     }
 
     fn compute_layout_snapshot(&self) -> Option<AppliedLayoutSnapshot> {
@@ -731,10 +1039,12 @@ impl AppState {
     fn apply_layout_internal(&mut self, force: bool) -> (bool, bool) {
         let next = self.compute_layout_snapshot();
         let show_visualizer = self.cfg.show_visualizer;
+        let hud_hidden = self.hud_hidden;
         let pins = &self.pins;
         let outcome = apply_layout_snapshot_transition(
             &mut self.applied_layout,
             &mut self.headless_hidden,
+            hud_hidden,
             &mut self.visualizer_hidden,
             &mut self.hud_covered_by_fullscreen,
             &mut self.vis_caps_active,
@@ -752,12 +1062,13 @@ impl AppState {
             },
         );
 
-        if outcome.state_updated {
-            // Suspend WASAPI + meter polling completely when headless, fullscreen-hidden, or
-            // user-disabled. Note: `visualizer_auto_hide` keeps lightweight meter polling alive
-            // so it auto-wakes.
-            self.vis_engine
-                .set_fullscreen_hidden(self.visualizer_hidden || !self.cfg.show_visualizer);
+        if outcome.state_updated || self.hud_hidden {
+            // Suspend WASAPI + meter polling completely when master-hidden, headless,
+            // fullscreen-hidden, or user-disabled. Note: `visualizer_auto_hide` keeps
+            // lightweight meter polling alive so it auto-wakes.
+            self.vis_engine.set_fullscreen_hidden(
+                self.hud_hidden || self.visualizer_hidden || !self.cfg.show_visualizer,
+            );
             self.vis_engine.set_decay(self.cfg.visualizer_decay);
             let on_battery = self.battery.has_battery && !self.battery.on_ac;
             self.vis_engine
@@ -1200,7 +1511,7 @@ impl AppState {
     // Apps Hub mutations & async scan
     // -----------------------------------------------------------------------
 
-    fn persist_apps_state(&self) {
+    fn build_apps_prefs_bytes(&self) -> Vec<u8> {
         let prefs: Vec<AppPrefEntry> = self
             .apps_catalog
             .apps
@@ -1213,8 +1524,39 @@ impl AppState {
                 rank: a.rank,
             })
             .collect();
-        let _ = save_apps_preferences(&self.apps_prefs_path(), &prefs);
-        let _ = save_app_catalog(&self.apps_catalog_path(), &self.apps_catalog);
+        format_apps_preferences(&prefs).into_bytes()
+    }
+
+    fn build_apps_catalog_bytes(&self) -> Option<Vec<u8>> {
+        serialize_app_catalog_json(&self.apps_catalog).ok()
+    }
+
+    fn persist_apps_state(&self) {
+        let mut batch = vec![(
+            self.apps_prefs_path(),
+            Some(self.build_apps_prefs_bytes()),
+        )];
+        if let Some(cat_bytes) = self.build_apps_catalog_bytes() {
+            batch.push((self.apps_catalog_path(), Some(cat_bytes)));
+        }
+        self.tile_saver.write_sync_batch(batch);
+    }
+
+    /// Applies an `AppsScanned` background report while preserving `apps_custom_order`.
+    pub fn apply_apps_scan_report(&mut self, report: AppScanReport) {
+        self.apps_scanning = false;
+        if !report.apps.is_empty() || report.warnings.is_empty() {
+            apply_apps_scan_entries(
+                &mut self.apps_catalog,
+                &self.apps_custom_order,
+                report.shortcut_folder,
+                report.apps,
+                report.warnings.len(),
+            );
+        }
+        if self.apps_rescan_pending {
+            self.spawn_apps_scan();
+        }
     }
 
     pub fn toggle_app_favorite(&mut self, key: &str) {
@@ -1353,6 +1695,7 @@ impl AppState {
         let manual_path = self.apps_manual_path();
         let mut opts = AppScanOptions {
             source_mode: self.cfg.apps_source_mode,
+            include_store: self.cfg.apps_include_store,
             auto_import: self.cfg.apps_auto_import,
             desktop_tidy: self.cfg.desktop_tidy,
             data_dir: self.data_dir.clone(),
@@ -1418,9 +1761,11 @@ impl AppState {
         }
 
         let tx = self.apps_scan_tx.clone();
+        let saver = self.tile_saver.clone();
         if let Err(err) = thread::Builder::new()
             .name("slate-apps-scan".to_string())
             .spawn(move || {
+                saver.flush_sync();
                 let mut guard = AppsScanGuard {
                     tx: Some(tx),
                     shortcut_folder: opts.apps_folder.clone().unwrap_or_default(),
@@ -1456,7 +1801,7 @@ impl AppState {
     // Game Hub mutations & async scan
     // -----------------------------------------------------------------------
 
-    fn persist_games_state(&self) {
+    fn build_games_favorites_bytes(&self) -> Vec<u8> {
         let limit = clamp_favorite_limit(self.cfg.game_favorite_limit);
         let fav_entries: Vec<GameFavoriteEntry> = self
             .games_catalog
@@ -1486,9 +1831,12 @@ impl AppState {
                             })
                     })
             })
+            .take(limit)
             .collect();
-        let _ = save_game_favorites(&self.games_favorites_path(), &fav_entries, limit);
+        format_game_favorites(&fav_entries).into_bytes()
+    }
 
+    fn build_games_prefs_bytes(&self) -> Vec<u8> {
         let prefs: Vec<GamePrefEntry> = self
             .games_catalog
             .games
@@ -1502,15 +1850,78 @@ impl AppState {
                     .then(|| g.category.as_str().to_string()),
             })
             .collect();
-        let _ = save_game_preferences(&self.games_prefs_path(), &prefs);
-        let _ = save_recent_games(&self.games_recent_path(), &self.games_catalog.recents);
-        let _ = save_game_catalog(&self.games_catalog_path(), &self.games_catalog);
+        format_game_preferences(&prefs).into_bytes()
     }
 
-    pub fn record_recent_game(&mut self, id: &str) {
+    fn build_games_recent_bytes(&self) -> Vec<u8> {
+        let capped: Vec<&str> = self
+            .games_catalog
+            .recents
+            .iter()
+            .map(String::as_str)
+            .take(GAME_MAX_RECENT)
+            .collect();
+        let mut out = capped.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.into_bytes()
+    }
+
+    fn build_games_catalog_bytes(&self) -> Option<Vec<u8>> {
+        serialize_game_catalog_json(&self.games_catalog).ok()
+    }
+
+    fn persist_games_state(&self) {
+        let mut batch = vec![
+            (
+                self.games_favorites_path(),
+                Some(self.build_games_favorites_bytes()),
+            ),
+            (
+                self.games_prefs_path(),
+                Some(self.build_games_prefs_bytes()),
+            ),
+            (
+                self.games_recent_path(),
+                Some(self.build_games_recent_bytes()),
+            ),
+        ];
+        if let Some(cat_bytes) = self.build_games_catalog_bytes() {
+            batch.push((self.games_catalog_path(), Some(cat_bytes)));
+        }
+        self.tile_saver.write_sync_batch(batch);
+    }
+
+    /// Applies a `GamesScanned` background report while preserving `games_custom_order`.
+    pub fn apply_games_scan_report(&mut self, report: GameScanReport) {
+        self.games_scanning = false;
+        if !report.games.is_empty() || !report.platforms.is_empty() || report.warnings.is_empty() {
+            apply_games_scan_entries(
+                &mut self.games_catalog,
+                &self.games_custom_order,
+                report.games,
+                report.platforms,
+                report.favorites,
+                report.recents,
+                report.warnings,
+            );
+        }
+        if self.games_rescan_pending {
+            self.spawn_games_scan();
+        }
+    }
+
+    pub fn record_recent_game(&mut self, id: &str, cx: &App) {
         push_recent_game(&mut self.games_catalog.recents, id);
-        let _ = save_recent_games(&self.games_recent_path(), &self.games_catalog.recents);
-        let _ = save_game_catalog(&self.games_catalog_path(), &self.games_catalog);
+        let mut batch = vec![(
+            self.games_recent_path(),
+            Some(self.build_games_recent_bytes()),
+        )];
+        if let Some(cat_bytes) = self.build_games_catalog_bytes() {
+            batch.push((self.games_catalog_path(), Some(cat_bytes)));
+        }
+        self.tile_saver.enqueue_and_spawn(batch, cx);
     }
 
     pub fn toggle_game_favorite(&mut self, id: &str) {
@@ -1837,9 +2248,11 @@ impl AppState {
         self.games_rescan_pending = false;
         let opts = self.build_game_scan_options();
         let tx = self.games_scan_tx.clone();
+        let saver = self.tile_saver.clone();
         if let Err(err) = thread::Builder::new()
             .name("slate-games-scan".to_string())
             .spawn(move || {
+                saver.flush_sync();
                 let mut guard = GamesScanGuard {
                     tx: Some(tx),
                     icon_cache_dir: opts.icon_cache_dir.clone(),
@@ -1869,6 +2282,153 @@ impl AppState {
             self.games_scanning = false;
             eprintln!("[games] failed to spawn scan thread: {err}");
         }
+    }
+}
+
+/// Reorders an Apps Hub tile (either pinned bar favorite rank or custom grid order),
+/// persists off-thread via `AsyncFileSaver`, and notifies `CardId::Apps`.
+pub fn reorder_app_tile(
+    state: &Rc<RefCell<AppState>>,
+    cx: &mut App,
+    is_pinned: bool,
+    visible_keys: &[String],
+    from_key: &str,
+    to_key: &str,
+) {
+    let changed = {
+        let mut st = state.borrow_mut();
+        let AppState {
+            apps_catalog,
+            apps_custom_order,
+            ..
+        } = &mut *st;
+        let ok = apply_app_tile_reorder(
+            apps_catalog,
+            apps_custom_order,
+            is_pinned,
+            visible_keys,
+            from_key,
+            to_key,
+        );
+        if ok {
+            let mut batch = Vec::with_capacity(2);
+            if is_pinned {
+                batch.push((st.apps_prefs_path(), Some(st.build_apps_prefs_bytes())));
+            } else {
+                batch.push((
+                    st.apps_order_path(),
+                    Some(serialize_order_file(&st.apps_custom_order).into_bytes()),
+                ));
+            }
+            if let Some(cat_bytes) = st.build_apps_catalog_bytes() {
+                batch.push((st.apps_catalog_path(), Some(cat_bytes)));
+            }
+            st.tile_saver.enqueue_and_spawn(batch, cx);
+        }
+        ok
+    };
+    if changed {
+        notify_card(state, CardId::Apps, cx);
+    }
+}
+
+/// Reorders a Game Hub tile (either pinned bar favorite IDs or custom grid order),
+/// persists off-thread via `AsyncFileSaver`, and notifies `CardId::Games`.
+pub fn reorder_game_tile(
+    state: &Rc<RefCell<AppState>>,
+    cx: &mut App,
+    is_pinned: bool,
+    visible_ids: &[String],
+    from_id: &str,
+    to_id: &str,
+) {
+    let changed = {
+        let mut st = state.borrow_mut();
+        let AppState {
+            games_catalog,
+            games_custom_order,
+            ..
+        } = &mut *st;
+        let ok = apply_game_tile_reorder(
+            games_catalog,
+            games_custom_order,
+            is_pinned,
+            visible_ids,
+            from_id,
+            to_id,
+        );
+        if ok {
+            let mut batch = Vec::with_capacity(2);
+            if is_pinned {
+                batch.push((
+                    st.games_favorites_path(),
+                    Some(st.build_games_favorites_bytes()),
+                ));
+            } else {
+                batch.push((
+                    st.games_order_path(),
+                    Some(serialize_order_file(&st.games_custom_order).into_bytes()),
+                ));
+            }
+            if let Some(cat_bytes) = st.build_games_catalog_bytes() {
+                batch.push((st.games_catalog_path(), Some(cat_bytes)));
+            }
+            st.tile_saver.enqueue_and_spawn(batch, cx);
+        }
+        ok
+    };
+    if changed {
+        notify_card(state, CardId::Games, cx);
+    }
+}
+
+/// Clears custom Apps Hub tile ordering, removes `Data\apps-order.txt` off-thread,
+/// restores default ordering, and notifies `CardId::Apps`.
+pub fn reset_apps_custom_order(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let changed = {
+        let mut st = state.borrow_mut();
+        let AppState {
+            apps_catalog,
+            apps_custom_order,
+            ..
+        } = &mut *st;
+        let ok = clear_apps_custom_order(apps_catalog, apps_custom_order);
+        if ok {
+            let mut batch = vec![(st.apps_order_path(), None)];
+            if let Some(cat_bytes) = st.build_apps_catalog_bytes() {
+                batch.push((st.apps_catalog_path(), Some(cat_bytes)));
+            }
+            st.tile_saver.enqueue_and_spawn(batch, cx);
+        }
+        ok
+    };
+    if changed {
+        notify_card(state, CardId::Apps, cx);
+    }
+}
+
+/// Clears custom Game Hub tile ordering, removes `Data\games-order.txt` off-thread,
+/// restores default `(category, title, id)` ordering, and notifies `CardId::Games`.
+pub fn reset_games_custom_order(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let changed = {
+        let mut st = state.borrow_mut();
+        let AppState {
+            games_catalog,
+            games_custom_order,
+            ..
+        } = &mut *st;
+        let ok = clear_games_custom_order(games_catalog, games_custom_order);
+        if ok {
+            let mut batch = vec![(st.games_order_path(), None)];
+            if let Some(cat_bytes) = st.build_games_catalog_bytes() {
+                batch.push((st.games_catalog_path(), Some(cat_bytes)));
+            }
+            st.tile_saver.enqueue_and_spawn(batch, cx);
+        }
+        ok
+    };
+    if changed {
+        notify_card(state, CardId::Games, cx);
     }
 }
 
@@ -2002,11 +2562,17 @@ pub fn refresh_cards_after_uncover(state: &Rc<RefCell<AppState>>, cx: &mut App) 
 pub struct ConfigChangeTargets {
     pub layout_changed: bool,
     pub global_changed: bool,
+    pub hotkeys_changed: bool,
     pub cards: Vec<CardId>,
 }
 
 /// Computes the minimal set of cards (or global/layout refresh) required for a `Config` mutation.
 pub fn config_change_targets(before: &Config, after: &Config) -> ConfigChangeTargets {
+    let hotkeys_changed = before.hotkey_toggle_hud != after.hotkey_toggle_hud
+        || before.hotkey_toggle_privacy != after.hotkey_toggle_privacy
+        || before.hotkey_reload_layout != after.hotkey_reload_layout
+        || before.hotkey_open_settings != after.hotkey_open_settings;
+
     let layout_changed = before.ui_scale != after.ui_scale
         || before.layout_placement != after.layout_placement
         || before.layout_wrap != after.layout_wrap
@@ -2094,6 +2660,7 @@ pub fn config_change_targets(before: &Config, after: &Config) -> ConfigChangeTar
         }
 
         let apps_changed = before.apps_source_mode != after.apps_source_mode
+            || before.apps_include_store != after.apps_include_store
             || before.apps_auto_import != after.apps_auto_import
             || before.desktop_tidy != after.desktop_tidy;
         if apps_changed {
@@ -2117,8 +2684,82 @@ pub fn config_change_targets(before: &Config, after: &Config) -> ConfigChangeTar
     ConfigChangeTargets {
         layout_changed,
         global_changed,
+        hotkeys_changed,
         cards,
     }
+}
+
+/// Triggers a Win32 global hotkey registration sync for the current `Config`.
+pub fn sync_hotkeys(state: &Rc<RefCell<AppState>>) {
+    state.borrow().sync_hotkeys();
+}
+
+/// Sets the master `hud_hidden` state, cleanly parking all 9 cards + background telemetry/media/
+/// visualizer workers at 0% idle when hidden and restoring/re-pinning everything when shown.
+pub fn set_hud_hidden(state: &Rc<RefCell<AppState>>, hidden: bool, cx: &mut App) {
+    if state.borrow().hud_hidden == hidden {
+        return;
+    }
+
+    if hidden {
+        dismiss_menu(state, cx);
+        let (worker_tx, worker_cfg) = {
+            let mut st = state.borrow_mut();
+            let prev_mask = effective_visibility_mask(&st.cfg, st.hud_hidden);
+            st.hud_hidden = true;
+            st.hud_hidden_atomic.store(true, Ordering::Release);
+            let _ = st.apply_layout();
+            st.sync_visibility_mask(prev_mask);
+            st.tray.set_hud_hidden(true);
+            (st.worker_tx.clone(), st.cfg.clone())
+        };
+        let _ = worker_tx.try_send(WorkerCommand::UpdateConfig(Box::new(worker_cfg)));
+        reset_visualizer_if_hidden(state, cx);
+        notify_settings(state, cx);
+    } else {
+        let (has_monitors, worker_tx, worker_cfg) = {
+            let mut st = state.borrow_mut();
+            st.hud_hidden = false;
+            st.hud_hidden_atomic.store(false, Ordering::Release);
+            st.tray.set_hud_hidden(false);
+            st.sync_visibility_mask(CardVisibilityMask::from_bits(0));
+            st.sync_ping_worker(None);
+            let _ = st.apply_layout();
+            (!st.monitors.is_empty(), st.worker_tx.clone(), st.cfg.clone())
+        };
+        let _ = worker_tx.try_send(WorkerCommand::UpdateConfig(Box::new(worker_cfg)));
+        if has_monitors {
+            let _ = repin_all_widgets("hud_shown");
+        }
+        sync_all_viewports(state, cx);
+        refresh_cards_after_uncover(state, cx);
+        notify_settings(state, cx);
+    }
+}
+
+/// Toggles master HUD visibility (used by both the tray menu item and `HotkeyAction::ToggleHud`).
+pub fn toggle_hud_visibility(state: &Rc<RefCell<AppState>>, cx: &mut App) {
+    let next = !state.borrow().hud_hidden;
+    set_hud_hidden(state, next, cx);
+}
+
+/// Shared Reload Layout path reused by Tray, Global Hotkey, and Settings.
+pub fn reload_layout_shell(state: &Rc<RefCell<AppState>>, reason: &str, cx: &mut App) {
+    let hud_hidden = state.borrow().hud_hidden;
+    if !hud_hidden {
+        let _ = repin_all_widgets(reason);
+    }
+    state.borrow().probe.request_refresh();
+    let uncovered = state.borrow_mut().apply_layout();
+    if !hud_hidden {
+        sync_all_viewports(state, cx);
+        if uncovered {
+            refresh_cards_after_uncover(state, cx);
+        } else {
+            notify_all_cards(state, cx);
+        }
+    }
+    notify_settings(state, cx);
 }
 
 /// Flushes any debounced `config.toml` write off-thread (e.g., on slider release or Settings close).
@@ -2155,7 +2796,9 @@ pub fn mutate_config_deferred_save(
 pub fn reset_visualizer_if_hidden(state: &Rc<RefCell<AppState>>, cx: &mut App) {
     let (vis_v, full_hidden, clear_peaks) = {
         let mut st = state.borrow_mut();
-        let hidden = !st.cfg.show_visualizer
+        let hidden = st.hud_hidden
+            || st.headless_hidden
+            || !st.cfg.show_visualizer
             || st.visualizer_hidden
             || st.visualizer.mode == VisualizerMode::Suspended;
         let no_caps = st.cfg.visualizer_style != VisualizerStyle::PeakCaps;
@@ -2179,6 +2822,7 @@ pub fn reset_visualizer_if_hidden(state: &Rc<RefCell<AppState>>, cx: &mut App) {
 
 fn apps_scan_config_changed(before: &Config, after: &Config) -> bool {
     before.apps_source_mode != after.apps_source_mode
+        || before.apps_include_store != after.apps_include_store
         || (!before.apps_auto_import && after.apps_auto_import)
 }
 
@@ -2236,7 +2880,7 @@ fn mutate_config_impl(
         if st.cfg == before {
             None
         } else {
-            let prev_media_active = CardVisibilityMask::from_config(&before).media_worker_active();
+            let prev_mask = effective_visibility_mask(&before, st.hud_hidden);
             if before.daily_reset_hour != st.cfg.daily_reset_hour {
                 let hour = st.cfg.daily_reset_hour;
                 st.notes_store.set_reset_hour(hour);
@@ -2254,6 +2898,9 @@ fn mutate_config_impl(
             if before.privacy_mode != st.cfg.privacy_mode {
                 st.tray.set_privacy_mode(st.cfg.privacy_mode);
             }
+            if targets.hotkeys_changed {
+                st.sync_hotkeys();
+            }
             if before.visualizer_decay != st.cfg.visualizer_decay {
                 st.vis_engine.set_decay(st.cfg.visualizer_decay);
             }
@@ -2270,7 +2917,8 @@ fn mutate_config_impl(
                 st.slow_poll_on_battery_atomic
                     .store(st.cfg.slow_poll_on_battery, Ordering::Release);
             }
-            st.sync_visibility_mask(prev_media_active);
+            st.sync_visibility_mask(prev_mask);
+            st.sync_ping_worker(Some(before.effective_ping_host()));
 
             let vis_style_left_peaks = before.visualizer_style == VisualizerStyle::PeakCaps
                 && st.cfg.visualizer_style != VisualizerStyle::PeakCaps;
@@ -2387,7 +3035,7 @@ fn apply_config_replacement_internal(
     let (worker_cfg, tidy_changed, tidy_next, uncovered, disks_retarget, net_retarget) = {
         let mut st = state.borrow_mut();
         let before = st.cfg.clone();
-        let prev_media_active = CardVisibilityMask::from_config(&before).media_worker_active();
+        let prev_mask = effective_visibility_mask(&before, st.hud_hidden);
         st.cfg = next_cfg.normalized();
         let reset_hour = st.cfg.daily_reset_hour;
         let privacy = st.cfg.privacy_mode;
@@ -2396,12 +3044,14 @@ fn apply_config_replacement_internal(
             .store(st.cfg.telemetry_poll_ms, Ordering::Release);
         st.slow_poll_on_battery_atomic
             .store(st.cfg.slow_poll_on_battery, Ordering::Release);
-        st.sync_visibility_mask(prev_media_active);
+        st.sync_visibility_mask(prev_mask);
+        st.sync_ping_worker(Some(before.effective_ping_host()));
         st.notes_store.set_reset_hour(reset_hour);
         if persist_and_notify_worker {
             st.spawn_save_config_async(cx);
         }
         st.tray.set_privacy_mode(privacy);
+        st.sync_hotkeys();
         st.vis_engine.set_decay(decay);
         let on_battery = st.battery.has_battery && !st.battery.on_ac;
         st.vis_engine
@@ -2819,6 +3469,15 @@ mod tests {
         assert!(!t_vis.layout_changed && !t_vis.global_changed);
         assert_eq!(t_vis.cards, vec![CardId::Visualizer]);
 
+        // apps_include_store notifies only Apps and triggers an Apps rescan.
+        let mut store_cfg = base.clone();
+        store_cfg.apps_include_store = !base.apps_include_store;
+        let t_store = config_change_targets(&base, &store_cfg);
+        assert!(!t_store.layout_changed && !t_store.global_changed);
+        assert_eq!(t_store.cards, vec![CardId::Apps]);
+        assert!(apps_scan_config_changed(&base, &store_cfg));
+        assert!(apps_scan_config_changed(&store_cfg, &base));
+
         // visualizer_battery_saver does not trigger a 9-card relayout.
         let mut vbs_cfg = base.clone();
         vbs_cfg.visualizer_battery_saver = !base.visualizer_battery_saver;
@@ -2842,6 +3501,18 @@ mod tests {
         let mut spec_cfg = base.clone();
         spec_cfg.layout_placement = slate_core::LayoutPlacement::Specific;
         assert!(config_change_targets(&base, &spec_cfg).layout_changed);
+
+        // Hotkey changes set hotkeys_changed only (no card repaints or relayout).
+        for action in HotkeyAction::ALL {
+            let mut hk_cfg = base.clone();
+            hk_cfg.set_hotkey_binding(action, "Ctrl+Shift+H".to_string());
+            let t_hk = config_change_targets(&base, &hk_cfg);
+            assert!(t_hk.hotkeys_changed, "expected hotkeys_changed for {action:?}");
+            assert!(!t_hk.layout_changed);
+            assert!(!t_hk.global_changed);
+            assert!(t_hk.cards.is_empty());
+        }
+        assert!(!config_change_targets(&base, &theme_cfg).hotkeys_changed);
     }
 
     fn test_monitor(
@@ -2947,6 +3618,7 @@ mod tests {
         let init_out = apply_layout_snapshot_transition(
             &mut applied_layout,
             &mut headless_hidden,
+            false,
             &mut visualizer_hidden,
             &mut hud_covered,
             &mut vis_caps_active,
@@ -2977,6 +3649,7 @@ mod tests {
         let hide_out = apply_layout_snapshot_transition(
             &mut applied_layout,
             &mut headless_hidden,
+            false,
             &mut visualizer_hidden,
             &mut hud_covered,
             &mut vis_caps_active,
@@ -3002,6 +3675,7 @@ mod tests {
         let repeat_out = apply_layout_snapshot_transition(
             &mut applied_layout,
             &mut headless_hidden,
+            false,
             &mut visualizer_hidden,
             &mut hud_covered,
             &mut vis_caps_active,
@@ -3030,6 +3704,7 @@ mod tests {
         let restore_out = apply_layout_snapshot_transition(
             &mut applied_layout,
             &mut headless_hidden,
+            false,
             &mut visualizer_hidden,
             &mut hud_covered,
             &mut vis_caps_active,
@@ -3047,5 +3722,435 @@ mod tests {
         assert!(applied_layout.is_some());
         assert_eq!(restore_ops.len(), CardId::ALL.len());
         assert!(restore_ops.iter().any(|(_, has_b, vis)| *has_b && *vis));
+    }
+
+    #[test]
+    fn hud_hidden_hides_all_cards_parks_visibility_mask_and_restores_cleanly() {
+        let cfg = Config::default();
+        let fs = FullscreenState::default();
+        let mon = test_monitor(
+            r"\\.\DISPLAY1",
+            r"\\?\DISPLAY#TEST#1",
+            "Primary Monitor",
+            slate_core::MonitorKind::External,
+            true,
+            PixelRect::new(0, 0, 1920, 1040),
+            96,
+        );
+
+        // Visibility mask zeroes completely when `hud_hidden == true` and restores when `false`.
+        let active_mask = effective_visibility_mask(&cfg, false);
+        assert!(active_mask.show_system());
+        assert!(active_mask.media_worker_active());
+        assert!(active_mask.battery_poll_needed(false, true, true));
+
+        let parked_mask = effective_visibility_mask(&cfg, true);
+        assert_eq!(parked_mask.bits(), 0);
+        assert!(!parked_mask.show_system());
+        assert!(!parked_mask.show_disks());
+        assert!(!parked_mask.show_network());
+        assert!(!parked_mask.show_battery());
+        assert!(!parked_mask.media_worker_active());
+        assert!(!parked_mask.battery_poll_needed(true, true, true));
+
+        let mut applied_layout: Option<AppliedLayoutSnapshot> = None;
+        let mut headless_hidden = false;
+        let mut visualizer_hidden = false;
+        let mut hud_covered = false;
+        let mut vis_caps_active = true;
+        let mut layout_plan = slate_core::plan_layout(&LayoutInput::default());
+
+        // 1. Initial visible layout.
+        let snap = compute_layout_snapshot_for(
+            std::slice::from_ref(&mon),
+            &cfg,
+            &fs,
+            true,
+            false,
+            true,
+            vis_caps_active,
+        );
+        let _ = apply_layout_snapshot_transition(
+            &mut applied_layout,
+            &mut headless_hidden,
+            false,
+            &mut visualizer_hidden,
+            &mut hud_covered,
+            &mut vis_caps_active,
+            &mut layout_plan,
+            snap.clone(),
+            cfg.show_visualizer,
+            true,
+            |_, _, _| {},
+        );
+        assert!(applied_layout.is_some());
+        assert!(!headless_hidden);
+        assert!(!visualizer_hidden);
+
+        // 2. Flip `hud_hidden = true`: hides all 9 cards, clears snapshot, suspends visualizer.
+        let mut hide_ops = Vec::new();
+        let hide_out = apply_layout_snapshot_transition(
+            &mut applied_layout,
+            &mut headless_hidden,
+            true,
+            &mut visualizer_hidden,
+            &mut hud_covered,
+            &mut vis_caps_active,
+            &mut layout_plan,
+            snap.clone(),
+            cfg.show_visualizer,
+            true,
+            |id, bounds, vis| hide_ops.push((id, bounds.is_some(), vis)),
+        );
+        assert!(hide_out.geometry_changed);
+        assert!(hide_out.state_updated);
+        assert!(!headless_hidden);
+        assert!(visualizer_hidden);
+        assert!(!vis_caps_active);
+        assert!(applied_layout.is_none());
+        assert_eq!(hide_ops.len(), CardId::ALL.len());
+        assert!(hide_ops.iter().all(|(_, has_b, vis)| !has_b && !vis));
+
+        // 3. Subsequent display event while still `hud_hidden` is a no-op (keeps cards hidden).
+        let mut noop_ops = Vec::new();
+        let noop_out = apply_layout_snapshot_transition(
+            &mut applied_layout,
+            &mut headless_hidden,
+            true,
+            &mut visualizer_hidden,
+            &mut hud_covered,
+            &mut vis_caps_active,
+            &mut layout_plan,
+            snap.clone(),
+            cfg.show_visualizer,
+            false,
+            |id, bounds, vis| noop_ops.push((id, bounds.is_some(), vis)),
+        );
+        assert!(!noop_out.geometry_changed);
+        assert!(!noop_out.state_updated);
+        assert!(noop_ops.is_empty());
+
+        // 4. Flip `hud_hidden = false`: restores all 9 visible cards and applied snapshot.
+        let mut restore_ops = Vec::new();
+        let restore_out = apply_layout_snapshot_transition(
+            &mut applied_layout,
+            &mut headless_hidden,
+            false,
+            &mut visualizer_hidden,
+            &mut hud_covered,
+            &mut vis_caps_active,
+            &mut layout_plan,
+            snap,
+            cfg.show_visualizer,
+            true,
+            |id, bounds, vis| restore_ops.push((id, bounds.is_some(), vis)),
+        );
+        assert!(restore_out.geometry_changed);
+        assert!(restore_out.state_updated);
+        assert!(!visualizer_hidden);
+        assert!(applied_layout.is_some());
+        assert_eq!(restore_ops.len(), CardId::ALL.len());
+        assert!(restore_ops.iter().all(|(_, has_b, vis)| *has_b && *vis));
+    }
+
+    #[test]
+    fn duplicate_hotkey_chord_deduplication_and_binding_builder() {
+        let mut cfg = Config::default();
+        cfg.assign_hotkey_dedup(HotkeyAction::ToggleHud, "Ctrl+Shift+H".to_string());
+        cfg.assign_hotkey_dedup(HotkeyAction::OpenSettings, "Ctrl+Alt+S".to_string());
+        assert_eq!(cfg.hotkey_toggle_hud, "Ctrl+Shift+H");
+        assert_eq!(cfg.hotkey_open_settings, "Ctrl+Alt+S");
+
+        // Assigning the same chord (even different modifier order/case) to another action clears the old owner.
+        cfg.assign_hotkey_dedup(HotkeyAction::TogglePrivacy, "shift+ctrl+h".to_string());
+        assert_eq!(cfg.hotkey_toggle_hud, "");
+        assert_eq!(cfg.hotkey_toggle_privacy, "Ctrl+Shift+H");
+        assert_eq!(cfg.hotkey_open_settings, "Ctrl+Alt+S");
+
+        // `build_hotkey_bindings` preserves all 4 slots in `HotkeyAction::ALL` order.
+        let built = build_hotkey_bindings(&cfg);
+        assert_eq!(built.len(), 4);
+        assert_eq!(built[0].0, HotkeyAction::ToggleHud);
+        assert_eq!(built[0].1, Ok(None));
+        assert_eq!(built[1].0, HotkeyAction::TogglePrivacy);
+        assert!(built[1].1.as_ref().unwrap().is_some());
+        assert_eq!(built[2].0, HotkeyAction::ReloadLayout);
+        assert_eq!(built[2].1, Ok(None));
+        assert_eq!(built[3].0, HotkeyAction::OpenSettings);
+        assert!(built[3].1.as_ref().unwrap().is_some());
+    }
+
+    fn test_app_entry(name: &str, cat: AppCategory, favorite: bool, rank: u32, idx: usize) -> AppEntry {
+        AppEntry {
+            id: format!("App{:02}", idx + 1),
+            key: slate_core::app_shortcut_key(name),
+            name: name.to_string(),
+            label: name.to_string(),
+            path: PathBuf::from(format!(r"C:\Apps\{name}.lnk")),
+            category: cat,
+            favorite,
+            rank,
+            hidden: false,
+            catalog_index: idx,
+            icon_path: None,
+            icon_is_fallback: true,
+            secondary_path: None,
+            secondary_label: String::new(),
+            is_manual: false,
+        }
+    }
+
+    fn test_game_record(id: &str, title: &str, cat: GameCategory) -> GameRecord {
+        GameRecord {
+            id: id.to_string(),
+            title: title.to_string(),
+            path: format!("steam://rungameid/{id}"),
+            source: "steam:c".to_string(),
+            source_kind: slate_core::GameSourceKind::Steam,
+            folder: r"C:\Steam".to_string(),
+            category: cat,
+            arguments: String::new(),
+            working_directory: String::new(),
+            confidence: "platform".to_string(),
+            available: true,
+            aliases: Vec::new(),
+            override_applied: false,
+            steam_install_missing: false,
+            presentation_override: false,
+            hidden: false,
+            favorite: false,
+            is_manual: false,
+            icon_path: None,
+            icon_is_fallback: true,
+        }
+    }
+
+    #[test]
+    fn apps_state_reorder_reset_and_rescan_preservation() {
+        let mut catalog = AppCatalog {
+            version: APP_CATALOG_VERSION,
+            shortcut_folder: PathBuf::from(r"C:\Apps"),
+            warnings: 0,
+            apps: vec![
+                test_app_entry("Alpha", AppCategory::Utilities, true, 1, 0),
+                test_app_entry("Beta", AppCategory::Utilities, true, 2, 1),
+                test_app_entry("Gamma", AppCategory::Utilities, true, 3, 2),
+                test_app_entry("Discord", AppCategory::Communication, false, 0, 3),
+            ],
+        };
+        let mut custom_order = Vec::new();
+
+        // 1. Grid drag in Utilities category (Gamma onto Alpha -> [Gamma, Alpha, Beta]).
+        let util_keys: Vec<String> = catalog
+            .apps
+            .iter()
+            .filter(|a| a.category == AppCategory::Utilities)
+            .map(|a| a.key.clone())
+            .collect();
+        assert!(apply_app_tile_reorder(
+            &mut catalog,
+            &mut custom_order,
+            false,
+            &util_keys,
+            &slate_core::app_shortcut_key("Gamma"),
+            &slate_core::app_shortcut_key("Alpha"),
+        ));
+        let util_names: Vec<&str> = catalog
+            .apps
+            .iter()
+            .filter(|a| a.category == AppCategory::Utilities)
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(util_names, vec!["Gamma", "Alpha", "Beta"]);
+
+        // 2. Pinned bar reorder updates favorite ranks deterministically without altering grid order.
+        let fav_keys: Vec<String> = ordered_app_favorites(&catalog.apps)
+            .into_iter()
+            .map(|a| a.key.clone())
+            .collect();
+        assert!(apply_app_tile_reorder(
+            &mut catalog,
+            &mut custom_order,
+            true,
+            &fav_keys,
+            &slate_core::app_shortcut_key("Alpha"),
+            &slate_core::app_shortcut_key("Gamma"),
+        ));
+        let fav_names: Vec<&str> = ordered_app_favorites(&catalog.apps)
+            .into_iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(fav_names, vec!["Beta", "Gamma", "Alpha"]);
+
+        // 3. Simulated AppsScanned replacement preserves custom grid order and appends new apps.
+        let rescanned = vec![
+            test_app_entry("Alpha", AppCategory::Utilities, true, 2, 0),
+            test_app_entry("Beta", AppCategory::Utilities, true, 0, 1),
+            test_app_entry("Discord", AppCategory::Communication, false, 0, 2),
+            test_app_entry("Gamma", AppCategory::Utilities, true, 1, 3),
+            test_app_entry("ZetaNew", AppCategory::Utilities, false, 0, 4),
+        ];
+        apply_apps_scan_entries(
+            &mut catalog,
+            &custom_order,
+            PathBuf::from(r"C:\Apps"),
+            rescanned,
+            0,
+        );
+        let after_scan: Vec<&str> = catalog
+            .apps
+            .iter()
+            .filter(|a| a.category == AppCategory::Utilities)
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(after_scan, vec!["Gamma", "Alpha", "Beta", "ZetaNew"]);
+        assert_eq!(
+            catalog
+                .apps
+                .iter()
+                .map(|a| a.catalog_index)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4]
+        );
+
+        // 4. Reset clears custom order and restores default alphabetical ordering.
+        assert!(clear_apps_custom_order(&mut catalog, &mut custom_order));
+        assert!(custom_order.is_empty());
+        assert!(!clear_apps_custom_order(&mut catalog, &mut custom_order));
+        let reset_names: Vec<&str> = catalog.apps.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            reset_names,
+            vec!["Alpha", "Beta", "Discord", "Gamma", "ZetaNew"]
+        );
+    }
+
+    #[test]
+    fn games_state_reorder_reset_and_rescan_preservation() {
+        let mut catalog = GameCatalog {
+            version: GAME_CATALOG_VERSION,
+            games: vec![
+                test_game_record("steam:10", "Alpha RPG", GameCategory::Rpg),
+                test_game_record("steam:20", "Beta RPG", GameCategory::Rpg),
+                test_game_record("steam:30", "Delta Action", GameCategory::Action),
+                test_game_record("steam:40", "Echo Action", GameCategory::Action),
+            ],
+            platforms: vec![PlatformEntry {
+                id: "platform:steam".to_string(),
+                title: "Steam".to_string(),
+                path: "steam://open/main".to_string(),
+                icon_source: String::new(),
+                icon_index: 0,
+                icon_path: None,
+                icon_is_fallback: true,
+                available: true,
+            }],
+            favorites: vec![
+                "steam:10".to_string(),
+                "platform:steam".to_string(),
+                "steam:30".to_string(),
+            ],
+            recents: vec!["steam:40".to_string(), "steam:10".to_string()],
+            warnings: Vec::new(),
+        };
+        let mut custom_order = Vec::new();
+
+        // 1. Grid drag in All tab (Echo Action onto Alpha RPG).
+        let all_ids: Vec<String> = catalog.games.iter().map(|g| g.id.clone()).collect();
+        assert!(apply_game_tile_reorder(
+            &mut catalog,
+            &mut custom_order,
+            false,
+            &all_ids,
+            "STEAM:40",
+            "steam:10",
+        ));
+        let after_drag: Vec<&str> = catalog.games.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(
+            after_drag,
+            vec!["steam:40", "steam:10", "steam:20", "steam:30"]
+        );
+
+        // 2. Pinned bar drag supports both GameRecord::id and PlatformEntry::id case-insensitively.
+        let pin_ids = catalog.favorites.clone();
+        assert!(apply_game_tile_reorder(
+            &mut catalog,
+            &mut custom_order,
+            true,
+            &pin_ids,
+            "STEAM:30",
+            "STEAM:10",
+        ));
+        assert_eq!(
+            catalog.favorites,
+            vec!["steam:30", "steam:10", "platform:steam"]
+        );
+
+        // 3. Simulated GamesScanned replacement preserves custom grid order and appends new games in default order.
+        let rescanned_games = vec![
+            test_game_record("steam:10", "Alpha RPG", GameCategory::Rpg),
+            test_game_record("steam:20", "Beta RPG", GameCategory::Rpg),
+            test_game_record("steam:50", "Aardvark Strategy", GameCategory::Strategy),
+            test_game_record("steam:30", "Delta Action", GameCategory::Action),
+            test_game_record("steam:40", "Echo Action", GameCategory::Action),
+        ];
+        let prev_platforms = catalog.platforms.clone();
+        let prev_favorites = catalog.favorites.clone();
+        let prev_recents = catalog.recents.clone();
+        apply_games_scan_entries(
+            &mut catalog,
+            &custom_order,
+            rescanned_games,
+            prev_platforms,
+            prev_favorites,
+            prev_recents,
+            Vec::new(),
+        );
+        let after_scan: Vec<&str> = catalog.games.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(
+            after_scan,
+            vec!["steam:40", "steam:10", "steam:20", "steam:30", "steam:50"]
+        );
+
+        // 4. Reset clears custom order and restores default (category, title, id) ordering.
+        assert!(clear_games_custom_order(&mut catalog, &mut custom_order));
+        assert!(custom_order.is_empty());
+        assert!(!clear_games_custom_order(&mut catalog, &mut custom_order));
+        let reset_ids: Vec<&str> = catalog.games.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(
+            reset_ids,
+            vec!["steam:10", "steam:20", "steam:30", "steam:40", "steam:50"]
+        );
+    }
+
+    #[test]
+    fn async_file_saver_coalesces_writes_flushes_atomically_and_removes_on_reset() {
+        let dir = std::env::temp_dir().join(format!(
+            "slatehud_tile_saver_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let order_path = dir.join("apps-order.txt");
+
+        let saver = AsyncFileSaver::default();
+        // Rapid consecutive enqueues coalesce per path (latest wins).
+        saver.enqueue_batch_only(vec![(
+            order_path.clone(),
+            Some(serialize_order_file(&["k1".to_string(), "k2".to_string()]).into_bytes()),
+        )]);
+        saver.enqueue_batch_only(vec![(
+            order_path.clone(),
+            Some(serialize_order_file(&["k2".to_string(), "k1".to_string()]).into_bytes()),
+        )]);
+        saver.flush_sync();
+        assert_eq!(load_order_file(&order_path), vec!["k2", "k1"]);
+
+        // Enqueuing `None` removes the order file cleanly on flush.
+        saver.enqueue_batch_only(vec![(order_path.clone(), None)]);
+        saver.flush_sync();
+        assert!(!order_path.exists());
+        assert!(load_order_file(&order_path).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

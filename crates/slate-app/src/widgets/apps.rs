@@ -3,26 +3,27 @@
 //! async background scan, `DesktopTidy` & `Auto-import` suite toggles). Zero `unsafe` code.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
 use gpui::{
-    Context, Entity, FontWeight, MouseButton, ObjectFit, Render, ScrollDelta, ScrollEvent, Window,
-    div, img, prelude::*, px,
+    Context, Entity, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, Render, ScrollDelta, ScrollEvent, Window, div, img, prelude::*, px,
 };
 use slate_core::{
-    APP_MAX_FAVORITES, AppCategory, AppEntry, CardId, ordered_app_favorites,
+    APP_MAX_FAVORITES, AppCategory, AppEntry, CardId, is_apps_folder_target, ordered_app_favorites,
 };
 use slate_win32::{launch_app_or_uri, open_folder, reveal_in_explorer};
 
 use crate::menu::MenuItem;
 use crate::state::{
-    AppState, dismiss_menu, notify_card, open_suite_menu, set_card_keyboard_focus,
-    toggle_apps_auto_import, toggle_desktop_tidy,
+    AppState, dismiss_menu, notify_card, open_suite_menu, reorder_app_tile,
+    reset_apps_custom_order, set_card_keyboard_focus, toggle_apps_auto_import, toggle_desktop_tidy,
 };
 use crate::text_input::{InlineTextInput, TextInputOptions};
 use crate::theme::{FONT_ICON, TextTooltip, ThemeColors, card_container, with_alpha};
+use crate::widgets::{TileDragState, TileDragZone, drag_keys_match};
 
 // Unscaled vertical layout constants for dynamic row pagination (matches render tree below).
 // Base chrome = pt(11) + pb(9) + header(22) + gap(8) + search(24) + gap(8)
@@ -94,6 +95,7 @@ pub struct AppsCardView {
     classic_view: bool,
     search_query: String,
     search_input: Entity<InlineTextInput>,
+    drag: Option<TileDragState>,
 }
 
 impl AppsCardView {
@@ -127,6 +129,7 @@ impl AppsCardView {
                     let _ = view_chg.update(cx, |v, cx| {
                         v.search_query = query;
                         v.page = 0;
+                        v.drag = None;
                         cx.notify();
                     });
                 })),
@@ -148,18 +151,148 @@ impl AppsCardView {
             classic_view: false,
             search_query: String::new(),
             search_input,
+            drag: None,
+        }
+    }
+
+    /// Defensively clears any active/pending pointer drag (called on `AppsScanned` refreshes).
+    pub fn clear_drag(&mut self) {
+        self.drag = None;
+    }
+
+    fn cancel_drag_and_notify(&mut self, cx: &mut Context<Self>) {
+        if let Some(drag) = self.drag.take()
+            && drag.active
+        {
+            cx.notify();
+        }
+    }
+
+    fn begin_tile_drag(
+        &mut self,
+        zone: TileDragZone,
+        key: String,
+        ev: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        dismiss_menu(&self.state, cx);
+        self.drag = Some(TileDragState::new(zone, key, ev.position));
+    }
+
+    fn handle_tile_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        zone: TileDragZone,
+        key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.drag.as_mut() else {
+            return;
+        };
+        cx.stop_propagation();
+        if ev.pressed_button != Some(MouseButton::Left) {
+            let was_active = drag.active;
+            self.drag = None;
+            if was_active {
+                cx.notify();
+            }
+            return;
+        }
+        drag.last_tile_move_pos = Some(ev.position);
+        let mut changed = false;
+        if !drag.active && drag.crossed_threshold(ev.position) {
+            drag.active = true;
+            changed = true;
+        }
+        if drag.active {
+            let next_hover = if drag.zone == zone && !drag_keys_match(&drag.source_key, key, false)
+            {
+                Some(key.to_string())
+            } else {
+                None
+            };
+            if drag.hover_target_key != next_hover {
+                drag.hover_target_key = next_hover;
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn handle_card_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.as_mut() else {
+            return;
+        };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            let was_active = drag.active;
+            self.drag = None;
+            if was_active {
+                cx.notify();
+            }
+            return;
+        }
+        let mut changed = false;
+        if !drag.active && drag.crossed_threshold(ev.position) {
+            drag.active = true;
+            changed = true;
+        }
+        if drag.last_tile_move_pos == Some(ev.position) {
+            drag.last_tile_move_pos = None;
+        } else {
+            drag.last_tile_move_pos = None;
+            if drag.hover_target_key.take().is_some() {
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn handle_tile_mouse_up(
+        &mut self,
+        zone: TileDragZone,
+        key: &str,
+        launch_path: &Path,
+        visible_keys: &Rc<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        if drag.active {
+            cx.notify();
+            if drag.zone == zone && !drag_keys_match(&drag.source_key, key, false) {
+                let st = Rc::clone(&self.state);
+                let visible = (**visible_keys).clone();
+                let from = drag.source_key;
+                let to = key.to_string();
+                let is_pinned = zone == TileDragZone::Pinned;
+                cx.defer(move |cx| {
+                    reorder_app_tile(&st, cx, is_pinned, &visible, &from, &to);
+                });
+            }
+        } else if drag.zone == zone && drag_keys_match(&drag.source_key, key, false) {
+            let _ = launch_app_or_uri(&launch_path.to_string_lossy(), None, None);
         }
     }
 
     fn open_card_menu(&self, cx: &mut gpui::App) {
-        let (tidy, auto_imp) = {
+        let (tidy, auto_imp, has_custom_order) = {
             let st = self.state.borrow();
-            (st.cfg.desktop_tidy, st.cfg.apps_auto_import)
+            (
+                st.cfg.desktop_tidy,
+                st.cfg.apps_auto_import,
+                !st.apps_custom_order.is_empty(),
+            )
         };
         let on_off = |b: bool| if b { "On" } else { "Off" };
         let st_tidy = Rc::clone(&self.state);
         let st_imp = Rc::clone(&self.state);
-        let extras = vec![
+        let mut extras = vec![
             MenuItem::action(
                 format!("Tidy desktop: {}", on_off(tidy)),
                 tidy,
@@ -171,6 +304,14 @@ impl AppsCardView {
                 move |cx| toggle_apps_auto_import(&st_imp, cx),
             ),
         ];
+        if has_custom_order {
+            let st_reset = Rc::clone(&self.state);
+            extras.push(MenuItem::action(
+                "Reset custom tile order",
+                false,
+                move |cx| reset_apps_custom_order(&st_reset, cx),
+            ));
+        }
         open_suite_menu(&self.state, extras, cx);
     }
 
@@ -229,8 +370,8 @@ impl AppsCardView {
             }));
         }
 
-        // Open shortcut location
-        {
+        // Open shortcut location (omitted for virtual shell:AppsFolder\ Store/MSIX entries)
+        if !is_apps_folder_target(&entry.path.to_string_lossy()) {
             let p = entry.path.clone();
             items.push(MenuItem::action("Open shortcut location", false, move |_| {
                 let _ = reveal_in_explorer(&p);
@@ -433,6 +574,11 @@ impl Render for AppsCardView {
         let end = (start + page_size).min(filtered.len());
         let page_items = &filtered[start..end];
 
+        let drag_active = self.drag.as_ref().is_some_and(|d| d.active);
+        let pinned_keys: Rc<Vec<String>> = Rc::new(favs.iter().map(|a| a.key.clone()).collect());
+        let grid_keys: Rc<Vec<String>> = Rc::new(filtered.iter().map(|a| a.key.clone()).collect());
+        let can_drag_grid = !self.show_hidden;
+
         let st_dismiss = Rc::clone(&self.state);
         let st_add = Rc::clone(&self.state);
         let st_scan = Rc::clone(&self.state);
@@ -494,6 +640,17 @@ impl Render for AppsCardView {
                         let p_launch = fav.path.clone();
                         let entry_menu = fav.clone();
                         let label = fav.label.clone();
+                        let key_down = fav.key.clone();
+                        let key_move = fav.key.clone();
+                        let key_up = fav.key.clone();
+                        let vis_keys = Rc::clone(&pinned_keys);
+                        let is_source = self
+                            .drag
+                            .as_ref()
+                            .is_some_and(|d| d.is_source(TileDragZone::Pinned, &fav.key, false));
+                        let is_target = self.drag.as_ref().is_some_and(|d| {
+                            d.is_drop_target(TileDragZone::Pinned, &fav.key, false)
+                        });
                         row_div = row_div.child(
                             div()
                                 .id(("app-pin", idx))
@@ -501,21 +658,62 @@ impl Render for AppsCardView {
                                 .min_w_0()
                                 .h_full()
                                 .rounded(px(colors.inner_radius(8.0, 12.0) * scale))
+                                .border_1()
+                                .border_color(if is_target {
+                                    colors.accent
+                                } else if is_source {
+                                    colors.divider
+                                } else {
+                                    gpui::Hsla::transparent_black()
+                                })
+                                .when(is_target, |d| d.bg(with_alpha(colors.accent, 0.18)))
+                                .when(is_source, |d| d.opacity(0.42))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(colors.tile_hover_surface()))
-                                .tooltip(TextTooltip::factory(label, colors))
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    let _ =
-                                        launch_app_or_uri(&p_launch.to_string_lossy(), None, None);
+                                .when(drag_active, |d| d.cursor_grabbing())
+                                .when(!drag_active, |d| {
+                                    d.cursor_pointer()
+                                        .hover(move |s| s.bg(colors.tile_hover_surface()))
+                                        .tooltip(TextTooltip::factory(label, colors))
                                 })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.begin_tile_drag(
+                                            TileDragZone::Pinned,
+                                            key_down.clone(),
+                                            ev,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                                    this.handle_tile_mouse_move(
+                                        ev,
+                                        TileDragZone::Pinned,
+                                        &key_move,
+                                        cx,
+                                    );
+                                }))
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev: &MouseUpEvent, _, cx| {
+                                        this.handle_tile_mouse_up(
+                                            TileDragZone::Pinned,
+                                            &key_up,
+                                            &p_launch,
+                                            &vis_keys,
+                                            cx,
+                                        );
+                                    }),
+                                )
                                 .on_mouse_down(
                                     MouseButton::Right,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
+                                        this.cancel_drag_and_notify(cx);
                                         this.open_tile_menu(entry_menu.clone(), cx);
                                     }),
                                 )
@@ -586,6 +784,7 @@ impl Render for AppsCardView {
                             this.show_hidden = false;
                             this.active_category = cat;
                             this.page = 0;
+                            this.drag = None;
                             cx.notify();
                         }),
                     )
@@ -613,9 +812,11 @@ impl Render for AppsCardView {
                 cx.stop_propagation();
                 if dy < 0.0 && this.page + 1 < page_count {
                     this.page += 1;
+                    this.drag = None;
                     cx.notify();
                 } else if dy > 0.0 && this.page > 0 {
                     this.page -= 1;
+                    this.drag = None;
                     cx.notify();
                 }
             }));
@@ -659,6 +860,19 @@ impl Render for AppsCardView {
                         let sec_p = entry.secondary_path.clone();
                         let sec_lbl = entry.secondary_label.clone();
                         let entry_menu = entry.clone();
+                        let key_down = entry.key.clone();
+                        let key_move = entry.key.clone();
+                        let key_up = entry.key.clone();
+                        let vis_keys = Rc::clone(&grid_keys);
+                        let is_source = can_drag_grid
+                            && self
+                                .drag
+                                .as_ref()
+                                .is_some_and(|d| d.is_source(TileDragZone::Grid, &entry.key, false));
+                        let is_target = can_drag_grid
+                            && self.drag.as_ref().is_some_and(|d| {
+                                d.is_drop_target(TileDragZone::Grid, &entry.key, false)
+                            });
                         let tip = if !entry.secondary_label.is_empty() {
                             format!("{}\nSecondary: {}", entry.label, entry.secondary_label)
                         } else {
@@ -666,182 +880,303 @@ impl Render for AppsCardView {
                         };
 
                         if self.classic_view {
-                            row_div = row_div.child(
-                                div()
-                                    .id(("app-tile-c", slot))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .px(px(7.0 * scale))
-                                    .rounded(px(colors.inner_radius(6.0, 10.0) * scale))
-                                    .bg(colors.tile_surface(false))
-                                    .border_1()
-                                    .border_color(colors.divider)
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(7.0 * scale))
-                                    .cursor_pointer()
-                                    .hover(move |s| {
-                                        s.bg(colors.tile_hover_surface())
-                                            .border_color(colors.accent)
-                                    })
-                                    .tooltip(TextTooltip::factory(tip, colors))
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let mut tile = div()
+                                .id(("app-tile-c", slot))
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .px(px(7.0 * scale))
+                                .rounded(px(colors.inner_radius(6.0, 10.0) * scale))
+                                .bg(if is_target {
+                                    with_alpha(colors.accent, 0.18)
+                                } else {
+                                    colors.tile_surface(false)
+                                })
+                                .border_1()
+                                .border_color(if is_target {
+                                    colors.accent
+                                } else {
+                                    colors.divider
+                                })
+                                .when(is_source, |d| d.opacity(0.42))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.0 * scale))
+                                .when(drag_active, |d| d.cursor_grabbing())
+                                .when(!drag_active, |d| {
+                                    d.cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(colors.tile_hover_surface())
+                                                .border_color(colors.accent)
+                                        })
+                                        .tooltip(TextTooltip::factory(tip, colors))
+                                });
+                            if can_drag_grid {
+                                tile = tile
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.begin_tile_drag(
+                                                TileDragZone::Grid,
+                                                key_down.clone(),
+                                                ev,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .on_mouse_move(cx.listener(
+                                        move |this, ev: &MouseMoveEvent, _, cx| {
+                                            this.handle_tile_mouse_move(
+                                                ev,
+                                                TileDragZone::Grid,
+                                                &key_move,
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev: &MouseUpEvent, _, cx| {
+                                            this.handle_tile_mouse_up(
+                                                TileDragZone::Grid,
+                                                &key_up,
+                                                &launch_p,
+                                                &vis_keys,
+                                                cx,
+                                            );
+                                        }),
+                                    );
+                            } else {
+                                tile = tile.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
+                                        this.drag = None;
+                                        dismiss_menu(&this.state, cx);
                                         let _ = launch_app_or_uri(
                                             &launch_p.to_string_lossy(),
                                             None,
                                             None,
                                         );
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.open_tile_menu(entry_menu.clone(), cx);
-                                        }),
-                                    )
-                                    .child(app_icon(
-                                        entry.icon_path.clone(),
-                                        &entry.label,
-                                        22.0,
-                                        colors,
-                                        scale,
-                                    ))
-                                    .child(
+                                    }),
+                                );
+                            }
+                            row_div = row_div.child(
+                                tile.on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.cancel_drag_and_notify(cx);
+                                        this.open_tile_menu(entry_menu.clone(), cx);
+                                    }),
+                                )
+                                .child(app_icon(
+                                    entry.icon_path.clone(),
+                                    &entry.label,
+                                    22.0,
+                                    colors,
+                                    scale,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(11.0 * t_scale))
+                                        .text_color(colors.text)
+                                        .child(entry.label.clone()),
+                                )
+                                .when_some(sec_p, |d, sp| {
+                                    d.child(
                                         div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .text_size(px(11.0 * t_scale))
-                                            .text_color(colors.text)
-                                            .child(entry.label.clone()),
-                                    )
-                                    .when_some(sec_p, |d, sp| {
-                                        d.child(
-                                            div()
-                                                .id(("app-sec-c", slot))
-                                                .flex_shrink_0()
-                                                .w(px(15.0 * scale))
-                                                .h(px(15.0 * scale))
-                                                .rounded(px(colors.inner_radius(3.0, 5.0) * scale))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(px(10.0 * scale))
-                                                .text_color(colors.accent)
-                                                .tooltip(TextTooltip::factory(
+                                            .id(("app-sec-c", slot))
+                                            .flex_shrink_0()
+                                            .w(px(15.0 * scale))
+                                            .h(px(15.0 * scale))
+                                            .rounded(px(colors.inner_radius(3.0, 5.0) * scale))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(10.0 * scale))
+                                            .text_color(colors.accent)
+                                            .when(!drag_active, |b| {
+                                                b.tooltip(TextTooltip::factory(
                                                     format!("Open {sec_lbl}"),
                                                     colors,
                                                 ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    move |_, _, cx| {
-                                                        cx.stop_propagation();
-                                                        let _ = launch_app_or_uri(
-                                                            &sp.to_string_lossy(),
-                                                            None,
-                                                            None,
-                                                        );
-                                                    },
-                                                )
-                                                .child("\u{25BE}"),
-                                        )
-                                    }),
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.drag = None;
+                                                    dismiss_menu(&this.state, cx);
+                                                    let _ = launch_app_or_uri(
+                                                        &sp.to_string_lossy(),
+                                                        None,
+                                                        None,
+                                                    );
+                                                }),
+                                            )
+                                            .child("\u{25BE}"),
+                                    )
+                                }),
                             );
                         } else {
-                            row_div = row_div.child(
-                                div()
-                                    .id(("app-tile-s", slot))
-                                    .relative()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .px(px(3.0 * scale))
-                                    .pt(px(3.5 * scale))
-                                    .pb(px(2.0 * scale))
-                                    .rounded(px(colors.inner_radius(8.0, 12.0) * scale))
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .justify_start()
-                                    .gap(px(3.0 * scale))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(colors.tile_hover_surface()))
-                                    .tooltip(TextTooltip::factory(tip, colors))
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            let mut tile = div()
+                                .id(("app-tile-s", slot))
+                                .relative()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .px(px(3.0 * scale))
+                                .pt(px(2.5 * scale))
+                                .pb(px(1.0 * scale))
+                                .rounded(px(colors.inner_radius(8.0, 12.0) * scale))
+                                .border_1()
+                                .border_color(if is_target {
+                                    colors.accent
+                                } else if is_source {
+                                    colors.divider
+                                } else {
+                                    gpui::Hsla::transparent_black()
+                                })
+                                .when(is_target, |d| d.bg(with_alpha(colors.accent, 0.18)))
+                                .when(is_source, |d| d.opacity(0.42))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_start()
+                                .gap(px(3.0 * scale))
+                                .when(drag_active, |d| d.cursor_grabbing())
+                                .when(!drag_active, |d| {
+                                    d.cursor_pointer()
+                                        .hover(move |s| s.bg(colors.tile_hover_surface()))
+                                        .tooltip(TextTooltip::factory(tip, colors))
+                                });
+                            if can_drag_grid {
+                                tile = tile
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.begin_tile_drag(
+                                                TileDragZone::Grid,
+                                                key_down.clone(),
+                                                ev,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .on_mouse_move(cx.listener(
+                                        move |this, ev: &MouseMoveEvent, _, cx| {
+                                            this.handle_tile_mouse_move(
+                                                ev,
+                                                TileDragZone::Grid,
+                                                &key_move,
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev: &MouseUpEvent, _, cx| {
+                                            this.handle_tile_mouse_up(
+                                                TileDragZone::Grid,
+                                                &key_up,
+                                                &launch_p,
+                                                &vis_keys,
+                                                cx,
+                                            );
+                                        }),
+                                    );
+                            } else {
+                                tile = tile.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
+                                        this.drag = None;
+                                        dismiss_menu(&this.state, cx);
                                         let _ = launch_app_or_uri(
                                             &launch_p.to_string_lossy(),
                                             None,
                                             None,
                                         );
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.open_tile_menu(entry_menu.clone(), cx);
-                                        }),
-                                    )
-                                    .child(app_icon(
-                                        entry.icon_path.clone(),
-                                        &entry.label,
-                                        46.0,
-                                        colors,
-                                        scale,
-                                    ))
-                                    .child(
+                                    }),
+                                );
+                            }
+                            row_div = row_div.child(
+                                tile.on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.cancel_drag_and_notify(cx);
+                                        this.open_tile_menu(entry_menu.clone(), cx);
+                                    }),
+                                )
+                                .child(app_icon(
+                                    entry.icon_path.clone(),
+                                    &entry.label,
+                                    46.0,
+                                    colors,
+                                    scale,
+                                ))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_center()
+                                        .whitespace_normal()
+                                        .text_ellipsis()
+                                        .line_clamp(2)
+                                        .text_size(px(10.5 * t_scale))
+                                        .line_height(px(13.0 * lh_scale))
+                                        .text_color(colors.text)
+                                        .child(entry.label.clone()),
+                                )
+                                .when_some(sec_p, |d, sp| {
+                                    d.child(
                                         div()
-                                            .w_full()
-                                            .text_center()
-                                            .whitespace_normal()
-                                            .text_ellipsis()
-                                            .line_clamp(2)
-                                            .text_size(px(10.5 * t_scale))
-                                            .line_height(px(13.0 * lh_scale))
-                                            .text_color(colors.text)
-                                            .child(entry.label.clone()),
-                                    )
-                                    .when_some(sec_p, |d, sp| {
-                                        d.child(
-                                            div()
-                                                .id(("app-sec-s", slot))
-                                                .absolute()
-                                                .top(px(3.0 * scale))
-                                                .right(px(3.0 * scale))
-                                                .w(px(14.0 * scale))
-                                                .h(px(14.0 * scale))
-                                                .rounded(px(colors.inner_radius(4.0, 6.0) * scale))
-                                                .bg(with_alpha(colors.input_fill, 0.9))
-                                                .border_1()
-                                                .border_color(colors.divider)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(px(9.5 * scale))
-                                                .text_color(colors.accent)
-                                                .tooltip(TextTooltip::factory(
+                                            .id(("app-sec-s", slot))
+                                            .absolute()
+                                            .top(px(3.0 * scale))
+                                            .right(px(3.0 * scale))
+                                            .w(px(14.0 * scale))
+                                            .h(px(14.0 * scale))
+                                            .rounded(px(colors.inner_radius(4.0, 6.0) * scale))
+                                            .bg(with_alpha(colors.input_fill, 0.9))
+                                            .border_1()
+                                            .border_color(colors.divider)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(9.5 * scale))
+                                            .text_color(colors.accent)
+                                            .when(!drag_active, |b| {
+                                                b.tooltip(TextTooltip::factory(
                                                     format!("Open {sec_lbl}"),
                                                     colors,
                                                 ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    move |_, _, cx| {
-                                                        cx.stop_propagation();
-                                                        let _ = launch_app_or_uri(
-                                                            &sp.to_string_lossy(),
-                                                            None,
-                                                            None,
-                                                        );
-                                                    },
-                                                )
-                                                .child("\u{25BE}"),
-                                        )
-                                    }),
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.drag = None;
+                                                    dismiss_menu(&this.state, cx);
+                                                    let _ = launch_app_or_uri(
+                                                        &sp.to_string_lossy(),
+                                                        None,
+                                                        None,
+                                                    );
+                                                }),
+                                            )
+                                            .child("\u{25BE}"),
+                                    )
+                                }),
                             );
                         }
                     } else {
@@ -867,11 +1202,26 @@ impl Render for AppsCardView {
             .gap(px(0.0))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |_, _, _, cx| dismiss_menu(&st_dismiss, cx)),
+                cx.listener(move |this, _, _, cx| {
+                    this.cancel_drag_and_notify(cx);
+                    dismiss_menu(&st_dismiss, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                this.handle_card_mouse_move(ev, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.cancel_drag_and_notify(cx);
+                }),
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, _, _, cx| this.open_card_menu(cx)),
+                cx.listener(|this, _, _, cx| {
+                    this.cancel_drag_and_notify(cx);
+                    this.open_card_menu(cx);
+                }),
             )
             // Header
             .child(
@@ -930,6 +1280,7 @@ impl Render for AppsCardView {
                                         cx.stop_propagation();
                                         this.show_hidden = !this.show_hidden;
                                         this.page = 0;
+                                        this.drag = None;
                                         cx.notify();
                                     }),
                                 ),
@@ -954,6 +1305,7 @@ impl Render for AppsCardView {
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.classic_view = !this.classic_view;
+                                        this.drag = None;
                                         cx.notify();
                                     }),
                                 ),
@@ -1129,6 +1481,7 @@ impl Render for AppsCardView {
                                             cx.stop_propagation();
                                             if this.page > 0 {
                                                 this.page -= 1;
+                                                this.drag = None;
                                                 cx.notify();
                                             }
                                         }),
@@ -1155,6 +1508,7 @@ impl Render for AppsCardView {
                                             cx.stop_propagation();
                                             if this.page + 1 < page_count {
                                                 this.page += 1;
+                                                this.drag = None;
                                                 cx.notify();
                                             }
                                         }),
