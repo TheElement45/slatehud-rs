@@ -168,7 +168,7 @@ SlateHUD was designed, directed, reviewed, and live-tested by the author with ex
 
 To keep quality and safety concrete and verifiable:
 - Core domain and UI crates enforce `#![forbid(unsafe_code)]`; Win32/COM/WinRT `unsafe` is isolated in `crates/slate-win32` under `#![deny(unsafe_op_in_unsafe_fn)]` with RAII `Drop` guards.
-- Automated unit tests cover core logic, layout/display math, config codecs, hotkey parsing, launcher parsers, and Windows helpers (`161/161` passing: `106` `slate-core`, `26` `slate-win32`, `29` `slate-app`).
+- Automated unit tests cover core logic, layout/display math, config codecs, hotkey parsing, launcher parsers, and Windows helpers (`162/162` passing: `106` `slate-core`, `27` `slate-win32`, `29` `slate-app`).
 - Changes are hands-on tested on Windows 11 before release.
 
 Pull requests, bug reports, and code reviews are always welcome.

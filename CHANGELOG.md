@@ -4,6 +4,12 @@ All notable changes to **SlateHUD (`slatehud-rs`)** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-12-29
+
+### Fixed
+- **Borderless fullscreen detection on maximized custom-chrome desktop apps (`slate-win32`):**
+  - Tightened `is_borderless` in `crates/slate-win32/src/display.rs` (`is_borderless_window_style`) to require both `WS_CAPTION` and `WS_THICKFRAME` to be absent, preventing maximized frameless resizable desktop apps (e.g., `egui`/`winit` apps like Aeri) from triggering automatic monitor switches on auto-hide taskbar setups while preserving detection for borderless fullscreen games (including `WS_MAXIMIZE` games) and browser F11.
+
 ## [1.5.0] - 2026-12-29
 
 ### Added

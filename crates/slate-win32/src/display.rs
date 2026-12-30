@@ -42,7 +42,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW,
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    MONITORINFOF_PRIMARY, WS_CAPTION, WS_EX_TOOLWINDOW,
+    MONITORINFOF_PRIMARY, WS_CAPTION, WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -466,6 +466,10 @@ fn is_shell_class_utf16(buf: &[u16]) -> bool {
         || utf16_eq_ascii(buf, "Shell_SecondaryTrayWnd")
 }
 
+fn is_borderless_window_style(style: u32) -> bool {
+    (style & WS_CAPTION.0) != WS_CAPTION.0 && (style & WS_THICKFRAME.0) == 0
+}
+
 fn monitor_index_for_hwnd(hwnd: HWND, monitors: &[MonitorInfo]) -> Option<usize> {
     // SAFETY: read-only monitor lookup for a validated `HWND`.
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
@@ -596,7 +600,7 @@ fn scan_monitor_coverage(monitors: &[MonitorInfo], current_pid: u32) -> WindowCo
         };
         // SAFETY: read-only style query on a valid `HWND`.
         let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
-        let is_borderless = (style & WS_CAPTION.0) != WS_CAPTION.0;
+        let is_borderless = is_borderless_window_style(style);
         let Some(reason) = window_covers_monitor(&frame, monitor, is_maximized, is_borderless)
         else {
             return BOOL(1);
@@ -990,6 +994,21 @@ fn enumerate_monitors() -> Vec<MonitorInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borderless_window_style_distinguishes_frameless_resizable_apps_from_fullscreen() {
+        // Maximized frameless resizable egui/winit app (e.g. Aeri): WS_THICKFRAME set, WS_CAPTION absent.
+        assert!(!is_borderless_window_style(0x170F_0000));
+        // Maximized Chromium/Electron/Explorer with WS_CAPTION + WS_THICKFRAME.
+        assert!(!is_borderless_window_style(0x17CF_0000));
+        // Maximized borderless game with both WS_CAPTION and WS_THICKFRAME stripped.
+        assert!(is_borderless_window_style(0x1700_0000));
+        // WS_POPUP borderless fullscreen game.
+        assert!(is_borderless_window_style(0x9600_0000));
+        // Maximized browser F11 (strips WS_CAPTION | WS_THICKFRAME).
+        let browser_f11 = 0x17CF_0000 & !(WS_CAPTION.0 | WS_THICKFRAME.0);
+        assert!(is_borderless_window_style(browser_f11));
+    }
 
     #[test]
     fn desktop_dpi_scale_pct_matches_standard_steps_without_uwp_plateaus() {
