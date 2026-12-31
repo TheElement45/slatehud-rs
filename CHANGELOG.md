@@ -4,6 +4,28 @@ All notable changes to **SlateHUD (`slatehud-rs`)** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-31
+
+### Added
+- **In-App Auto-Updater, `/RELAUNCH` & Portable Swap (`slate-core`, `slate-win32`, `slate-app`, `installer/slatehud.iss`):**
+  - Added SemVer-based GitHub Releases update checking (`Stable` / `PreRelease` channels) with 24-hour clock-skew-safe throttling, persisted `Cache\update-state.json`, HTTPS allowlist enforcement, streaming SHA-256 verification against `SHA256SUMS.txt`, expandable release notes in **Settings → App & Startup**, silent installer handoff with `/RELAUNCH`, and atomic portable `SlateHUD.exe` self-swap.
+- **Quick-Capture Notes Hotkey (`slate-core`, `slate-app`):**
+  - Added an on-demand `460×164` Quick-Capture Notes popup (`QuickNoteView`) bound to `hotkey_quick_note` that appends directly to the active or first available slot in `notes.json` without waking hidden desktop cards or touching `CardVisibilityMask`.
+- **Workspace Profile Presets, Tray Submenu & `CycleProfile` (`slate-core`, `slate-win32`, `slate-app`):**
+  - Added switchable workspace profile presets (`[[profiles]]`, `active_profile`, starter presets, max 8) with a system tray profiles submenu and global `hotkey_cycle_profile` (`CycleProfile`) binding.
+- **Settings Window Size Persistence (`slate-core`, `slate-app`):**
+  - Persisted Settings window width, height, and maximized state (`settings_window_width`, `settings_window_height`, `settings_window_maximized`) in `config.toml` via `resolve_settings_window_size`.
+- **Cross-Page Game Hub Drag-and-Drop (`slate-core`, `slate-app`):**
+  - Added edge-hover cross-page reordering for Game Hub (`pagination_drop_target`, `reorder_games_within_visible_subset`) across paginated grids.
+
+### Fixed
+- **Network ~6× NDIS LWF over-reporting (`slate-win32`, `slate-core`):**
+  - Filtered virtual/tunnel and NDIS lightweight filter interfaces to eliminate ~6× throughput and usage over-reporting on Windows adapters.
+
+### Changed
+- **Strict zero-warning Clippy CI gate (`.github/workflows/`):**
+  - Enforced `cargo clippy --workspace --all-targets --locked -- -D warnings` in CI and release workflows.
+
 ## [1.5.1] - 2026-12-29
 
 ### Fixed

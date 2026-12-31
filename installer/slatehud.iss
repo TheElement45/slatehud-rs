@@ -1,9 +1,9 @@
 ; SlateHUD Per-User Windows Installer (Inno Setup 6 Unicode)
 ; Override defines via:
-;   ISCC.exe /DAppVersion=1.5.1 /DBinaryPath=..\target\release\slate-app.exe /DOutputDir=..\dist installer\slatehud.iss
+;   ISCC.exe /DAppVersion=1.6.0 /DBinaryPath=..\target\release\slate-app.exe /DOutputDir=..\dist installer\slatehud.iss
 
 #ifndef AppVersion
-  #define AppVersion "1.5.1"
+  #define AppVersion "1.6.0"
 #endif
 #ifndef BinaryPath
   #define BinaryPath "..\target\release\slate-app.exe"
