@@ -46,15 +46,15 @@ use crate::quick_note::{
 };
 use crate::settings::{
     SettingsController, apply_shortcut_result, close_settings_window, notify_settings,
-    open_settings_window,
+    open_settings_window, refresh_all_settings_inputs,
 };
 use crate::state::{
     AppState, AsyncFileSaver, ConfigDialogOutcome, ConfigDialogResult, GamePickResult,
     ShortcutTaskResult, TelemetryTick, WorkerCommand, apply_config_replacement,
-    apply_hot_reloaded_config, dismiss_menu, legacy_rainmeter_skin_dir, load_order_file,
-    mutate_config, notify_all_cards, notify_card, refresh_cards_after_uncover, reload_layout_shell,
-    reset_visualizer_if_hidden, seed_file_from_legacy_once, sync_all_viewports, sync_hotkeys,
-    toggle_hud_visibility,
+    apply_hot_reloaded_config, build_tray_profiles, dismiss_menu, legacy_rainmeter_skin_dir,
+    load_order_file, mutate_config, notify_all_cards, notify_card, refresh_cards_after_uncover,
+    reload_layout_shell, reset_visualizer_if_hidden, seed_file_from_legacy_once, sync_all_viewports,
+    sync_hotkeys, toggle_hud_visibility,
 };
 use crate::updater::{
     QuitTrigger, UpdaterEvent, UpdaterState, current_app_version, execute_update_handoff,
@@ -458,6 +458,12 @@ fn dispatch_hotkey_action(state: &Rc<RefCell<AppState>>, action: HotkeyAction, c
         HotkeyAction::ReloadLayout => reload_layout_shell(state, "hotkey_reload", cx),
         HotkeyAction::OpenSettings => open_settings_window(state, cx),
         HotkeyAction::QuickNote => open_or_focus_quick_note_window(state, cx),
+        HotkeyAction::CycleProfile => {
+            mutate_config(state, cx, |c| {
+                let _ = c.cycle_next_profile();
+            });
+            refresh_all_settings_inputs(state, cx);
+        }
     }
 }
 
@@ -468,13 +474,14 @@ pub fn run_shell(debug_desktop: bool, instance_guard: Option<SingleInstanceGuard
     let cache_dir = default_cache_dir();
     let data_dir = default_data_dir();
     let notes_path = default_notes_path();
-    let cfg = Config::load_or_default(&cfg_path).unwrap_or_else(|err| {
+    let mut cfg = Config::load_or_default(&cfg_path).unwrap_or_else(|err| {
         eprintln!(
             "[config] failed to load {}: {err:#}; using defaults",
             cfg_path.display()
         );
         Config::default()
     });
+    cfg.sync_active_profile_match();
 
     if cfg.desktop_tidy
         && let Err(err) = reapply_desktop_tidy_on_startup(true)
@@ -583,6 +590,7 @@ pub fn run_shell(debug_desktop: bool, instance_guard: Option<SingleInstanceGuard
     tray.set_autostart_enabled(is_autostart_enabled());
     tray.set_privacy_mode(cfg.privacy_mode);
     tray.set_hud_hidden(false);
+    tray.set_profiles(build_tray_profiles(&cfg));
     let accent_watcher = Rc::new(AccentWatcher::start());
 
     let vis_engine = Rc::new(VisualizerEngine::start(
@@ -1313,6 +1321,14 @@ pub fn run_shell(debug_desktop: bool, instance_guard: Option<SingleInstanceGuard
                             match tray_ev {
                                 TrayEvent::OpenSettings => {
                                     cx.update(|cx| open_settings_window(&st, cx));
+                                }
+                                TrayEvent::SelectProfile(name) => {
+                                    cx.update(|cx| {
+                                        mutate_config(&st, cx, |c| {
+                                            let _ = c.apply_profile(&name);
+                                        });
+                                        refresh_all_settings_inputs(&st, cx);
+                                    });
                                 }
                                 TrayEvent::ToggleHudVisibility => {
                                     cx.update(|cx| toggle_hud_visibility(&st, cx));

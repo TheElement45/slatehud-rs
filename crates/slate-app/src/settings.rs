@@ -22,8 +22,9 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slate_core::{
     AppsSourceMode, CardId, Config, DiskDisplayMode, DiskIoScale, FullscreenState, HotkeyAction,
     HotkeyRegState, HotkeySpec, LayoutPlacement, MAX_CARD_CORNER_RADIUS, MAX_CARD_OPACITY_PCT,
-    MIN_CARD_OPACITY_PCT, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MonitorInfo, OpacityPreset,
-    PixelRect, QuickPreset, Rgba as CoreRgba, SETTINGS_MAX_HEIGHT, SETTINGS_MAX_WIDTH,
+    MAX_PROFILES, MIN_CARD_OPACITY_PCT, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MonitorInfo,
+    OpacityPreset, PixelRect, ProfilePreset, QuickPreset, Rgba as CoreRgba, SETTINGS_MAX_HEIGHT,
+    SETTINGS_MAX_WIDTH,
     SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH, SecondaryContrast, SensorProvider, StatCardStyle,
     ThemeId, TrafficScale, UiScale, UpdateChannel, VisualizerDecay, VisualizerStyle,
     find_monitor_by_id, format_hotkey, is_f13_to_f24, monitor_dpi_scale, normalize_accent_hex,
@@ -87,7 +88,9 @@ impl SettingsSection {
     const fn subtitle(self) -> &'static str {
         match self {
             Self::Appearance => "Theme palette, surface opacity, scale, and card style.",
-            Self::LayoutDisplay => "Monitor placement, wrapping, and fullscreen behavior.",
+            Self::LayoutDisplay => {
+                "Workspace profiles, monitor placement, wrapping, and fullscreen behavior."
+            }
             Self::SystemDisks => "Sensor priority, sparklines, drive list, and disk units.",
             Self::NetworkDns => "Traffic scale, ICMP ping, DNS presets, and custom servers.",
             Self::MediaVisualizer => "Idle card sizing, album-art sync, and battery saver.",
@@ -882,6 +885,7 @@ pub fn refresh_all_settings_inputs(state: &Rc<RefCell<AppState>>, cx: &mut App) 
         view.update(cx, |this, cx| {
             for sec in [
                 SettingsSection::Appearance,
+                SettingsSection::LayoutDisplay,
                 SettingsSection::SystemDisks,
                 SettingsSection::NetworkDns,
                 SettingsSection::MediaVisualizer,
@@ -905,6 +909,7 @@ pub struct SettingsView {
 
     // Live-synced inline text inputs (created once for the lifetime of the open window).
     accent_hex_input: Entity<InlineTextInput>,
+    profile_name_input: Entity<InlineTextInput>,
     drives_input: Entity<InlineTextInput>,
     dns_input: Entity<InlineTextInput>,
     media_target_input: Entity<InlineTextInput>,
@@ -922,6 +927,7 @@ pub struct SettingsView {
     // Inline feedback messages strictly scoped to Settings controls.
     accent_hex_error: Option<String>,
     accent_preview_rgb: Option<(u8, u8, u8)>,
+    profile_note: Option<(String, bool)>,
     drives_note: Option<(String, bool)>,
     dns_input_error: Option<String>,
     media_target_note: Option<String>,
@@ -1137,6 +1143,8 @@ impl SettingsView {
         });
         accent_hex_input.update(cx, |inp, cx| inp.set_text(accent_hex, cx));
 
+        let profile_name_input = make_input("settings-profile-name-input", "Profile name...", cx);
+
         let drives_input = make_input("settings-drives-input", "C, D, E", cx);
         drives_input.update(cx, |inp, cx| inp.set_text(drives_str, cx));
 
@@ -1186,6 +1194,19 @@ impl SettingsView {
         }
 
         // Wire Enter-to-submit callbacks.
+        {
+            let weak = cx.entity().downgrade();
+            profile_name_input.update(cx, |inp, _| {
+                inp.set_callbacks(
+                    None,
+                    Some(Rc::new(move |raw, _window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.save_current_profile(&raw, cx));
+                    })),
+                    None,
+                    None,
+                );
+            });
+        }
         {
             let weak = cx.entity().downgrade();
             drives_input.update(cx, |inp, _| {
@@ -1268,6 +1289,7 @@ impl SettingsView {
             initial_focus_pending: true,
             app_icon: Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_64_PNG.to_vec())),
             accent_hex_input,
+            profile_name_input,
             drives_input,
             dns_input,
             media_target_input,
@@ -1279,6 +1301,7 @@ impl SettingsView {
             hotkey_record_hint: None,
             accent_hex_error: None,
             accent_preview_rgb: None,
+            profile_note: None,
             drives_note: None,
             dns_input_error: None,
             media_target_note: None,
@@ -1296,6 +1319,7 @@ impl SettingsView {
     fn sync_input_themes(&self, colors: ThemeColors, cx: &mut Context<Self>) {
         for inp in [
             &self.accent_hex_input,
+            &self.profile_name_input,
             &self.drives_input,
             &self.dns_input,
             &self.media_target_input,
@@ -1382,6 +1406,118 @@ impl SettingsView {
             inp.set_invalid(false);
             inp.set_text("", cx);
         });
+        cx.notify();
+    }
+
+    fn apply_workspace_profile(&mut self, name: String, cx: &mut Context<Self>) {
+        let st = Rc::clone(&self.state);
+        mutate_config(&st, cx, |c| {
+            let _ = c.apply_profile(&name);
+        });
+        self.profile_note = None;
+        self.refresh_section_inputs(SettingsSection::Appearance, cx);
+        cx.notify();
+    }
+
+    fn save_current_profile(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.profile_note = Some(("Enter a profile name first.".to_string(), true));
+            cx.notify();
+            return;
+        }
+        let snap_opt = {
+            let st = self.state.borrow();
+            let exists = st
+                .cfg
+                .profiles
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(trimmed));
+            if !exists && st.cfg.profiles.len() >= MAX_PROFILES {
+                self.profile_note = Some((
+                    format!("Profile limit reached ({MAX_PROFILES}). Delete one to add another."),
+                    true,
+                ));
+                cx.notify();
+                return;
+            }
+            st.cfg.snapshot_current_as_profile(trimmed)
+        };
+        let Some(snap) = snap_opt else {
+            self.profile_note = Some(("Enter a valid profile name.".to_string(), true));
+            cx.notify();
+            return;
+        };
+        let saved_name = snap.name.clone();
+        let active_name = saved_name.clone();
+        let st = Rc::clone(&self.state);
+        let mut saved = false;
+        mutate_config(&st, cx, |c| {
+            if c.upsert_profile(snap) {
+                c.active_profile = active_name;
+                saved = true;
+            }
+        });
+        if saved {
+            self.profile_name_input
+                .update(cx, |inp, cx| inp.set_text("", cx));
+            self.profile_note = Some((format!("Saved profile \"{saved_name}\"."), false));
+        } else {
+            self.profile_note = Some((format!("Profile limit reached ({MAX_PROFILES})."), true));
+        }
+        cx.notify();
+    }
+
+    fn update_active_profile(&mut self, cx: &mut Context<Self>) {
+        let snap_opt = {
+            let st = self.state.borrow();
+            let active = st.cfg.active_profile.trim();
+            if active.is_empty() {
+                None
+            } else {
+                st.cfg.snapshot_current_as_profile(active)
+            }
+        };
+        let Some(snap) = snap_opt else {
+            return;
+        };
+        let updated_name = snap.name.clone();
+        let active_name = updated_name.clone();
+        let st = Rc::clone(&self.state);
+        mutate_config(&st, cx, |c| {
+            if c.upsert_profile(snap) {
+                c.active_profile = active_name;
+            }
+        });
+        self.profile_note = Some((format!("Updated profile \"{updated_name}\"."), false));
+        cx.notify();
+    }
+
+    fn delete_active_profile(&mut self, cx: &mut Context<Self>) {
+        let target = self.state.borrow().cfg.active_profile.trim().to_string();
+        if target.is_empty() {
+            return;
+        }
+        let st = Rc::clone(&self.state);
+        let mut deleted = false;
+        mutate_config(&st, cx, |c| {
+            deleted = c.delete_profile(&target);
+        });
+        if deleted {
+            self.profile_note = Some((format!("Deleted profile \"{target}\"."), false));
+        }
+        cx.notify();
+    }
+
+    fn reset_profiles_defaults(&mut self, cx: &mut Context<Self>) {
+        let st = Rc::clone(&self.state);
+        mutate_config(&st, cx, |c| c.reset_profiles_to_defaults());
+        self.profile_name_input
+            .update(cx, |inp, cx| inp.set_text("", cx));
+        self.profile_note = Some((
+            "Restored starter profiles (Dev, Gaming, Minimal).".to_string(),
+            false,
+        ));
         cx.notify();
     }
 
@@ -1648,7 +1784,12 @@ impl SettingsView {
                     .update(cx, |inp, cx| inp.set_text("", cx));
                 self.games_folder_note = None;
             }
-            SettingsSection::LayoutDisplay | SettingsSection::AppStartup => {}
+            SettingsSection::LayoutDisplay => {
+                self.profile_name_input
+                    .update(cx, |inp, cx| inp.set_text("", cx));
+                self.profile_note = None;
+            }
+            SettingsSection::AppStartup => {}
         }
     }
 
@@ -1680,6 +1821,7 @@ impl SettingsView {
         reset_config_to_defaults(&st, cx);
         for sec in [
             SettingsSection::Appearance,
+            SettingsSection::LayoutDisplay,
             SettingsSection::SystemDisks,
             SettingsSection::NetworkDns,
             SettingsSection::MediaVisualizer,
@@ -2198,6 +2340,8 @@ impl SettingsView {
 
     fn render_layout(&self, pal: SettingsPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let (
+            profiles,
+            active_profile,
             placement,
             wrap,
             move_on_max,
@@ -2217,6 +2361,8 @@ impl SettingsView {
         ) = {
             let st = self.state.borrow();
             (
+                st.cfg.profiles.clone(),
+                st.cfg.active_profile.clone(),
                 st.cfg.layout_placement,
                 st.cfg.layout_wrap,
                 st.cfg.layout_move_on_maximized,
@@ -2235,6 +2381,159 @@ impl SettingsView {
                 st.cfg.visualizer_auto_hide,
             )
         };
+        let has_active_profile = !active_profile.trim().is_empty();
+        let mut profiles_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(6.0));
+        if profiles.is_empty() {
+            profiles_row = profiles_row.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(pal.text_muted)
+                    .child("No profiles saved. Enter a name below or click Reset defaults."),
+            );
+        } else {
+            for (idx, profile) in profiles.iter().enumerate() {
+                let is_active = has_active_profile
+                    && profile.name.eq_ignore_ascii_case(active_profile.trim());
+                let name_click = profile.name.clone();
+                let tip = profile_summary_tooltip(profile);
+                profiles_row = profiles_row.child(
+                    div()
+                        .id(("settings-workspace-profile", idx))
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(7.0))
+                        .bg(if is_active {
+                            pal.accent_soft
+                        } else {
+                            pal.control_bg
+                        })
+                        .border_1()
+                        .border_color(if is_active { pal.accent } else { pal.border })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.5))
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_active {
+                            pal.accent
+                        } else {
+                            pal.text_body
+                        })
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .tooltip(TextTooltip::factory(tip, pal.colors))
+                        .hover(move |s| {
+                            s.bg(if is_active {
+                                pal.accent_soft
+                            } else {
+                                pal.control_hover
+                            })
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.apply_workspace_profile(name_click.clone(), cx);
+                            }),
+                        )
+                        .when(is_active, |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(FONT_ICON)
+                                    .text_size(px(10.0))
+                                    .text_color(pal.accent)
+                                    .child("\u{E73E}"),
+                            )
+                        })
+                        .child(profile.name.clone()),
+                );
+            }
+        }
+
+        let mut profiles_card = section_card(pal, "Workspace Profiles")
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(pal.text_muted)
+                    .child("Bundle visible cards, theme, opacity, and target monitor into fast-switchable profiles (also accessible from the system tray and Cycle profile hotkey)."),
+            )
+            .child(profiles_row)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.profile_name_input.clone()),
+                    )
+                    .child(action_button(
+                        "settings-profile-save",
+                        "Save current",
+                        true,
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            let raw = this.profile_name_input.read(cx).text().to_string();
+                            this.save_current_profile(&raw, cx);
+                        }),
+                    )),
+            );
+
+        if let Some((ref msg, is_err)) = self.profile_note {
+            profiles_card = profiles_card.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(if is_err { pal.crit } else { pal.accent })
+                    .child(msg.clone()),
+            );
+        }
+
+        profiles_card = profiles_card.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(action_button_disabled(
+                    "settings-profile-update",
+                    "Update active",
+                    !has_active_profile,
+                    pal,
+                    cx.listener(|this, _, _, cx| this.update_active_profile(cx)),
+                ))
+                .child(action_button_disabled(
+                    "settings-profile-delete",
+                    "Delete active",
+                    !has_active_profile,
+                    pal,
+                    cx.listener(|this, _, _, cx| this.delete_active_profile(cx)),
+                ))
+                .child(action_button(
+                    "settings-profile-reset",
+                    "Reset defaults",
+                    false,
+                    pal,
+                    cx.listener(|this, _, _, cx| this.reset_profiles_defaults(cx)),
+                )),
+        );
+
         let st_pl = Rc::clone(&self.state);
         let st_wr = Rc::clone(&self.state);
         let st_mv = Rc::clone(&self.state);
@@ -2517,6 +2816,7 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .child(profiles_card)
             .child(
                 section_card(pal, "Monitor & Placement")
                     .child(
@@ -5050,6 +5350,52 @@ fn segmented_control<T: Copy + 'static>(
         );
     }
     row
+}
+
+fn profile_summary_tooltip(p: &ProfilePreset) -> String {
+    let mut cards = Vec::new();
+    if p.show_system {
+        cards.push("System");
+    }
+    if p.show_disks {
+        cards.push("Disks");
+    }
+    if p.show_network {
+        cards.push("Network");
+    }
+    if p.show_battery {
+        cards.push("Battery");
+    }
+    if p.show_now_playing {
+        cards.push("Now Playing");
+    }
+    if p.show_visualizer {
+        cards.push("Visualizer");
+    }
+    if p.show_apps {
+        cards.push("Apps");
+    }
+    if p.show_games {
+        cards.push("Games");
+    }
+    if p.show_notes {
+        cards.push("Notes");
+    }
+    let cards_label = if cards.is_empty() {
+        "None".to_string()
+    } else {
+        cards.join(", ")
+    };
+    let placement = match p.layout_placement {
+        LayoutPlacement::Auto => "Auto",
+        LayoutPlacement::External => "External",
+        LayoutPlacement::Laptop => "Laptop",
+        LayoutPlacement::Specific => "Specific display",
+    };
+    format!(
+        "Theme: {} | Placement: {placement} | Cards: {cards_label}",
+        p.theme.display_name()
+    )
 }
 
 fn format_poll_interval(ms: u32) -> String {

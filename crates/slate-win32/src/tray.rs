@@ -1,7 +1,7 @@
 //! RAII native Win32 system tray icon with embedded `IDI_APP_ICON`, left-click/double-click
 //! opening Settings, `SlateHUD.OpenSettings` / `SlateHUD.Quit` IPC listeners, global `RegisterHotKey`
 //! / `WM_HOTKEY` dispatch on the tray HWND thread, and streamlined right-click menu
-//! (`Open Settings`, `Hide/Show HUD`, `Reload Layout`, `Privacy Mode`, `Start with Windows`, `Quit`).
+//! (`Open Settings`, `Profiles`, `Hide/Show HUD`, `Reload Layout`, `Privacy Mode`, `Start with Windows`, `Quit`).
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
-use slate_core::{HotkeyAction, HotkeyRegState, HotkeySpec};
+use slate_core::{HotkeyAction, HotkeyRegState, HotkeySpec, MAX_PROFILES};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -23,12 +23,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, HMENU, IDI_APPLICATION, LoadIconW, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SPI_SETWORKAREA, SetForegroundWindow,
-    SetMenuDefaultItem, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnregisterClassW, WM_APP,
-    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_TOOLWINDOW,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SPI_SETWORKAREA,
+    SetForegroundWindow, SetMenuDefaultItem, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+    UnregisterClassW, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW,
+    WS_EX_TOOLWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -46,6 +47,7 @@ const CMD_TOGGLE_AUTOSTART: usize = 1003;
 const CMD_QUIT: usize = 1004;
 const CMD_TOGGLE_PRIVACY: usize = 1005;
 const CMD_TOGGLE_HUD: usize = 1006;
+const CMD_PROFILE_BASE: usize = 2000;
 const TRAY_ICON_ID: u32 = 1;
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
@@ -63,6 +65,7 @@ struct HotkeySyncPayload {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayEvent {
     OpenSettings,
+    SelectProfile(String),
     ToggleHudVisibility,
     ReloadLayout,
     TogglePrivacyMode,
@@ -75,6 +78,12 @@ pub enum TrayEvent {
 }
 
 struct OwnedMenu(HMENU);
+
+impl OwnedMenu {
+    fn disarm(&mut self) {
+        self.0 = HMENU::default();
+    }
+}
 
 impl Drop for OwnedMenu {
     fn drop(&mut self) {
@@ -170,6 +179,7 @@ struct TrayContext {
     hud_hidden: Arc<AtomicBool>,
     privacy_enabled: Arc<AtomicBool>,
     autostart_enabled: Arc<AtomicBool>,
+    profiles: Arc<Mutex<Vec<(String, bool)>>>,
     hotkey_payload: Arc<Mutex<HotkeySyncPayload>>,
     registered_hotkey_ids: RefCell<Vec<i32>>,
     icon_guard: RefCell<NotifyIconGuard>,
@@ -181,6 +191,7 @@ pub struct SystemTray {
     hud_hidden: Arc<AtomicBool>,
     privacy_enabled: Arc<AtomicBool>,
     autostart_enabled: Arc<AtomicBool>,
+    profiles: Arc<Mutex<Vec<(String, bool)>>>,
     hotkey_payload: Arc<Mutex<HotkeySyncPayload>>,
     events_rx: Receiver<TrayEvent>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -195,11 +206,13 @@ impl SystemTray {
         let hud_hidden = Arc::new(AtomicBool::new(false));
         let privacy_enabled = Arc::new(AtomicBool::new(false));
         let autostart_enabled = Arc::new(AtomicBool::new(false));
+        let profiles = Arc::new(Mutex::new(Vec::new()));
         let hotkey_payload = Arc::new(Mutex::new(HotkeySyncPayload::default()));
         let thread_hwnd = Arc::clone(&hwnd_raw);
         let thread_hud_hidden = Arc::clone(&hud_hidden);
         let thread_privacy = Arc::clone(&privacy_enabled);
         let thread_autostart = Arc::clone(&autostart_enabled);
+        let thread_profiles = Arc::clone(&profiles);
         let thread_hotkeys = Arc::clone(&hotkey_payload);
 
         let thread = thread::Builder::new()
@@ -211,6 +224,7 @@ impl SystemTray {
                     thread_hud_hidden,
                     thread_privacy,
                     thread_autostart,
+                    thread_profiles,
                     thread_hotkeys,
                     ready_tx,
                 );
@@ -226,10 +240,17 @@ impl SystemTray {
             hud_hidden,
             privacy_enabled,
             autostart_enabled,
+            profiles,
             hotkey_payload,
             events_rx,
             thread: Mutex::new(Some(thread)),
         }
+    }
+
+    /// Replaces the dynamic `Profiles` submenu entries `(name, is_active)`.
+    pub fn set_profiles(&self, profiles: Vec<(String, bool)>) {
+        let mut guard = self.profiles.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = profiles.into_iter().take(MAX_PROFILES).collect();
     }
 
     /// Updates the `"Hide HUD"` / `"Show HUD"` label for the tray menu item.
@@ -320,12 +341,14 @@ impl Drop for SystemTray {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tray_thread_main(
     tx: Sender<TrayEvent>,
     tooltip: String,
     hud_hidden: Arc<AtomicBool>,
     privacy_enabled: Arc<AtomicBool>,
     autostart_enabled: Arc<AtomicBool>,
+    profiles: Arc<Mutex<Vec<(String, bool)>>>,
     hotkey_payload: Arc<Mutex<HotkeySyncPayload>>,
     ready_tx: Sender<isize>,
 ) {
@@ -397,6 +420,7 @@ fn tray_thread_main(
         hud_hidden,
         privacy_enabled,
         autostart_enabled,
+        profiles,
         hotkey_payload,
         registered_hotkey_ids: RefCell::new(Vec::new()),
         icon_guard: RefCell::new(NotifyIconGuard {
@@ -505,7 +529,17 @@ fn show_tray_menu(
     hud_hidden: &Arc<AtomicBool>,
     privacy_enabled: &Arc<AtomicBool>,
     autostart_enabled: &Arc<AtomicBool>,
+    profiles: &Arc<Mutex<Vec<(String, bool)>>>,
 ) {
+    // Snapshot profiles while holding the lock briefly, then release before creating menus.
+    let profile_items: Vec<(String, bool)> = profiles
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .take(MAX_PROFILES)
+        .cloned()
+        .collect();
+
     // SAFETY: creating popup menu owned by `OwnedMenu`.
     let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
         return;
@@ -529,10 +563,36 @@ fn show_tray_menu(
             MF_UNCHECKED
         };
 
-    // SAFETY: appending streamlined menu items with static UTF-16 labels.
+    // SAFETY: appending streamlined menu items with static UTF-16 labels and optional dynamic Profiles submenu.
     unsafe {
         let _ = AppendMenuW(menu.0, MF_STRING, CMD_OPEN_SETTINGS, w!("Open Settings"));
         let _ = SetMenuDefaultItem(menu.0, CMD_OPEN_SETTINGS as u32, 0);
+        if !profile_items.is_empty()
+            && let Ok(sub_hmenu) = CreatePopupMenu()
+        {
+            let mut sub_menu = OwnedMenu(sub_hmenu);
+            for (idx, (name, active)) in profile_items.iter().enumerate() {
+                let flags = MF_STRING | if *active { MF_CHECKED } else { MF_UNCHECKED };
+                let label = HSTRING::from(name.replace('&', "&&"));
+                let _ = AppendMenuW(
+                    sub_menu.0,
+                    flags,
+                    CMD_PROFILE_BASE + idx,
+                    PCWSTR(label.as_ptr()),
+                );
+            }
+            if AppendMenuW(
+                menu.0,
+                MF_POPUP | MF_STRING,
+                sub_menu.0.0 as usize,
+                w!("Profiles"),
+            )
+            .is_ok()
+            {
+                // Ownership transfers to `menu` once `AppendMenuW(MF_POPUP)` succeeds.
+                sub_menu.disarm();
+            }
+        }
         let _ = AppendMenuW(menu.0, MF_STRING, CMD_TOGGLE_HUD, hud_label);
         let _ = AppendMenuW(menu.0, MF_STRING, CMD_RELOAD_LAYOUT, w!("Reload Layout"));
         let _ = AppendMenuW(menu.0, privacy_flags, CMD_TOGGLE_PRIVACY, w!("Privacy Mode"));
@@ -568,6 +628,10 @@ fn show_tray_menu(
     match cmd.0 as usize {
         CMD_OPEN_SETTINGS => {
             let _ = tx.try_send(TrayEvent::OpenSettings);
+        }
+        id if (CMD_PROFILE_BASE..CMD_PROFILE_BASE + profile_items.len()).contains(&id) => {
+            let name = profile_items[id - CMD_PROFILE_BASE].0.clone();
+            let _ = tx.try_send(TrayEvent::SelectProfile(name));
         }
         CMD_TOGGLE_HUD => {
             let _ = tx.try_send(TrayEvent::ToggleHudVisibility);
@@ -606,16 +670,24 @@ unsafe extern "system" fn tray_wnd_proc(
             let _ = ctx.tx.try_send(TrayEvent::OpenSettings);
         } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
             // Clone handles and drop `&TrayContext` before entering `TrackPopupMenu`'s nested loop.
-            let (tx, hud_hidden, privacy_enabled, autostart_enabled) = {
+            let (tx, hud_hidden, privacy_enabled, autostart_enabled, profiles) = {
                 let ctx = unsafe { &*ctx_ptr };
                 (
                     ctx.tx.clone(),
                     Arc::clone(&ctx.hud_hidden),
                     Arc::clone(&ctx.privacy_enabled),
                     Arc::clone(&ctx.autostart_enabled),
+                    Arc::clone(&ctx.profiles),
                 )
             };
-            show_tray_menu(hwnd, &tx, &hud_hidden, &privacy_enabled, &autostart_enabled);
+            show_tray_menu(
+                hwnd,
+                &tx,
+                &hud_hidden,
+                &privacy_enabled,
+                &autostart_enabled,
+                &profiles,
+            );
         }
         return LRESULT(0);
     }

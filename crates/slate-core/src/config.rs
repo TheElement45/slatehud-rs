@@ -708,6 +708,8 @@ pub const DEFAULT_CARD_CORNER_RADIUS: u8 = 10;
 pub const MIN_CARD_OPACITY_PCT: u8 = 40;
 pub const MAX_CARD_OPACITY_PCT: u8 = 100;
 pub const MAX_CARD_CORNER_RADIUS: u8 = 24;
+pub const MAX_PROFILES: usize = 8;
+pub const MAX_PROFILE_NAME_LEN: usize = 24;
 pub const DEFAULT_TELEMETRY_POLL_MS: u32 = 1000;
 pub const MIN_TELEMETRY_POLL_MS: u32 = 500;
 pub const MAX_TELEMETRY_POLL_MS: u32 = 5000;
@@ -930,6 +932,171 @@ impl UpdateChannel {
     }
 }
 
+/// Switchable workspace profile preset bundling card visibility, visuals, and target monitor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfilePreset {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub show_system: bool,
+    #[serde(default = "default_true")]
+    pub show_disks: bool,
+    #[serde(default = "default_true")]
+    pub show_network: bool,
+    #[serde(default = "default_true")]
+    pub show_battery: bool,
+    #[serde(default = "default_true")]
+    pub show_now_playing: bool,
+    #[serde(default = "default_true")]
+    pub show_visualizer: bool,
+    #[serde(default = "default_true")]
+    pub show_apps: bool,
+    #[serde(default = "default_true")]
+    pub show_games: bool,
+    #[serde(default = "default_true")]
+    pub show_notes: bool,
+    #[serde(default)]
+    pub visualizer_auto_hide: bool,
+    pub theme: ThemeId,
+    #[serde(default)]
+    pub custom_accent_hex: Option<String>,
+    #[serde(default = "default_card_corner_radius")]
+    pub card_corner_radius: u8,
+    pub opacity_preset: OpacityPreset,
+    #[serde(default)]
+    pub card_opacity_override: Option<u8>,
+    pub layout_placement: LayoutPlacement,
+    #[serde(default)]
+    pub layout_target_id: String,
+    #[serde(default)]
+    pub layout_external_id: String,
+    #[serde(default)]
+    pub layout_laptop_id: String,
+}
+
+impl Default for ProfilePreset {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            show_system: true,
+            show_disks: true,
+            show_network: true,
+            show_battery: true,
+            show_now_playing: true,
+            show_visualizer: true,
+            show_apps: true,
+            show_games: true,
+            show_notes: true,
+            visualizer_auto_hide: false,
+            theme: ThemeId::Default,
+            custom_accent_hex: None,
+            card_corner_radius: default_card_corner_radius(),
+            opacity_preset: OpacityPreset::Dark,
+            card_opacity_override: None,
+            layout_placement: LayoutPlacement::Auto,
+            layout_target_id: String::new(),
+            layout_external_id: String::new(),
+            layout_laptop_id: String::new(),
+        }
+    }
+}
+
+fn normalize_profile_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clamped: String = trimmed.chars().take(MAX_PROFILE_NAME_LEN).collect();
+    let final_name = clamped.trim_end().to_string();
+    (!final_name.is_empty()).then_some(final_name)
+}
+
+impl ProfilePreset {
+    /// Normalizes name, embedded accent/opacity/corner values, and monitor IDs.
+    /// Returns `None` if the trimmed name is empty.
+    pub fn normalized(mut self) -> Option<Self> {
+        self.name = normalize_profile_name(&self.name)?;
+        self.custom_accent_hex = self
+            .custom_accent_hex
+            .as_deref()
+            .and_then(normalize_accent_hex);
+        self.card_opacity_override = self
+            .card_opacity_override
+            .map(|pct| pct.clamp(MIN_CARD_OPACITY_PCT, MAX_CARD_OPACITY_PCT));
+        self.card_corner_radius = self.card_corner_radius.min(MAX_CARD_CORNER_RADIUS);
+        self.layout_target_id = self.layout_target_id.trim().to_string();
+        self.layout_external_id = self.layout_external_id.trim().to_string();
+        self.layout_laptop_id = self.layout_laptop_id.trim().to_string();
+        Some(self)
+    }
+}
+
+/// Default 3 starter workspace profiles (`Dev`, `Gaming`, `Minimal`).
+pub fn default_starter_profiles() -> Vec<ProfilePreset> {
+    vec![
+        ProfilePreset {
+            name: "Dev".to_string(),
+            show_system: true,
+            show_disks: true,
+            show_network: true,
+            show_battery: true,
+            show_now_playing: false,
+            show_visualizer: false,
+            show_apps: true,
+            show_games: false,
+            show_notes: true,
+            visualizer_auto_hide: false,
+            theme: ThemeId::Default,
+            opacity_preset: OpacityPreset::Dark,
+            card_corner_radius: DEFAULT_CARD_CORNER_RADIUS,
+            custom_accent_hex: None,
+            card_opacity_override: None,
+            layout_placement: LayoutPlacement::Auto,
+            ..ProfilePreset::default()
+        },
+        ProfilePreset {
+            name: "Gaming".to_string(),
+            show_system: true,
+            show_disks: false,
+            show_network: true,
+            show_battery: false,
+            show_now_playing: true,
+            show_visualizer: false,
+            show_apps: false,
+            show_games: true,
+            show_notes: false,
+            visualizer_auto_hide: false,
+            theme: ThemeId::TokyoNight,
+            opacity_preset: OpacityPreset::Dark,
+            card_corner_radius: DEFAULT_CARD_CORNER_RADIUS,
+            custom_accent_hex: None,
+            card_opacity_override: None,
+            layout_placement: LayoutPlacement::Auto,
+            ..ProfilePreset::default()
+        },
+        ProfilePreset {
+            name: "Minimal".to_string(),
+            show_system: true,
+            show_disks: false,
+            show_network: false,
+            show_battery: false,
+            show_now_playing: true,
+            show_visualizer: false,
+            show_apps: false,
+            show_games: false,
+            show_notes: true,
+            visualizer_auto_hide: false,
+            theme: ThemeId::Monochrome,
+            opacity_preset: OpacityPreset::Translucent,
+            card_corner_radius: DEFAULT_CARD_CORNER_RADIUS,
+            custom_accent_hex: None,
+            card_opacity_override: None,
+            layout_placement: LayoutPlacement::Auto,
+            ..ProfilePreset::default()
+        },
+    ]
+}
+
 /// Root `config.toml` configuration for SlateHUD.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -985,6 +1152,10 @@ pub struct Config {
     pub hotkey_open_settings: String,
     #[serde(default)]
     pub hotkey_quick_note: String,
+    #[serde(default)]
+    pub hotkey_cycle_profile: String,
+    #[serde(default)]
+    pub active_profile: String,
 
     // --- Auto-updater (v1.6) ---
     #[serde(default = "default_true")]
@@ -1094,6 +1265,10 @@ pub struct Config {
     pub disk_io_scale: DiskIoScale,
     #[serde(default = "default_disk_activity_max_bps")]
     pub disk_activity_max_bps: u64,
+
+    // Keep table-array fields last so `toml::to_string_pretty` emits all scalars first.
+    #[serde(default = "default_starter_profiles")]
+    pub profiles: Vec<ProfilePreset>,
 }
 
 impl Default for Config {
@@ -1126,6 +1301,8 @@ impl Default for Config {
             hotkey_reload_layout: String::new(),
             hotkey_open_settings: String::new(),
             hotkey_quick_note: String::new(),
+            hotkey_cycle_profile: String::new(),
+            active_profile: String::new(),
             auto_update_enabled: true,
             update_channel: UpdateChannel::Stable,
             settings_window_width: None,
@@ -1181,6 +1358,7 @@ impl Default for Config {
             disk_binary_units: true,
             disk_io_scale: DiskIoScale::Log,
             disk_activity_max_bps: default_disk_activity_max_bps(),
+            profiles: default_starter_profiles(),
         }
     }
 }
@@ -1220,6 +1398,7 @@ impl Config {
         self.hotkey_reload_layout = normalize_hotkey_string(&self.hotkey_reload_layout);
         self.hotkey_open_settings = normalize_hotkey_string(&self.hotkey_open_settings);
         self.hotkey_quick_note = normalize_hotkey_string(&self.hotkey_quick_note);
+        self.hotkey_cycle_profile = normalize_hotkey_string(&self.hotkey_cycle_profile);
         self.temp_warn_c = self.temp_warn_c.clamp(50, 95);
         self.temp_crit_c = self.temp_crit_c.clamp((self.temp_warn_c + 5).max(60), 105);
         self.disk_warn_pct = self.disk_warn_pct.clamp(60, 95);
@@ -1317,6 +1496,35 @@ impl Config {
         } else {
             normalized_drives
         };
+        let mut seen_names: Vec<String> = Vec::with_capacity(MAX_PROFILES);
+        let mut normalized_profiles: Vec<ProfilePreset> = Vec::with_capacity(MAX_PROFILES);
+        for profile in self.profiles {
+            if normalized_profiles.len() >= MAX_PROFILES {
+                break;
+            }
+            let Some(norm) = profile.normalized() else {
+                continue;
+            };
+            let lower = norm.name.to_ascii_lowercase();
+            if seen_names.iter().any(|n| n == &lower) {
+                continue;
+            }
+            seen_names.push(lower);
+            normalized_profiles.push(norm);
+        }
+        self.profiles = normalized_profiles;
+        let active_trimmed = self.active_profile.trim();
+        if active_trimmed.is_empty() {
+            self.active_profile.clear();
+        } else if let Some(matched) = self
+            .profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(active_trimmed))
+        {
+            self.active_profile = matched.name.clone();
+        } else {
+            self.active_profile.clear();
+        }
         self
     }
 
@@ -1510,6 +1718,199 @@ impl Config {
         self.daily_reset_hour = d.daily_reset_hour;
     }
 
+    /// Snapshots only the bundled profile fields of the current `Config` under `name`.
+    /// Returns `None` if the trimmed name is empty.
+    pub fn snapshot_current_as_profile(&self, name: &str) -> Option<ProfilePreset> {
+        ProfilePreset {
+            name: name.to_string(),
+            show_system: self.show_system,
+            show_disks: self.show_disks,
+            show_network: self.show_network,
+            show_battery: self.show_battery,
+            show_now_playing: self.show_now_playing,
+            show_visualizer: self.show_visualizer,
+            show_apps: self.show_apps,
+            show_games: self.show_games,
+            show_notes: self.show_notes,
+            visualizer_auto_hide: self.visualizer_auto_hide,
+            theme: self.theme,
+            custom_accent_hex: self.custom_accent_hex.clone(),
+            card_corner_radius: self.card_corner_radius,
+            opacity_preset: self.opacity_preset,
+            card_opacity_override: self.card_opacity_override,
+            layout_placement: self.layout_placement,
+            layout_target_id: self.layout_target_id.clone(),
+            layout_external_id: self.layout_external_id.clone(),
+            layout_laptop_id: self.layout_laptop_id.clone(),
+        }
+        .normalized()
+    }
+
+    /// Returns whether all bundled profile fields in `self` match `profile`.
+    pub fn matches_profile(&self, profile: &ProfilePreset) -> bool {
+        let norm_accent = profile
+            .custom_accent_hex
+            .as_deref()
+            .and_then(normalize_accent_hex);
+        let self_accent = self
+            .custom_accent_hex
+            .as_deref()
+            .and_then(normalize_accent_hex);
+        let norm_opacity = profile
+            .card_opacity_override
+            .map(|pct| pct.clamp(MIN_CARD_OPACITY_PCT, MAX_CARD_OPACITY_PCT));
+        let self_opacity = self
+            .card_opacity_override
+            .map(|pct| pct.clamp(MIN_CARD_OPACITY_PCT, MAX_CARD_OPACITY_PCT));
+        self.show_system == profile.show_system
+            && self.show_disks == profile.show_disks
+            && self.show_network == profile.show_network
+            && self.show_battery == profile.show_battery
+            && self.show_now_playing == profile.show_now_playing
+            && self.show_visualizer == profile.show_visualizer
+            && self.show_apps == profile.show_apps
+            && self.show_games == profile.show_games
+            && self.show_notes == profile.show_notes
+            && self.visualizer_auto_hide == profile.visualizer_auto_hide
+            && self.theme == profile.theme
+            && self_accent == norm_accent
+            && self.card_corner_radius.min(MAX_CARD_CORNER_RADIUS)
+                == profile.card_corner_radius.min(MAX_CARD_CORNER_RADIUS)
+            && self.opacity_preset == profile.opacity_preset
+            && self_opacity == norm_opacity
+            && self.layout_placement == profile.layout_placement
+            && self.layout_target_id.trim() == profile.layout_target_id.trim()
+            && self.layout_external_id.trim() == profile.layout_external_id.trim()
+            && self.layout_laptop_id.trim() == profile.layout_laptop_id.trim()
+    }
+
+    /// Clears `active_profile` if it no longer matches the active profile's bundled fields.
+    pub fn sync_active_profile_match(&mut self) {
+        let active = self.active_profile.trim();
+        if active.is_empty() {
+            self.active_profile.clear();
+            return;
+        }
+        if let Some(matched) = self
+            .profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(active))
+            && self.matches_profile(matched)
+        {
+            self.active_profile = matched.name.clone();
+        } else {
+            self.active_profile.clear();
+        }
+    }
+
+    /// Applies a saved profile by case-insensitive name, updating only bundled profile fields.
+    pub fn apply_profile(&mut self, name: &str) -> bool {
+        let needle = name.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(needle))
+            .cloned()
+            .and_then(ProfilePreset::normalized)
+        else {
+            return false;
+        };
+        self.show_system = profile.show_system;
+        self.show_disks = profile.show_disks;
+        self.show_network = profile.show_network;
+        self.show_battery = profile.show_battery;
+        self.show_now_playing = profile.show_now_playing;
+        self.show_visualizer = profile.show_visualizer;
+        self.show_apps = profile.show_apps;
+        self.show_games = profile.show_games;
+        self.show_notes = profile.show_notes;
+        self.visualizer_auto_hide = profile.visualizer_auto_hide;
+        self.theme = profile.theme;
+        self.custom_accent_hex = profile.custom_accent_hex;
+        self.card_corner_radius = profile.card_corner_radius;
+        self.opacity_preset = profile.opacity_preset;
+        self.card_opacity_override = profile.card_opacity_override;
+        self.layout_placement = profile.layout_placement;
+        self.layout_target_id = profile.layout_target_id;
+        self.layout_external_id = profile.layout_external_id;
+        self.layout_laptop_id = profile.layout_laptop_id;
+        self.active_profile = profile.name;
+        true
+    }
+
+    /// Cycles to the next saved profile (wrapping around, starting at index `0` when unmatched).
+    pub fn cycle_next_profile(&mut self) -> Option<String> {
+        if self.profiles.is_empty() {
+            return None;
+        }
+        let next_idx = match self
+            .profiles
+            .iter()
+            .position(|p| p.name.eq_ignore_ascii_case(self.active_profile.trim()))
+        {
+            Some(cur) => (cur + 1) % self.profiles.len(),
+            None => 0,
+        };
+        let target_name = self.profiles[next_idx].name.clone();
+        if self.apply_profile(&target_name) {
+            Some(self.active_profile.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Updates an existing profile by case-insensitive name, or appends if under `MAX_PROFILES`.
+    pub fn upsert_profile(&mut self, profile: ProfilePreset) -> bool {
+        let Some(norm) = profile.normalized() else {
+            return false;
+        };
+        if let Some(existing) = self
+            .profiles
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&norm.name))
+        {
+            if self.active_profile.eq_ignore_ascii_case(&existing.name) {
+                self.active_profile = norm.name.clone();
+            }
+            *existing = norm;
+            true
+        } else if self.profiles.len() < MAX_PROFILES {
+            self.profiles.push(norm);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes a saved profile by case-insensitive name and clears `active_profile` if matched.
+    pub fn delete_profile(&mut self, name: &str) -> bool {
+        let needle = name.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        let Some(pos) = self
+            .profiles
+            .iter()
+            .position(|p| p.name.eq_ignore_ascii_case(needle))
+        else {
+            return false;
+        };
+        let removed = self.profiles.remove(pos);
+        if self.active_profile.eq_ignore_ascii_case(&removed.name) {
+            self.active_profile.clear();
+        }
+        true
+    }
+
+    /// Restores starter workspace profiles and clears `active_profile`.
+    pub fn reset_profiles_to_defaults(&mut self) {
+        self.profiles = default_starter_profiles();
+        self.active_profile.clear();
+    }
+
     /// Returns the configured raw hotkey binding string for `action`.
     pub fn hotkey_binding(&self, action: HotkeyAction) -> &str {
         match action {
@@ -1518,6 +1919,7 @@ impl Config {
             HotkeyAction::ReloadLayout => &self.hotkey_reload_layout,
             HotkeyAction::OpenSettings => &self.hotkey_open_settings,
             HotkeyAction::QuickNote => &self.hotkey_quick_note,
+            HotkeyAction::CycleProfile => &self.hotkey_cycle_profile,
         }
     }
 
@@ -1529,6 +1931,7 @@ impl Config {
             HotkeyAction::ReloadLayout => self.hotkey_reload_layout = value,
             HotkeyAction::OpenSettings => self.hotkey_open_settings = value,
             HotkeyAction::QuickNote => self.hotkey_quick_note = value,
+            HotkeyAction::CycleProfile => self.hotkey_cycle_profile = value,
         }
     }
 
@@ -1548,7 +1951,7 @@ impl Config {
         self.set_hotkey_binding(action, normalized);
     }
 
-    /// Restores only App & Startup performance/power, hotkey, and updater fields to `Config::default()`.
+    /// Restores only App & Startup performance/power, hotkey, updater, and profile store fields to `Config::default()`.
     pub fn reset_app(&mut self) {
         let d = Self::default();
         self.telemetry_poll_ms = d.telemetry_poll_ms;
@@ -1558,6 +1961,9 @@ impl Config {
         self.hotkey_reload_layout = d.hotkey_reload_layout;
         self.hotkey_open_settings = d.hotkey_open_settings;
         self.hotkey_quick_note = d.hotkey_quick_note;
+        self.hotkey_cycle_profile = d.hotkey_cycle_profile;
+        self.active_profile = d.active_profile;
+        self.profiles = d.profiles;
         self.auto_update_enabled = d.auto_update_enabled;
         self.update_channel = d.update_channel;
         self.settings_window_width = d.settings_window_width;
@@ -2661,6 +3067,8 @@ privacy_mode = true
             hotkey_reload_layout: "Ctrl+Shift+R".to_string(),
             hotkey_open_settings: "Ctrl+Shift+S".to_string(),
             hotkey_quick_note: "Ctrl+Shift+N".to_string(),
+            hotkey_cycle_profile: "Ctrl+Shift+C".to_string(),
+            active_profile: "Custom".to_string(),
             auto_update_enabled: false,
             update_channel: UpdateChannel::PreRelease,
             settings_window_width: Some(1120),
@@ -2720,6 +3128,11 @@ privacy_mode = true
             disk_binary_units: false,
             disk_io_scale: DiskIoScale::Linear,
             disk_activity_max_bps: 1_000_000_000,
+            profiles: vec![ProfilePreset {
+                name: "Custom".to_string(),
+                show_disks: false,
+                ..ProfilePreset::default()
+            }],
         };
         assert_ne!(cfg, Config::default());
 
@@ -2827,14 +3240,16 @@ layout_target_id = "  \\\\?\\DISPLAY#GIG2414#0  "
         assert!(def.hotkey_reload_layout.is_empty());
         assert!(def.hotkey_open_settings.is_empty());
         assert!(def.hotkey_quick_note.is_empty());
+        assert!(def.hotkey_cycle_profile.is_empty());
 
-        // Legacy v1.5.1 TOML missing hotkey fields defaults all 5 to empty.
+        // Legacy v1.5.1 TOML missing hotkey fields defaults all 6 to empty.
         let legacy = Config::from_toml_str(r#"theme = "TokyoNight""#).unwrap();
         assert!(legacy.hotkey_toggle_hud.is_empty());
         assert!(legacy.hotkey_toggle_privacy.is_empty());
         assert!(legacy.hotkey_reload_layout.is_empty());
         assert!(legacy.hotkey_open_settings.is_empty());
         assert!(legacy.hotkey_quick_note.is_empty());
+        assert!(legacy.hotkey_cycle_profile.is_empty());
 
         // Normalization canonicalizes valid chords and preserves trimmed invalid strings.
         let toml_in = r#"
@@ -2843,6 +3258,7 @@ hotkey_toggle_privacy = "alt+win+p"
 hotkey_reload_layout = "f15"
 hotkey_open_settings = "  not-a-valid-hotkey  "
 hotkey_quick_note = "  shift + alt + n  "
+hotkey_cycle_profile = "  shift + ctrl + p  "
 "#;
         let cfg = Config::from_toml_str(toml_in).unwrap();
         assert_eq!(cfg.hotkey_toggle_hud, "Ctrl+Shift+H");
@@ -2851,6 +3267,8 @@ hotkey_quick_note = "  shift + alt + n  "
         assert_eq!(cfg.hotkey_open_settings, "not-a-valid-hotkey");
         assert_eq!(cfg.hotkey_quick_note, "Alt+Shift+N");
         assert_eq!(cfg.hotkey_binding(HotkeyAction::QuickNote), "Alt+Shift+N");
+        assert_eq!(cfg.hotkey_cycle_profile, "Ctrl+Shift+P");
+        assert_eq!(cfg.hotkey_binding(HotkeyAction::CycleProfile), "Ctrl+Shift+P");
 
         let serialized = cfg.to_toml_string().unwrap();
         let reparsed = Config::from_toml_str(&serialized).unwrap();
@@ -2865,8 +3283,11 @@ hotkey_quick_note = "  shift + alt + n  "
         dedup.assign_hotkey_dedup(HotkeyAction::QuickNote, "ctrl+shift+h".to_string());
         assert_eq!(dedup.hotkey_toggle_privacy, "");
         assert_eq!(dedup.hotkey_quick_note, "Ctrl+Shift+H");
+        dedup.assign_hotkey_dedup(HotkeyAction::CycleProfile, "ctrl+shift+h".to_string());
+        assert_eq!(dedup.hotkey_quick_note, "");
+        assert_eq!(dedup.hotkey_cycle_profile, "Ctrl+Shift+H");
 
-        // reset_app clears all 5 hotkey fields without disturbing other sections.
+        // reset_app clears all 6 hotkey fields without disturbing other sections.
         dedup.theme = ThemeId::Cyberpunk;
         dedup.reset_app();
         assert!(dedup.hotkey_toggle_hud.is_empty());
@@ -2874,6 +3295,7 @@ hotkey_quick_note = "  shift + alt + n  "
         assert!(dedup.hotkey_reload_layout.is_empty());
         assert!(dedup.hotkey_open_settings.is_empty());
         assert!(dedup.hotkey_quick_note.is_empty());
+        assert!(dedup.hotkey_cycle_profile.is_empty());
         assert_eq!(dedup.theme, ThemeId::Cyberpunk);
     }
 
@@ -3068,5 +3490,205 @@ settings_window_maximized = true
         assert_eq!(reset_cfg.settings_window_height, None);
         assert!(!reset_cfg.settings_window_maximized);
         assert_eq!(reset_cfg.theme, ThemeId::Cyberpunk);
+    }
+
+    #[test]
+    fn profiles_legacy_defaults_round_trip_and_normalization() {
+        // Legacy v1.5.1 TOML/JSON lacking profiles, active_profile, hotkey_cycle_profile receive 3 starters.
+        let legacy_toml = Config::from_toml_str("theme = \"NordFrost\"\n").unwrap();
+        assert_eq!(legacy_toml.active_profile, "");
+        assert_eq!(legacy_toml.hotkey_cycle_profile, "");
+        let names: Vec<&str> = legacy_toml.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["Dev", "Gaming", "Minimal"]);
+
+        let legacy_json = Config::from_json_bytes(br#"{"theme":"TokyoNight"}"#).unwrap();
+        let json_names: Vec<&str> = legacy_json.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(json_names, vec!["Dev", "Gaming", "Minimal"]);
+
+        // Default config with starter [[profiles]] round-trips through TOML cleanly (no ValueAfterTable).
+        let def = Config::default();
+        let toml_out = def.to_toml_string().unwrap();
+        assert_eq!(Config::from_toml_str(&toml_out).unwrap(), def);
+
+        // Explicit empty profiles list stays empty (does not re-seed).
+        let empty = Config::from_toml_str("profiles = []\nactive_profile = \"Dev\"\n").unwrap();
+        assert!(empty.profiles.is_empty());
+        assert_eq!(empty.active_profile, "");
+
+        // Normalization trims, clamps name length to MAX_PROFILE_NAME_LEN, drops empties/case-insensitive dupes,
+        // caps at MAX_PROFILES, normalizes embedded visuals, and canonicalizes active_profile casing.
+        let long_name = "A".repeat(MAX_PROFILE_NAME_LEN + 10);
+        let mut raw_profiles = vec![
+            ProfilePreset {
+                name: "   ".to_string(),
+                ..ProfilePreset::default()
+            },
+            ProfilePreset {
+                name: "  Work  ".to_string(),
+                custom_accent_hex: Some("  #00aaff ".to_string()),
+                card_opacity_override: Some(15),
+                card_corner_radius: 99,
+                layout_target_id: "  mon-1  ".to_string(),
+                ..ProfilePreset::default()
+            },
+            ProfilePreset {
+                name: "work".to_string(),
+                theme: ThemeId::Cyberpunk,
+                ..ProfilePreset::default()
+            },
+            ProfilePreset {
+                name: long_name,
+                custom_accent_hex: Some("not-hex".to_string()),
+                card_opacity_override: Some(150),
+                ..ProfilePreset::default()
+            },
+        ];
+        for i in 0..MAX_PROFILES {
+            raw_profiles.push(ProfilePreset {
+                name: format!("Extra{i}"),
+                ..ProfilePreset::default()
+            });
+        }
+        let cfg = Config {
+            active_profile: "  WORK  ".to_string(),
+            profiles: raw_profiles,
+            ..Config::default()
+        }
+        .normalized();
+        assert_eq!(cfg.profiles.len(), MAX_PROFILES);
+        assert_eq!(cfg.active_profile, "Work");
+        assert_eq!(cfg.profiles[0].name, "Work");
+        assert_eq!(cfg.profiles[0].custom_accent_hex.as_deref(), Some("#00AAFF"));
+        assert_eq!(cfg.profiles[0].card_opacity_override, Some(MIN_CARD_OPACITY_PCT));
+        assert_eq!(cfg.profiles[0].card_corner_radius, MAX_CARD_CORNER_RADIUS);
+        assert_eq!(cfg.profiles[0].layout_target_id, "mon-1");
+        assert_eq!(cfg.profiles[1].name.chars().count(), MAX_PROFILE_NAME_LEN);
+        assert_eq!(cfg.profiles[1].custom_accent_hex, None);
+        assert_eq!(cfg.profiles[1].card_opacity_override, Some(MAX_CARD_OPACITY_PCT));
+
+        // Invalid active_profile clears to "".
+        let bad_active = Config {
+            active_profile: "NonExistent".to_string(),
+            ..Config::default()
+        }
+        .normalized();
+        assert_eq!(bad_active.active_profile, "");
+    }
+
+    #[test]
+    fn profiles_snapshot_upsert_apply_sync_cycle_delete_and_reset() {
+        let mut cfg = Config {
+            theme: ThemeId::NordFrost,
+            custom_accent_hex: Some("#112233".to_string()),
+            card_corner_radius: 14,
+            opacity_preset: OpacityPreset::Glass,
+            card_opacity_override: Some(72),
+            layout_placement: LayoutPlacement::Specific,
+            layout_target_id: r"\\?\DISPLAY#DEL#1".to_string(),
+            show_disks: false,
+            show_apps: false,
+            visualizer_auto_hide: true,
+            // Non-profile fields that MUST remain untouched on apply_profile:
+            hotkey_toggle_hud: "Ctrl+Shift+H".to_string(),
+            hotkey_cycle_profile: "Ctrl+Shift+P".to_string(),
+            auto_update_enabled: false,
+            update_channel: UpdateChannel::PreRelease,
+            telemetry_poll_ms: 2500,
+            slow_poll_on_battery: true,
+            privacy_mode: true,
+            settings_window_width: Some(1024),
+            settings_window_height: Some(700),
+            settings_window_maximized: true,
+            ..Config::default()
+        };
+
+        assert!(cfg.snapshot_current_as_profile("   ").is_none());
+        let snap = cfg.snapshot_current_as_profile(" Focus ").unwrap();
+        assert_eq!(snap.name, "Focus");
+        assert!(cfg.upsert_profile(snap));
+        assert_eq!(cfg.profiles.len(), 4);
+
+        // Diverge bundled fields then apply "focus" case-insensitively.
+        cfg.theme = ThemeId::Daylight;
+        cfg.show_disks = true;
+        cfg.layout_placement = LayoutPlacement::Auto;
+        assert!(cfg.apply_profile("focus"));
+        assert_eq!(cfg.active_profile, "Focus");
+        assert_eq!(cfg.theme, ThemeId::NordFrost);
+        assert_eq!(cfg.custom_accent_hex.as_deref(), Some("#112233"));
+        assert_eq!(cfg.card_corner_radius, 14);
+        assert_eq!(cfg.opacity_preset, OpacityPreset::Glass);
+        assert_eq!(cfg.card_opacity_override, Some(72));
+        assert_eq!(cfg.layout_placement, LayoutPlacement::Specific);
+        assert_eq!(cfg.layout_target_id, r"\\?\DISPLAY#DEL#1");
+        assert!(!cfg.show_disks);
+        assert!(!cfg.show_apps);
+        assert!(cfg.visualizer_auto_hide);
+        // Non-bundled fields remain untouched.
+        assert_eq!(cfg.hotkey_toggle_hud, "Ctrl+Shift+H");
+        assert_eq!(cfg.hotkey_cycle_profile, "Ctrl+Shift+P");
+        assert!(!cfg.auto_update_enabled);
+        assert_eq!(cfg.update_channel, UpdateChannel::PreRelease);
+        assert_eq!(cfg.telemetry_poll_ms, 2500);
+        assert!(cfg.slow_poll_on_battery);
+        assert!(cfg.privacy_mode);
+        assert_eq!(cfg.settings_window_width, Some(1024));
+        assert_eq!(cfg.settings_window_height, Some(700));
+        assert!(cfg.settings_window_maximized);
+
+        // Non-bundled tweak keeps active_profile intact.
+        cfg.privacy_mode = false;
+        cfg.sync_active_profile_match();
+        assert_eq!(cfg.active_profile, "Focus");
+
+        // Manual tweak to a bundled field clears active_profile.
+        cfg.show_disks = true;
+        cfg.sync_active_profile_match();
+        assert_eq!(cfg.active_profile, "");
+
+        // Cycle wraps around across starter + custom profiles.
+        assert_eq!(cfg.cycle_next_profile().as_deref(), Some("Dev"));
+        assert_eq!(cfg.cycle_next_profile().as_deref(), Some("Gaming"));
+        assert_eq!(cfg.cycle_next_profile().as_deref(), Some("Minimal"));
+        assert_eq!(cfg.cycle_next_profile().as_deref(), Some("Focus"));
+        assert_eq!(cfg.cycle_next_profile().as_deref(), Some("Dev"));
+
+        // Deleting inactive keeps active_profile; deleting active clears it.
+        assert!(cfg.delete_profile("focus"));
+        assert_eq!(cfg.active_profile, "Dev");
+        assert!(cfg.delete_profile("DEV"));
+        assert_eq!(cfg.active_profile, "");
+        assert!(!cfg.delete_profile("missing"));
+
+        // Enforces MAX_PROFILES on upsert of new names, still allowing overwrite.
+        cfg.reset_profiles_to_defaults();
+        assert_eq!(cfg.profiles.len(), 3);
+        for i in 0..(MAX_PROFILES - 3) {
+            assert!(cfg.upsert_profile(ProfilePreset {
+                name: format!("Slot{i}"),
+                ..ProfilePreset::default()
+            }));
+        }
+        assert_eq!(cfg.profiles.len(), MAX_PROFILES);
+        assert!(!cfg.upsert_profile(ProfilePreset {
+            name: "Overflow".to_string(),
+            ..ProfilePreset::default()
+        }));
+        assert!(cfg.upsert_profile(ProfilePreset {
+            name: "dev".to_string(),
+            theme: ThemeId::Cyberpunk,
+            ..ProfilePreset::default()
+        }));
+        assert_eq!(cfg.profiles[0].theme, ThemeId::Cyberpunk);
+
+        // Reset restores default starters and clears active_profile.
+        assert!(cfg.apply_profile("dev"));
+        cfg.reset_profiles_to_defaults();
+        assert_eq!(cfg.active_profile, "");
+        assert_eq!(cfg.profiles, default_starter_profiles());
+
+        // Empty profiles list returns None on cycle.
+        cfg.profiles.clear();
+        assert_eq!(cfg.cycle_next_profile(), None);
     }
 }

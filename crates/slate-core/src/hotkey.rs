@@ -46,7 +46,7 @@ const VK_OEM_6: u32 = 0xDD;
 const VK_OEM_7: u32 = 0xDE;
 
 /// Total number of global hotkey actions supported by SlateHUD.
-pub const HOTKEY_ACTION_COUNT: usize = 5;
+pub const HOTKEY_ACTION_COUNT: usize = 6;
 
 /// Actions that can be bound to global Windows hotkeys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -57,6 +57,7 @@ pub enum HotkeyAction {
     ReloadLayout,
     OpenSettings,
     QuickNote,
+    CycleProfile,
 }
 
 impl HotkeyAction {
@@ -66,9 +67,10 @@ impl HotkeyAction {
         Self::ReloadLayout,
         Self::OpenSettings,
         Self::QuickNote,
+        Self::CycleProfile,
     ];
 
-    /// Stable Win32 `RegisterHotKey` integer ID (`1..=5`).
+    /// Stable Win32 `RegisterHotKey` integer ID (`1..=6`).
     pub const fn id(self) -> i32 {
         match self {
             Self::ToggleHud => 1,
@@ -76,6 +78,7 @@ impl HotkeyAction {
             Self::ReloadLayout => 3,
             Self::OpenSettings => 4,
             Self::QuickNote => 5,
+            Self::CycleProfile => 6,
         }
     }
 
@@ -87,6 +90,7 @@ impl HotkeyAction {
             3 => Some(Self::ReloadLayout),
             4 => Some(Self::OpenSettings),
             5 => Some(Self::QuickNote),
+            6 => Some(Self::CycleProfile),
             _ => None,
         }
     }
@@ -99,6 +103,7 @@ impl HotkeyAction {
             Self::ReloadLayout => 2,
             Self::OpenSettings => 3,
             Self::QuickNote => 4,
+            Self::CycleProfile => 5,
         }
     }
 
@@ -110,6 +115,7 @@ impl HotkeyAction {
             Self::ReloadLayout => "Reload Layout",
             Self::OpenSettings => "Open Settings",
             Self::QuickNote => "Quick-capture note",
+            Self::CycleProfile => "Cycle profile",
         }
     }
 }
@@ -138,6 +144,7 @@ pub fn default_hotkey_states() -> [(HotkeyAction, HotkeyRegState); HOTKEY_ACTION
         (HotkeyAction::ReloadLayout, HotkeyRegState::Unset),
         (HotkeyAction::OpenSettings, HotkeyRegState::Unset),
         (HotkeyAction::QuickNote, HotkeyRegState::Unset),
+        (HotkeyAction::CycleProfile, HotkeyRegState::Unset),
     ]
 }
 
@@ -336,8 +343,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn action_ids_are_stable_one_through_five() {
-        assert_eq!(HOTKEY_ACTION_COUNT, 5);
+    fn action_ids_are_stable_one_through_six() {
+        assert_eq!(HOTKEY_ACTION_COUNT, 6);
         assert_eq!(HotkeyAction::ALL.len(), HOTKEY_ACTION_COUNT);
         assert_eq!(HotkeyAction::ToggleHud.id(), 1);
         assert_eq!(HotkeyAction::TogglePrivacy.id(), 2);
@@ -346,6 +353,9 @@ mod tests {
         assert_eq!(HotkeyAction::QuickNote.id(), 5);
         assert_eq!(HotkeyAction::QuickNote.index(), 4);
         assert_eq!(HotkeyAction::QuickNote.label(), "Quick-capture note");
+        assert_eq!(HotkeyAction::CycleProfile.id(), 6);
+        assert_eq!(HotkeyAction::CycleProfile.index(), 5);
+        assert_eq!(HotkeyAction::CycleProfile.label(), "Cycle profile");
         for (idx, action) in HotkeyAction::ALL.iter().copied().enumerate() {
             assert_eq!(action.index(), idx);
             assert_eq!(HotkeyAction::from_id(action.id()), Some(action));
@@ -357,7 +367,7 @@ mod tests {
             assert_eq!(*state, HotkeyRegState::Unset);
         }
         assert_eq!(HotkeyAction::from_id(0), None);
-        assert_eq!(HotkeyAction::from_id(6), None);
+        assert_eq!(HotkeyAction::from_id(7), None);
     }
 
     #[test]

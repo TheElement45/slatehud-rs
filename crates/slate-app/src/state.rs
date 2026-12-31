@@ -562,6 +562,40 @@ pub fn build_hotkey_bindings(
         .collect()
 }
 
+/// Builds the dynamic system-tray `Profiles` submenu entries `(name, is_active)`.
+pub fn build_tray_profiles(cfg: &Config) -> Vec<(String, bool)> {
+    let active = cfg.active_profile.trim();
+    cfg.profiles
+        .iter()
+        .map(|p| {
+            let is_active = !active.is_empty() && p.name.eq_ignore_ascii_case(active);
+            (p.name.clone(), is_active)
+        })
+        .collect()
+}
+
+fn profile_bundled_fields_changed(before: &Config, after: &Config) -> bool {
+    before.show_system != after.show_system
+        || before.show_disks != after.show_disks
+        || before.show_network != after.show_network
+        || before.show_battery != after.show_battery
+        || before.show_now_playing != after.show_now_playing
+        || before.show_visualizer != after.show_visualizer
+        || before.show_apps != after.show_apps
+        || before.show_games != after.show_games
+        || before.show_notes != after.show_notes
+        || before.visualizer_auto_hide != after.visualizer_auto_hide
+        || before.theme != after.theme
+        || before.custom_accent_hex != after.custom_accent_hex
+        || before.card_corner_radius != after.card_corner_radius
+        || before.opacity_preset != after.opacity_preset
+        || before.card_opacity_override != after.card_opacity_override
+        || before.layout_placement != after.layout_placement
+        || before.layout_target_id != after.layout_target_id
+        || before.layout_external_id != after.layout_external_id
+        || before.layout_laptop_id != after.layout_laptop_id
+}
+
 /// Outcome of reconciling a newly computed layout snapshot against the previous applied state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LayoutTransitionOutcome {
@@ -1062,6 +1096,11 @@ impl AppState {
     /// Pushes all configured global hotkeys to the tray HWND thread for `RegisterHotKey` sync.
     pub fn sync_hotkeys(&self) {
         self.tray.set_hotkeys(build_hotkey_bindings(&self.cfg));
+    }
+
+    /// Pushes saved workspace profiles and active checkmark state to the system tray submenu.
+    pub fn sync_tray_profiles(&self) {
+        self.tray.set_profiles(build_tray_profiles(&self.cfg));
     }
 
     /// Updates cached Win32 hotkey registration states reported back from `SystemTray`.
@@ -2658,6 +2697,7 @@ pub struct ConfigChangeTargets {
     pub layout_changed: bool,
     pub global_changed: bool,
     pub hotkeys_changed: bool,
+    pub profiles_changed: bool,
     pub cards: Vec<CardId>,
 }
 
@@ -2667,7 +2707,11 @@ pub fn config_change_targets(before: &Config, after: &Config) -> ConfigChangeTar
         || before.hotkey_toggle_privacy != after.hotkey_toggle_privacy
         || before.hotkey_reload_layout != after.hotkey_reload_layout
         || before.hotkey_open_settings != after.hotkey_open_settings
-        || before.hotkey_quick_note != after.hotkey_quick_note;
+        || before.hotkey_quick_note != after.hotkey_quick_note
+        || before.hotkey_cycle_profile != after.hotkey_cycle_profile;
+
+    let profiles_changed =
+        before.profiles != after.profiles || before.active_profile != after.active_profile;
 
     let layout_changed = before.ui_scale != after.ui_scale
         || before.layout_placement != after.layout_placement
@@ -2781,6 +2825,7 @@ pub fn config_change_targets(before: &Config, after: &Config) -> ConfigChangeTar
         layout_changed,
         global_changed,
         hotkeys_changed,
+        profiles_changed,
         cards,
     }
 }
@@ -2973,6 +3018,9 @@ fn mutate_config_impl(
         let before = st.cfg.clone();
         mutate(&mut st.cfg);
         st.cfg = st.cfg.clone().normalized();
+        if profile_bundled_fields_changed(&before, &st.cfg) || before.profiles != st.cfg.profiles {
+            st.cfg.sync_active_profile_match();
+        }
         if st.cfg == before {
             None
         } else {
@@ -2996,6 +3044,9 @@ fn mutate_config_impl(
             }
             if targets.hotkeys_changed {
                 st.sync_hotkeys();
+            }
+            if targets.profiles_changed {
+                st.sync_tray_profiles();
             }
             if before.visualizer_decay != st.cfg.visualizer_decay {
                 st.vis_engine.set_decay(st.cfg.visualizer_decay);
@@ -3143,6 +3194,7 @@ fn apply_config_replacement_internal(
         let before = st.cfg.clone();
         let prev_mask = effective_visibility_mask(&before, st.hud_hidden);
         st.cfg = next_cfg.normalized();
+        st.cfg.sync_active_profile_match();
         let reset_hour = st.cfg.daily_reset_hour;
         let privacy = st.cfg.privacy_mode;
         let decay = st.cfg.visualizer_decay;
@@ -3166,6 +3218,7 @@ fn apply_config_replacement_internal(
             st.spawn_save_config_async(cx);
         }
         st.tray.set_privacy_mode(privacy);
+        st.sync_tray_profiles();
         st.sync_hotkeys();
         st.vis_engine.set_decay(decay);
         let on_battery = st.battery.has_battery && !st.battery.on_ac;
@@ -3626,9 +3679,23 @@ mod tests {
             assert!(t_hk.hotkeys_changed, "expected hotkeys_changed for {action:?}");
             assert!(!t_hk.layout_changed);
             assert!(!t_hk.global_changed);
+            assert!(!t_hk.profiles_changed);
             assert!(t_hk.cards.is_empty());
         }
         assert!(!config_change_targets(&base, &theme_cfg).hotkeys_changed);
+
+        // Explicit check for `hotkey_cycle_profile`.
+        let mut cyc_cfg = base.clone();
+        cyc_cfg.hotkey_cycle_profile = "Ctrl+Alt+P".to_string();
+        assert!(config_change_targets(&base, &cyc_cfg).hotkeys_changed);
+
+        // Profile list / active_profile changes set `profiles_changed` only.
+        let mut prof_cfg = base.clone();
+        prof_cfg.active_profile = "Dev".to_string();
+        let t_prof = config_change_targets(&base, &prof_cfg);
+        assert!(t_prof.profiles_changed);
+        assert!(!t_prof.layout_changed && !t_prof.global_changed && !t_prof.hotkeys_changed);
+        assert!(t_prof.cards.is_empty());
     }
 
     fn test_monitor(
@@ -3983,7 +4050,7 @@ mod tests {
         assert_eq!(cfg.hotkey_toggle_privacy, "Ctrl+Shift+H");
         assert_eq!(cfg.hotkey_open_settings, "Ctrl+Alt+S");
 
-        // `build_hotkey_bindings` preserves all 5 slots in `HotkeyAction::ALL` order.
+        // `build_hotkey_bindings` preserves all 6 slots in `HotkeyAction::ALL` order.
         let built = build_hotkey_bindings(&cfg);
         assert_eq!(built.len(), HOTKEY_ACTION_COUNT);
         assert_eq!(built[0].0, HotkeyAction::ToggleHud);
@@ -3996,6 +4063,8 @@ mod tests {
         assert!(built[3].1.as_ref().unwrap().is_some());
         assert_eq!(built[4].0, HotkeyAction::QuickNote);
         assert_eq!(built[4].1, Ok(None));
+        assert_eq!(built[5].0, HotkeyAction::CycleProfile);
+        assert_eq!(built[5].1, Ok(None));
 
         // Legacy v1.5.1 TOML without `hotkey_quick_note` loads with empty QuickNote binding.
         let legacy_cfg = Config::from_toml_str(
@@ -4311,5 +4380,80 @@ hotkey_toggle_hud = "Ctrl+Shift+H"
         assert!(load_order_file(&order_path).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_profiles_switching_updates_visibility_mask_and_tray_entries() {
+        let mut cfg = Config::default();
+        assert_eq!(build_tray_profiles(&cfg).len(), 3);
+        assert!(build_tray_profiles(&cfg).iter().all(|(_, active)| !active));
+
+        // Dev profile: System, Disks, Network, Battery, Apps, Notes on; NowPlaying, Visualizer, Games off.
+        assert!(cfg.apply_profile("Dev"));
+        let dev_mask = CardVisibilityMask::from_config(&cfg);
+        assert!(dev_mask.show_system());
+        assert!(dev_mask.show_disks());
+        assert!(dev_mask.show_network());
+        assert!(dev_mask.show_battery());
+        assert!(!dev_mask.show_now_playing());
+        assert!(!dev_mask.show_visualizer());
+        assert!(dev_mask.has_card(CardId::Apps));
+        assert!(!dev_mask.has_card(CardId::Games));
+        assert!(dev_mask.has_card(CardId::Notes));
+        assert_eq!(
+            build_tray_profiles(&cfg),
+            vec![
+                ("Dev".to_string(), true),
+                ("Gaming".to_string(), false),
+                ("Minimal".to_string(), false),
+            ]
+        );
+
+        // Gaming profile: System, Network, NowPlaying, Games on; Disks, Battery, Visualizer, Apps, Notes parked to 0.
+        assert_eq!(cfg.cycle_next_profile().as_deref(), Some("Gaming"));
+        let gaming_mask = CardVisibilityMask::from_config(&cfg);
+        assert!(gaming_mask.show_system());
+        assert!(!gaming_mask.show_disks());
+        assert!(gaming_mask.show_network());
+        assert!(!gaming_mask.show_battery());
+        assert!(gaming_mask.show_now_playing());
+        assert!(!gaming_mask.show_visualizer());
+        assert!(!gaming_mask.has_card(CardId::Apps));
+        assert!(gaming_mask.has_card(CardId::Games));
+        assert!(!gaming_mask.has_card(CardId::Notes));
+        assert_eq!(
+            build_tray_profiles(&cfg),
+            vec![
+                ("Dev".to_string(), false),
+                ("Gaming".to_string(), true),
+                ("Minimal".to_string(), false),
+            ]
+        );
+
+        // Minimal profile: System, NowPlaying, Notes on; all other cards parked to 0.
+        assert_eq!(cfg.cycle_next_profile().as_deref(), Some("Minimal"));
+        let min_mask = CardVisibilityMask::from_config(&cfg);
+        assert!(min_mask.show_system());
+        assert!(!min_mask.show_disks());
+        assert!(!min_mask.show_network());
+        assert!(!min_mask.show_battery());
+        assert!(min_mask.show_now_playing());
+        assert!(!min_mask.show_visualizer());
+        assert!(!min_mask.has_card(CardId::Apps));
+        assert!(!min_mask.has_card(CardId::Games));
+        assert!(min_mask.has_card(CardId::Notes));
+        assert_eq!(
+            build_tray_profiles(&cfg),
+            vec![
+                ("Dev".to_string(), false),
+                ("Gaming".to_string(), false),
+                ("Minimal".to_string(), true),
+            ]
+        );
+
+        // Manual edit to a profile-bundled field clears the active tray checkmark.
+        cfg.show_disks = true;
+        cfg.sync_active_profile_match();
+        assert!(build_tray_profiles(&cfg).iter().all(|(_, active)| !active));
     }
 }
