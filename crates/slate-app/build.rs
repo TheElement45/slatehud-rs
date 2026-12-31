@@ -408,7 +408,7 @@ fn encode_png(img: &RgbaImage) -> Vec<u8> {
 fn encode_dib_frame(img: &RgbaImage) -> Vec<u8> {
     let sz = img.width();
     debug_assert_eq!(sz, img.height());
-    let mask_stride = ((sz + 31) / 32) * 4;
+    let mask_stride = sz.div_ceil(32) * 4;
     let pixel_bytes = (sz * sz * 4) as usize;
     let mask_bytes = (mask_stride * sz) as usize;
     let mut out = Vec::with_capacity(40 + pixel_bytes + mask_bytes);

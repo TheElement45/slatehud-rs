@@ -1016,8 +1016,8 @@ impl Render for NowPlayingCardView {
                                     btn.child(
                                         div()
                                             .absolute()
-                                            .top(px(-1.0 * scale))
-                                            .right(px(-1.0 * scale))
+                                            .top(px(-scale))
+                                            .right(px(-scale))
                                             .w(px(9.0 * scale))
                                             .h(px(9.0 * scale))
                                             .rounded(px(99.0))

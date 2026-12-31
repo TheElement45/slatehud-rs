@@ -372,10 +372,11 @@ pub fn detect_vpn_label(name: &str, description: &str, is_tunnel_or_ppp: bool) -
         Some("GlobalProtect")
     } else if combined.contains("fortinet") || combined.contains("forticlient") {
         Some("FortiVPN")
-    } else if combined.contains("wintun") || combined.contains("tap-windows") || combined.contains("vpn")
+    } else if combined.contains("wintun")
+        || combined.contains("tap-windows")
+        || combined.contains("vpn")
+        || is_tunnel_or_ppp
     {
-        Some("VPN")
-    } else if is_tunnel_or_ppp {
         Some("VPN")
     } else {
         None
@@ -875,9 +876,11 @@ fn parse_lhm_value_text(raw: &str) -> Option<(f64, String)> {
     }
     let mut end = 0usize;
     for (i, ch) in s.char_indices() {
-        if i == 0 && (ch == '+' || ch == '-') {
-            end = i + ch.len_utf8();
-        } else if ch.is_ascii_digit() || ch == '.' || ch == ',' {
+        if (i == 0 && (ch == '+' || ch == '-'))
+            || ch.is_ascii_digit()
+            || ch == '.'
+            || ch == ','
+        {
             end = i + ch.len_utf8();
         } else {
             break;
@@ -1971,11 +1974,14 @@ pub fn parse_afterburner_buffer_diag(
             } else {
                 f64::from(f_data)
             };
-            if (0.0..=2000.0).contains(&watts) && !norm.contains("cpu") && !norm.contains("limit") {
-                if matches!(norm, "power" | "gpu power" | "gpu package power") && 3 > cand.power_score {
-                    cand.power_score = 3;
-                    cand.power_w = Some(watts.round());
-                }
+            if (0.0..=2000.0).contains(&watts)
+                && !norm.contains("cpu")
+                && !norm.contains("limit")
+                && matches!(norm, "power" | "gpu power" | "gpu package power")
+                && 3 > cand.power_score
+            {
+                cand.power_score = 3;
+                cand.power_w = Some(watts.round());
             }
         } else if norm.contains("fan") {
             if unit_trim == "%" && !norm.contains("tachometer") && (0.0..=100.0).contains(&f_data) {

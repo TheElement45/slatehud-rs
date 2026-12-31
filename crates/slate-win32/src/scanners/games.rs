@@ -1788,13 +1788,13 @@ fn scan_install_files_bfs(root: &Path, max_depth: usize) -> InstallScanResult {
                 } else if depth <= 1 && is_play_script(&file_name) {
                     scripts.push(path.to_string_lossy().into_owned());
                 }
-            } else if ft.is_dir() && depth < max_depth {
-                if !excluded_dirs
+            } else if ft.is_dir()
+                && depth < max_depth
+                && !excluded_dirs
                     .iter()
                     .any(|d| d.eq_ignore_ascii_case(&file_name))
-                {
-                    subdirs.push(path);
-                }
+            {
+                subdirs.push(path);
             }
         }
         subdirs.sort();
@@ -2686,9 +2686,7 @@ fn resolve_and_cache_game_icon(
     {
         source = src;
         index = idx;
-    } else if is_shell_apps_folder(&game.path) {
-        source = game.path.clone();
-    } else if !game.path.is_empty() && target_p.is_file() {
+    } else if is_shell_apps_folder(&game.path) || (!game.path.is_empty() && target_p.is_file()) {
         source = game.path.clone();
     }
 

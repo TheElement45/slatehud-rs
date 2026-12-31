@@ -161,11 +161,11 @@ pub fn scan_apps(opts: &AppScanOptions) -> Result<AppScanReport> {
 
     if opts.auto_import && opts.source_mode != AppsSourceMode::StartMenu {
         match run_auto_import(opts, user_desktop.as_deref(), public_desktop.as_deref(), &apps_folder) {
-            Ok((copied, ledger, created_dir, mut import_warnings)) => {
-                copied_shortcuts = copied;
-                pending_ledger = ledger;
-                created_apps_dir = created_dir;
-                warnings.append(&mut import_warnings);
+            Ok(mut outcome) => {
+                copied_shortcuts = outcome.copied;
+                pending_ledger = outcome.ledger;
+                created_apps_dir = outcome.created_dir;
+                warnings.append(&mut outcome.warnings);
             }
             Err(err) => {
                 warnings.push(format!("auto-import error: {err:#}"));
@@ -853,16 +853,14 @@ fn collect_start_menu_dir(
                         let target_path = Path::new(target);
                         if target.starts_with(r"\\")
                             || is_excluded_game_source(target_path, &opts.excluded_drives)
-                            || target_path.is_dir()
-                            || !target_path.is_file()
                             || !is_allowed_app_target_ext(target)
                             || is_excluded_start_menu_target_exe(target, xxmi_str)
                             || is_excluded_game_source(target_path, game_roots)
-                        {
-                            None
-                        } else if target_path
-                            .parent()
-                            .is_some_and(|p| has_game_marker_in_parent(p, no_probe_exact, windir_norm))
+                            || target_path.is_dir()
+                            || !target_path.is_file()
+                            || target_path
+                                .parent()
+                                .is_some_and(|p| has_game_marker_in_parent(p, no_probe_exact, windir_norm))
                         {
                             None
                         } else {
@@ -970,12 +968,19 @@ fn resolve_and_cache_app_icon(
     }
 }
 
+struct AutoImportOutcome {
+    copied: Vec<PathBuf>,
+    ledger: Option<ImportLedger>,
+    created_dir: bool,
+    warnings: Vec<String>,
+}
+
 fn run_auto_import(
     opts: &AppScanOptions,
     user_desktop: Option<&Path>,
     public_desktop: Option<&Path>,
     dest: &Path,
-) -> Result<(Vec<PathBuf>, Option<ImportLedger>, bool, Vec<String>)> {
+) -> Result<AutoImportOutcome> {
     let mut warnings = Vec::new();
     let mut copied = Vec::new();
     let mut ledger = ImportLedger::load(&opts.ledger_path);
@@ -1078,12 +1083,10 @@ fn run_auto_import(
                         let target_path = Path::new(target);
                         if target.starts_with(r"\\")
                             || is_excluded_game_source(target_path, &opts.excluded_drives)
-                        {
-                            false
-                        } else if target_path.is_dir() || !is_allowed_app_target_ext(target) {
-                            false
-                        } else if is_excluded_app_target_exe(target, xxmi_str.as_deref())
+                            || !is_allowed_app_target_ext(target)
+                            || is_excluded_app_target_exe(target, xxmi_str.as_deref())
                             || is_excluded_game_source(target_path, &game_roots)
+                            || target_path.is_dir()
                         {
                             false
                         } else if let Some(parent) = target_path.parent() {
@@ -1134,12 +1137,12 @@ fn run_auto_import(
         ledger_dirty = true;
     }
 
-    Ok((
+    Ok(AutoImportOutcome {
         copied,
-        if ledger_dirty { Some(ledger) } else { None },
+        ledger: if ledger_dirty { Some(ledger) } else { None },
         created_dir,
         warnings,
-    ))
+    })
 }
 
 fn has_game_marker_in_parent(

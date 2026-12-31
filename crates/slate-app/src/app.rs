@@ -28,18 +28,22 @@ use slate_core::{
     HotkeyAction, LayoutInput, MEDIA_COMPACT_IDLE_H, MediaSnapshot, NetworkSnapshot, NotesStore,
     PlaybackState, ThemeId, UsageTracker, VIS_BAND_COUNT, VisualizerMode, apply_custom_app_order,
     apply_custom_game_order, default_cache_dir, default_config_path, default_data_dir,
-    default_hotkey_states, default_notes_path, load_app_catalog, load_game_catalog, plan_layout,
+    default_hotkey_states, default_notes_path, default_update_state_path, default_updates_dir,
+    load_app_catalog, load_game_catalog, plan_layout,
 };
 use slate_win32::{
     AccentWatcher, AppScanReport, AudioController, BatteryMonitor, DesktopWidgetPin, DisplayProbe,
-    GameScanReport, MediaEngine, NetworkMonitor, PingWorker, SystemTray, TelemetryEngine,
-    TelemetryPollOptions, TrayEvent, VisualizerEngine, VisualizerSnapshot, cycle_power_mode,
-    default_desktop_dir, ensure_per_monitor_dpi_v2, is_autostart_enabled,
-    reapply_desktop_tidy_on_startup, repin_all_widgets, set_autostart_enabled,
-    system_boot_unix_secs, telemetry::disk_raw_map,
+    GameScanReport, MediaEngine, NetworkMonitor, PingWorker, SingleInstanceGuard, SystemTray,
+    TelemetryEngine, TelemetryPollOptions, TrayEvent, VisualizerEngine, VisualizerSnapshot,
+    cycle_power_mode, default_desktop_dir, detect_install_kind, ensure_per_monitor_dpi_v2,
+    is_autostart_enabled, reapply_desktop_tidy_on_startup, repin_all_widgets,
+    set_autostart_enabled, system_boot_unix_secs, telemetry::disk_raw_map,
 };
 
 use crate::menu::ContextMenuController;
+use crate::quick_note::{
+    close_quick_note_window, notify_quick_note, open_or_focus_quick_note_window,
+};
 use crate::settings::{
     SettingsController, apply_shortcut_result, close_settings_window, notify_settings,
     open_settings_window,
@@ -51,6 +55,9 @@ use crate::state::{
     mutate_config, notify_all_cards, notify_card, refresh_cards_after_uncover, reload_layout_shell,
     reset_visualizer_if_hidden, seed_file_from_legacy_once, sync_all_viewports, sync_hotkeys,
     toggle_hud_visibility,
+};
+use crate::updater::{
+    QuitTrigger, UpdaterEvent, UpdaterState, current_app_version, execute_update_handoff,
 };
 use crate::widgets::{
     AppsCardView, BatteryCardView, DisksCardView, GamesCardView, NetworkCardView, NotesCardView,
@@ -73,6 +80,7 @@ enum ShellEvent {
     ConfigDialog(ConfigDialogResult),
     AppPicked(Result<Option<std::path::PathBuf>, String>),
     GamePicked(GamePickResult),
+    Updater(Box<UpdaterEvent>),
 }
 
 fn extract_win32_hwnd(window: &Window) -> Option<isize> {
@@ -449,10 +457,11 @@ fn dispatch_hotkey_action(state: &Rc<RefCell<AppState>>, action: HotkeyAction, c
         }
         HotkeyAction::ReloadLayout => reload_layout_shell(state, "hotkey_reload", cx),
         HotkeyAction::OpenSettings => open_settings_window(state, cx),
+        HotkeyAction::QuickNote => open_or_focus_quick_note_window(state, cx),
     }
 }
 
-pub fn run_shell(debug_desktop: bool) {
+pub fn run_shell(debug_desktop: bool, instance_guard: Option<SingleInstanceGuard>) {
     ensure_per_monitor_dpi_v2();
 
     let cfg_path = default_config_path();
@@ -612,6 +621,16 @@ pub fn run_shell(debug_desktop: bool) {
     let (game_pick_tx, game_pick_rx) = bounded::<GamePickResult>(4);
     let (apps_scan_tx, apps_scan_rx) = bounded::<AppScanReport>(4);
     let (games_scan_tx, games_scan_rx) = bounded::<GameScanReport>(4);
+    let (updater_tx, updater_rx) = bounded::<UpdaterEvent>(32);
+
+    let updater_state = UpdaterState::load_and_reconcile(
+        detect_install_kind(),
+        current_app_version(),
+        default_update_state_path(),
+        default_updates_dir(),
+        cfg.update_channel,
+        updater_tx,
+    );
 
     let telemetry_poll_ms_atomic = Arc::new(AtomicU32::new(cfg.telemetry_poll_ms));
     let slow_poll_on_battery_atomic = Arc::new(AtomicBool::new(cfg.slow_poll_on_battery));
@@ -766,6 +785,10 @@ pub fn run_shell(debug_desktop: bool) {
                         Ok(r) => ShellEvent::GamePicked(r),
                         Err(_) => break,
                     },
+                    recv(updater_rx) -> msg => match msg {
+                        Ok(ev) => ShellEvent::Updater(Box::new(ev)),
+                        Err(_) => break,
+                    },
                 };
                 if bridge_tx.send_blocking(ev).is_err() {
                     break;
@@ -797,6 +820,7 @@ pub fn run_shell(debug_desktop: bool) {
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
+            let instance_guard = Rc::new(RefCell::new(instance_guard));
             let state = Rc::new(RefCell::new(AppState {
                 cfg,
                 cfg_path,
@@ -863,6 +887,12 @@ pub fn run_shell(debug_desktop: bool) {
                 windows: BTreeMap::new(),
                 menu: ContextMenuController::default(),
                 settings: SettingsController::default(),
+                quick_note_window: None,
+                quick_note_entity_id: None,
+                quick_note_hwnd: None,
+                quick_note_last_is_dark: false,
+                quick_note_icon_guard: None,
+                quick_note_opening: Rc::new(Cell::new(false)),
                 worker_tx: worker_tx.clone(),
                 dns_feedback_tx: dns_fb_tx.clone(),
                 shortcut_tx: shortcut_tx.clone(),
@@ -877,6 +907,7 @@ pub fn run_shell(debug_desktop: bool) {
                 media_engine: Rc::clone(&media_engine),
                 audio_ctrl: audio_ctrl.clone(),
                 ping_worker: Arc::clone(&ping_worker),
+                updater: updater_state,
                 system_view: None,
                 disks_view: None,
                 network_view: None,
@@ -900,15 +931,23 @@ pub fn run_shell(debug_desktop: bool) {
                 });
             }
 
-            // Cleanly flush config + UsageTracker, stop workers, dismiss menu, and unpin HWNDs on UI thread.
+            // Cleanly stop updater, flush config + UsageTracker, stop workers, dismiss menu,
+            // tear down tray, release SingleInstanceGuard, and run verified update handoff.
             let state_quit = Rc::clone(&state);
             let worker_tx_quit = worker_tx.clone();
             let worker_stop_quit = Arc::clone(&worker_stop);
             let worker_handle_quit = Rc::clone(&worker_handle);
             let ping_worker_quit = Arc::clone(&ping_worker);
+            let tray_quit = Rc::clone(&tray);
+            let instance_guard_quit = Rc::clone(&instance_guard);
             let accent_keep = Rc::clone(&accent_watcher);
             cx.on_app_quit(move |cx| {
                 let _ = &accent_keep;
+                let updater_worker = state_quit.borrow_mut().updater.cancel_and_take_worker();
+                if let Some(h) = updater_worker {
+                    let _ = h.join();
+                }
+                close_quick_note_window(&state_quit, cx);
                 close_settings_window(&state_quit, cx);
                 dismiss_menu(&state_quit, cx);
                 state_quit.borrow_mut().flush_config_save_sync(false);
@@ -921,6 +960,21 @@ pub fn run_shell(debug_desktop: bool) {
                 }
                 let drained_pins = std::mem::take(&mut state_quit.borrow_mut().pins);
                 drop(drained_pins);
+                tray_quit.shutdown();
+                drop(instance_guard_quit.borrow_mut().take());
+
+                let handoff = {
+                    let mut st = state_quit.borrow_mut();
+                    let auto_enabled = st.cfg.auto_update_enabled;
+                    let channel = st.cfg.update_channel;
+                    st.updater.take_quit_handoff(auto_enabled, channel)
+                };
+                if let Some(handoff) = handoff {
+                    let current_exe = std::env::current_exe().ok();
+                    if let Err(err) = execute_update_handoff(&handoff, current_exe.as_deref()) {
+                        eprintln!("[updater] handoff failed: {err:#}");
+                    }
+                }
                 async {}
             })
             .detach();
@@ -1119,6 +1173,33 @@ pub fn run_shell(debug_desktop: bool) {
             })
             .detach();
 
+            // One-shot 15 s startup auto-update check (exits immediately after checking throttle — 0% idle).
+            let state_auto_update = Rc::clone(&state);
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(15))
+                    .await;
+                cx.update(|cx| {
+                    let started = {
+                        let mut st = state_auto_update.borrow_mut();
+                        let enabled = st.cfg.auto_update_enabled;
+                        let channel = st.cfg.update_channel;
+                        if st
+                            .updater
+                            .should_run_startup_auto_check(now_unix_secs(), enabled)
+                        {
+                            st.updater.start_check(channel, true)
+                        } else {
+                            false
+                        }
+                    };
+                    if started {
+                        notify_settings(&state_auto_update, cx);
+                    }
+                });
+            })
+            .detach();
+
             // Periodic 30 s Notes rollover check (04:00 daily reset; zero repaints unless changed).
             let state_rollover = Rc::clone(&state);
             cx.spawn(async move |cx: &mut AsyncApp| {
@@ -1271,7 +1352,21 @@ pub fn run_shell(debug_desktop: bool) {
                                     });
                                 }
                                 TrayEvent::Quit => {
-                                    cx.update(|cx| cx.quit());
+                                    cx.update(|cx| {
+                                        st.borrow_mut()
+                                            .updater
+                                            .set_quit_trigger(QuitTrigger::UserTrayQuit);
+                                        cx.quit();
+                                    });
+                                    break;
+                                }
+                                TrayEvent::ExternalQuit => {
+                                    cx.update(|cx| {
+                                        st.borrow_mut()
+                                            .updater
+                                            .set_quit_trigger(QuitTrigger::ExternalQuit);
+                                        cx.quit();
+                                    });
                                     break;
                                 }
                             }
@@ -1288,6 +1383,7 @@ pub fn run_shell(debug_desktop: bool) {
                                 if is_accent_theme {
                                     notify_all_cards(&st, cx);
                                     notify_settings(&st, cx);
+                                    notify_quick_note(&st, cx);
                                 }
                             });
                         }
@@ -1636,6 +1732,21 @@ pub fn run_shell(debug_desktop: bool) {
                                     }
                                 }
                                 notify_card(&st, CardId::Games, cx);
+                            });
+                        }
+                        ShellEvent::Updater(updater_ev) => {
+                            let st = Rc::clone(&state_ev);
+                            cx.update(|cx| {
+                                {
+                                    let mut s = st.borrow_mut();
+                                    let channel = s.cfg.update_channel;
+                                    if s.updater.apply_event(*updater_ev, channel)
+                                        && let Some(item) = s.updater.cache_save_entry()
+                                    {
+                                        s.tile_saver.enqueue_and_spawn(vec![item], cx);
+                                    }
+                                }
+                                notify_settings(&st, cx);
                             });
                         }
                         ShellEvent::DnsFeedback(msg) => {

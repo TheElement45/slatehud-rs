@@ -1,6 +1,6 @@
 //! Shared UI-thread runtime state and background worker orchestration for all 9 cards.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,24 +11,26 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
-use gpui::{AnyWindowHandle, App, AsyncApp, Entity};
+use gpui::{AnyWindowHandle, App, AsyncApp, Entity, EntityId, WindowHandle};
 use slate_core::{
     APP_CATALOG_VERSION, APP_MAX_FAVORITES, AppCatalog, AppCategory, AppEntry, AppPrefEntry,
     AudioEndpointState, BatterySnapshot, CardId, CardVisibility, CardVisibilityMask, Config,
     CpuSnapshot, DiskIoSnapshot, FullscreenState, GAME_CATALOG_VERSION, GAME_MAX_RECENT,
     GameCatalog, GameCategory, GameFavoriteEntry, GamePrefEntry, GameRecord, GpuSnapshot,
-    HistoryRing, HotkeyAction, HotkeyRegState, HotkeySpec, LayoutInput, LayoutPlacement,
-    LayoutPlan, MEDIA_COMPACT_IDLE_H, ManualAppEntry, ManualGameEntry, MediaCommand,
-    MediaSnapshot, MonitorInfo, NetworkSnapshot, NotesStore, PagefileSnapshot, PixelRect,
-    PlatformEntry, PlaybackState, RamSnapshot, ThemeId, UsageResetKind, UsageScope, UsageSnapshot,
-    VisualizerMode, VisualizerStyle, apply_custom_app_order, apply_custom_game_order,
-    categorize_game_by_title, clamp_favorite_limit, classify_monitor_roles, default_hotkey_states,
-    enforce_app_favorite_cap, format_apps_preferences, format_game_favorites,
-    format_game_override_rule, format_game_preferences, is_target_monitor_fullscreen_covered,
-    load_manual_apps, load_manual_games, monitor_dpi_scale, ordered_app_favorites, parse_hotkey,
-    parse_order_file, push_recent_game, remove_manual_app as remove_manual_entry,
+    HOTKEY_ACTION_COUNT, HistoryRing, HotkeyAction, HotkeyRegState, HotkeySpec, LayoutInput,
+    LayoutPlacement, LayoutPlan, MEDIA_COMPACT_IDLE_H, ManualAppEntry, ManualGameEntry,
+    MediaCommand, MediaSnapshot, MonitorInfo, NetworkSnapshot, NotesStore, PagefileSnapshot,
+    PixelRect, PlatformEntry, PlaybackState, RamSnapshot, ThemeId, UsageResetKind, UsageScope,
+    UsageSnapshot, VisualizerMode, VisualizerStyle, apply_custom_app_order,
+    apply_custom_game_order, categorize_game_by_title, clamp_favorite_limit,
+    classify_monitor_roles, default_hotkey_states, enforce_app_favorite_cap,
+    format_apps_preferences, format_game_favorites, format_game_override_rule,
+    format_game_preferences, is_target_monitor_fullscreen_covered, load_manual_apps,
+    load_manual_games, monitor_dpi_scale, ordered_app_favorites, parse_hotkey, parse_order_file,
+    push_recent_game, remove_manual_app as remove_manual_entry,
     remove_manual_game as remove_manual_game_entry, reorder_app_favorites, reorder_game_favorites,
-    reorder_order_list, resolve_monitor_layout, save_manual_apps, save_manual_games,
+    reorder_games_within_visible_subset, reorder_order_list, resolve_monitor_layout,
+    save_manual_apps, save_manual_games,
     select_target_monitor, serialize_app_catalog_json, serialize_game_catalog_json,
     serialize_order_file, should_relocate_for_fullscreen, upsert_manual_app, upsert_manual_game,
     write_bytes_atomic,
@@ -36,18 +38,20 @@ use slate_core::{
 use slate_win32::{
     AppScanOptions, AppScanReport, AudioController, DesktopWidgetPin, DisplayProbe,
     GameScanOptions, GameScanReport, MediaEngine, PingWorker, SystemTray, VisualizerEngine,
-    VisualizerSnapshot, apply_desktop_tidy, apply_dns_command, default_desktop_dir,
-    install_start_menu_shortcut, is_start_menu_shortcut_installed, launch_app_or_uri,
-    pick_app_target, pick_config_export_json, pick_config_import_json, pick_game_target_exe,
-    pick_manual_game_target, read_legacy_scan_settings, remove_start_menu_shortcut,
-    repin_all_widgets, scan_apps, scan_games,
+    VisualizerSnapshot, WindowIconGuard, apply_desktop_tidy, apply_dns_command,
+    default_desktop_dir, install_start_menu_shortcut, is_start_menu_shortcut_installed,
+    launch_app_or_uri, pick_app_target, pick_config_export_json, pick_config_import_json,
+    pick_game_target_exe, pick_manual_game_target, read_legacy_scan_settings,
+    remove_start_menu_shortcut, repin_all_widgets, scan_apps, scan_games,
 };
 
 use crate::menu::{ContextMenuController, MenuItem, suite_menu_prefix};
+use crate::quick_note::{QuickNoteView, notify_quick_note};
 use crate::settings::{
     SettingsController, notify_settings, open_settings_window, refresh_all_settings_inputs,
 };
 use crate::theme::ThemeColors;
+use crate::updater::UpdaterState;
 use crate::widgets::{
     AppsCardView, BatteryCardView, DisksCardView, GamesCardView, NetworkCardView, NotesCardView,
     NowPlayingCardView, SystemCardView, VisualizerCardView,
@@ -256,6 +260,48 @@ pub(crate) fn apply_app_tile_reorder(
     }
 }
 
+fn seed_game_global_order(catalog: &GameCatalog, custom_order: &[String]) -> Vec<String> {
+    let mut base = Vec::with_capacity(custom_order.len() + catalog.games.len());
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for raw in custom_order {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+            base.push(trimmed.to_string());
+        }
+    }
+    for game in &catalog.games {
+        if !game.hidden && game.category != GameCategory::Hide {
+            let trimmed = game.id.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                base.push(trimmed.to_string());
+            }
+        }
+    }
+    base
+}
+
+pub(crate) fn apply_game_tile_reorder_to_index(
+    catalog: &mut GameCatalog,
+    custom_order: &mut Vec<String>,
+    visible_ids: &[String],
+    from_id: &str,
+    target_visible_index: usize,
+) -> bool {
+    let base_order = seed_game_global_order(catalog, custom_order);
+    let next = reorder_games_within_visible_subset(
+        &base_order,
+        visible_ids,
+        from_id,
+        target_visible_index,
+    );
+    if next == base_order || next == *custom_order {
+        return false;
+    }
+    *custom_order = next;
+    apply_custom_game_order(&mut catalog.games, custom_order);
+    true
+}
+
 pub(crate) fn apply_game_tile_reorder(
     catalog: &mut GameCatalog,
     custom_order: &mut Vec<String>,
@@ -267,13 +313,13 @@ pub(crate) fn apply_game_tile_reorder(
     if is_pinned {
         reorder_game_favorites(&mut catalog.favorites, from_id, to_id)
     } else {
-        let next = reorder_order_list(visible_ids, custom_order, from_id, to_id, true);
-        if next == *custom_order {
+        let Some(target_idx) = visible_ids
+            .iter()
+            .position(|id| id.trim().eq_ignore_ascii_case(to_id.trim()))
+        else {
             return false;
-        }
-        *custom_order = next;
-        apply_custom_game_order(&mut catalog.games, custom_order);
-        true
+        };
+        apply_game_tile_reorder_to_index(catalog, custom_order, visible_ids, from_id, target_idx)
     }
 }
 
@@ -506,7 +552,7 @@ pub(crate) fn effective_visibility_mask(cfg: &Config, hud_hidden: bool) -> CardV
     }
 }
 
-/// Parses all 4 configured global hotkey bindings into the payload expected by `SystemTray::set_hotkeys`.
+/// Parses all configured global hotkey bindings into the payload expected by `SystemTray::set_hotkeys`.
 pub fn build_hotkey_bindings(
     cfg: &Config,
 ) -> Vec<(HotkeyAction, Result<Option<HotkeySpec>, String>)> {
@@ -750,7 +796,7 @@ pub struct AppState {
     pub headless_hidden: bool,
     pub hud_hidden: bool,
     pub hud_hidden_atomic: Arc<AtomicBool>,
-    pub hotkey_states: [(HotkeyAction, HotkeyRegState); 4],
+    pub hotkey_states: [(HotkeyAction, HotkeyRegState); HOTKEY_ACTION_COUNT],
     pub applied_layout: Option<AppliedLayoutSnapshot>,
     pub vis_caps_active: bool,
 
@@ -810,6 +856,12 @@ pub struct AppState {
     pub windows: BTreeMap<CardId, AnyWindowHandle>,
     pub menu: ContextMenuController,
     pub settings: SettingsController,
+    pub quick_note_window: Option<WindowHandle<QuickNoteView>>,
+    pub quick_note_entity_id: Option<EntityId>,
+    pub quick_note_hwnd: Option<isize>,
+    pub quick_note_last_is_dark: bool,
+    pub quick_note_icon_guard: Option<WindowIconGuard>,
+    pub quick_note_opening: Rc<Cell<bool>>,
     pub worker_tx: Sender<WorkerCommand>,
     pub dns_feedback_tx: Sender<String>,
     pub shortcut_tx: Sender<ShortcutTaskResult>,
@@ -824,6 +876,7 @@ pub struct AppState {
     pub media_engine: Rc<MediaEngine>,
     pub audio_ctrl: Option<Arc<AudioController>>,
     pub ping_worker: Arc<PingWorker>,
+    pub updater: UpdaterState,
 
     pub system_view: Option<Entity<SystemCardView>>,
     pub disks_view: Option<Entity<DisksCardView>>,
@@ -1006,7 +1059,7 @@ impl AppState {
             .update_config(self.cfg.net_ping_enabled, host, interval_ms);
     }
 
-    /// Pushes all 4 configured global hotkeys to the tray HWND thread for `RegisterHotKey` sync.
+    /// Pushes all configured global hotkeys to the tray HWND thread for `RegisterHotKey` sync.
     pub fn sync_hotkeys(&self) {
         self.tray.set_hotkeys(build_hotkey_bindings(&self.cfg));
     }
@@ -2382,6 +2435,48 @@ pub fn reorder_game_tile(
     }
 }
 
+/// Reorders a Game Hub grid tile directly to `target_visible_index` inside the active
+/// category/search `visible_ids` (used for cross-page drops onto `<` / `>` pagination controls),
+/// persists off-thread via `AsyncFileSaver`, and notifies `CardId::Games`.
+pub fn reorder_game_tile_to_index(
+    state: &Rc<RefCell<AppState>>,
+    cx: &mut App,
+    visible_ids: &[String],
+    from_id: &str,
+    target_visible_index: usize,
+) {
+    let changed = {
+        let mut st = state.borrow_mut();
+        let AppState {
+            games_catalog,
+            games_custom_order,
+            ..
+        } = &mut *st;
+        let ok = apply_game_tile_reorder_to_index(
+            games_catalog,
+            games_custom_order,
+            visible_ids,
+            from_id,
+            target_visible_index,
+        );
+        if ok {
+            let mut batch = Vec::with_capacity(2);
+            batch.push((
+                st.games_order_path(),
+                Some(serialize_order_file(&st.games_custom_order).into_bytes()),
+            ));
+            if let Some(cat_bytes) = st.build_games_catalog_bytes() {
+                batch.push((st.games_catalog_path(), Some(cat_bytes)));
+            }
+            st.tile_saver.enqueue_and_spawn(batch, cx);
+        }
+        ok
+    };
+    if changed {
+        notify_card(state, CardId::Games, cx);
+    }
+}
+
 /// Clears custom Apps Hub tile ordering, removes `Data\apps-order.txt` off-thread,
 /// restores default ordering, and notifies `CardId::Apps`.
 pub fn reset_apps_custom_order(state: &Rc<RefCell<AppState>>, cx: &mut App) {
@@ -2571,7 +2666,8 @@ pub fn config_change_targets(before: &Config, after: &Config) -> ConfigChangeTar
     let hotkeys_changed = before.hotkey_toggle_hud != after.hotkey_toggle_hud
         || before.hotkey_toggle_privacy != after.hotkey_toggle_privacy
         || before.hotkey_reload_layout != after.hotkey_reload_layout
-        || before.hotkey_open_settings != after.hotkey_open_settings;
+        || before.hotkey_open_settings != after.hotkey_open_settings
+        || before.hotkey_quick_note != after.hotkey_quick_note;
 
     let layout_changed = before.ui_scale != after.ui_scale
         || before.layout_placement != after.layout_placement
@@ -2917,6 +3013,15 @@ fn mutate_config_impl(
                 st.slow_poll_on_battery_atomic
                     .store(st.cfg.slow_poll_on_battery, Ordering::Release);
             }
+            let next_channel = st.cfg.update_channel;
+            if before.update_channel != next_channel
+                && st
+                    .updater
+                    .on_channel_changed(before.update_channel, next_channel)
+                && let Some(item) = st.updater.cache_save_entry()
+            {
+                st.tile_saver.enqueue_and_spawn(vec![item], cx);
+            }
             st.sync_visibility_mask(prev_mask);
             st.sync_ping_worker(Some(before.effective_ping_host()));
 
@@ -3012,6 +3117,7 @@ fn mutate_config_impl(
         }
     }
     notify_settings(state, cx);
+    notify_quick_note(state, cx);
 }
 
 pub fn apply_desktop_tidy_async(enabled: bool) {
@@ -3044,6 +3150,15 @@ fn apply_config_replacement_internal(
             .store(st.cfg.telemetry_poll_ms, Ordering::Release);
         st.slow_poll_on_battery_atomic
             .store(st.cfg.slow_poll_on_battery, Ordering::Release);
+        let next_channel = st.cfg.update_channel;
+        if before.update_channel != next_channel
+            && st
+                .updater
+                .on_channel_changed(before.update_channel, next_channel)
+            && let Some(item) = st.updater.cache_save_entry()
+        {
+            st.tile_saver.enqueue_and_spawn(vec![item], cx);
+        }
         st.sync_visibility_mask(prev_mask);
         st.sync_ping_worker(Some(before.effective_ping_host()));
         st.notes_store.set_reset_hour(reset_hour);
@@ -3100,6 +3215,7 @@ fn apply_config_replacement_internal(
     }
     refresh_all_settings_inputs(state, cx);
     notify_settings(state, cx);
+    notify_quick_note(state, cx);
 }
 
 /// Replaces live `AppState` config with a normalized `Config` (used by Factory Reset
@@ -3867,9 +3983,9 @@ mod tests {
         assert_eq!(cfg.hotkey_toggle_privacy, "Ctrl+Shift+H");
         assert_eq!(cfg.hotkey_open_settings, "Ctrl+Alt+S");
 
-        // `build_hotkey_bindings` preserves all 4 slots in `HotkeyAction::ALL` order.
+        // `build_hotkey_bindings` preserves all 5 slots in `HotkeyAction::ALL` order.
         let built = build_hotkey_bindings(&cfg);
-        assert_eq!(built.len(), 4);
+        assert_eq!(built.len(), HOTKEY_ACTION_COUNT);
         assert_eq!(built[0].0, HotkeyAction::ToggleHud);
         assert_eq!(built[0].1, Ok(None));
         assert_eq!(built[1].0, HotkeyAction::TogglePrivacy);
@@ -3878,6 +3994,28 @@ mod tests {
         assert_eq!(built[2].1, Ok(None));
         assert_eq!(built[3].0, HotkeyAction::OpenSettings);
         assert!(built[3].1.as_ref().unwrap().is_some());
+        assert_eq!(built[4].0, HotkeyAction::QuickNote);
+        assert_eq!(built[4].1, Ok(None));
+
+        // Legacy v1.5.1 TOML without `hotkey_quick_note` loads with empty QuickNote binding.
+        let legacy_cfg = Config::from_toml_str(
+            r#"
+theme = "Default"
+hotkey_toggle_hud = "Ctrl+Shift+H"
+"#,
+        )
+        .unwrap();
+        assert!(legacy_cfg.hotkey_quick_note.is_empty());
+        assert_eq!(legacy_cfg.hotkey_binding(HotkeyAction::QuickNote), "");
+
+        // Reassigning QuickNote clears any duplicate chord and updates `build_hotkey_bindings`.
+        let mut qn_cfg = legacy_cfg;
+        qn_cfg.assign_hotkey_dedup(HotkeyAction::QuickNote, "shift+ctrl+h".to_string());
+        assert!(qn_cfg.hotkey_toggle_hud.is_empty());
+        assert_eq!(qn_cfg.hotkey_quick_note, "Ctrl+Shift+H");
+        let built_qn = build_hotkey_bindings(&qn_cfg);
+        assert_eq!(built_qn[0].1, Ok(None));
+        assert!(built_qn[4].1.as_ref().unwrap().is_some());
     }
 
     fn test_app_entry(name: &str, cat: AppCategory, favorite: bool, rank: u32, idx: usize) -> AppEntry {
@@ -4119,6 +4257,27 @@ mod tests {
         assert_eq!(
             reset_ids,
             vec!["steam:10", "steam:20", "steam:30", "steam:40", "steam:50"]
+        );
+
+        // 5. Filtered category drag when custom_order is empty preserves unrelated categories in All.
+        let action_ids: Vec<String> = catalog
+            .games
+            .iter()
+            .filter(|g| g.category == GameCategory::Action)
+            .map(|g| g.id.clone())
+            .collect();
+        assert_eq!(action_ids, vec!["steam:30", "steam:40"]);
+        assert!(apply_game_tile_reorder_to_index(
+            &mut catalog,
+            &mut custom_order,
+            &action_ids,
+            "steam:40",
+            0,
+        ));
+        let all_after_cat_drag: Vec<&str> = catalog.games.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(
+            all_after_cat_drag,
+            vec!["steam:10", "steam:20", "steam:40", "steam:30", "steam:50"]
         );
     }
 

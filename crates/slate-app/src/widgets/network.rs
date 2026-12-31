@@ -21,9 +21,9 @@ use crate::state::{
 };
 use crate::text_input::{InlineTextInput, TextInputOptions};
 use crate::theme::{
-    SmoothBarState, TextTooltip, card_container, dual_sparkline, format_rate_bps,
-    format_usage_bytes, pill_badge, progress_bar, quantize_rate_bps, quantize_usage_bytes,
-    tabular_features,
+    DualSparklineSpec, SmoothBarState, TextTooltip, card_container, dual_sparkline,
+    format_rate_bps, format_usage_bytes, pill_badge, progress_bar, quantize_rate_bps,
+    quantize_usage_bytes, tabular_features,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1235,16 +1235,16 @@ impl Render for NetworkCardView {
                                         .text_color(colors.secondary)
                                         .child("Recent traffic (down / up)"),
                                 )
-                                .child(dual_sparkline(
-                                    down_hist,
-                                    Some(up_hist),
-                                    None,
-                                    colors.accent,
-                                    colors.history2,
-                                    colors.divider,
-                                    18.0,
+                                .child(dual_sparkline(DualSparklineSpec {
+                                    series_a: down_hist,
+                                    series_b: Some(up_hist),
+                                    fixed_max: None,
+                                    color_a: colors.accent,
+                                    color_b: colors.history2,
+                                    divider_color: colors.divider,
+                                    height_px: 18.0,
                                     scale,
-                                )),
+                                })),
                         )
                     }),
             )

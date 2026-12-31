@@ -1,20 +1,58 @@
-//! Minimal RAII WinHTTP client (no proxy, explicit redirect control, timeouts, strict byte cap).
+//! Minimal RAII WinHTTP client (explicit redirect control, timeouts, strict byte caps).
 //! Supports HTTP loopback (`127.0.0.1`, `localhost`, `[::1]`), HTTPS WAN IP lookup,
-//! and iTunes artwork downloads with bounded redirects and no HTTPS->HTTP downgrade.
+//! iTunes artwork downloads, and streaming HTTPS auto-updater requests with SHA-256 hashing.
 
 use std::ffi::c_void;
+use std::fmt;
+use std::fs;
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
+use sha2::{Digest as _, Sha256};
 use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+    WinHttpSetTimeouts,
 };
 use windows::core::{HSTRING, PCWSTR, w};
+
+const UPDATER_USER_AGENT: &str = concat!("SlateHUD/", env!("CARGO_PKG_VERSION"));
+const UPDATER_MAX_REDIRECTS: usize = 5;
+const STREAM_CHUNK_BYTES: usize = 65_536;
+const PROGRESS_BYTE_STEP: u64 = 131_072;
+
+/// Structured error surfaced when GitHub API / CDN responds with HTTP `403` or `429`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimitError {
+    pub status_code: u32,
+}
+
+impl fmt::Display for RateLimitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.status_code == 403 {
+            write!(
+                f,
+                "GitHub API rate limit exceeded (HTTP 403); please try again later"
+            )
+        } else {
+            write!(
+                f,
+                "rate limited by update server (HTTP {}); please try again later",
+                self.status_code
+            )
+        }
+    }
+}
+
+impl std::error::Error for RateLimitError {}
 
 struct OwnedHInternet(*mut c_void);
 
@@ -338,4 +376,426 @@ pub(crate) fn http_get_bytes_with_redirects(
     }
 
     bail!("exceeded max redirects ({max_redirects})")
+}
+
+/// Opens a WinHTTP session for updater calls using `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`
+/// with automatic fallback to `WINHTTP_ACCESS_TYPE_NO_PROXY` and `SlateHUD/<version>` UA.
+fn open_updater_session() -> Result<OwnedHInternet> {
+    let ua = HSTRING::from(UPDATER_USER_AGENT);
+    // SAFETY: handle is immediately wrapped in RAII `OwnedHInternet`.
+    let auto = OwnedHInternet(unsafe {
+        WinHttpOpen(
+            &ua,
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    });
+    if !auto.0.is_null() {
+        return Ok(auto);
+    }
+    // SAFETY: handle is immediately wrapped in RAII `OwnedHInternet`.
+    let direct = OwnedHInternet(unsafe {
+        WinHttpOpen(
+            &ua,
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    });
+    if direct.0.is_null() {
+        bail!("WinHttpOpen failed: {}", std::io::Error::last_os_error());
+    }
+    Ok(direct)
+}
+
+fn query_content_length(request: *mut c_void) -> Option<u64> {
+    let mut len_bytes = 0u32;
+    // SAFETY: size-probe query for `WINHTTP_QUERY_CONTENT_LENGTH`.
+    let probe = unsafe {
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_CONTENT_LENGTH,
+            PCWSTR::null(),
+            None,
+            &mut len_bytes,
+            std::ptr::null_mut(),
+        )
+    };
+    if probe.is_ok() || len_bytes == 0 || len_bytes > 128 {
+        return None;
+    }
+    let last_err = std::io::Error::last_os_error();
+    if last_err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER.0 as i32) {
+        return None;
+    }
+    let mut buf = vec![0u16; (len_bytes as usize).div_ceil(2)];
+    // SAFETY: `buf` is sized to `len_bytes` bytes per size probe above.
+    unsafe {
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_CONTENT_LENGTH,
+            PCWSTR::null(),
+            Some(buf.as_mut_ptr().cast()),
+            &mut len_bytes,
+            std::ptr::null_mut(),
+        )
+        .ok()?;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end]).trim().parse::<u64>().ok()
+}
+
+/// Active HTTPS response holding request & connection handles in child-first drop order.
+struct OpenHttpsResponse {
+    request: OwnedHInternet,
+    _connect: OwnedHInternet,
+    content_length: Option<u64>,
+}
+
+fn open_updater_https_request(
+    session: &OwnedHInternet,
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    timeout_ms: i32,
+    cancel: &AtomicBool,
+) -> Result<OpenHttpsResponse> {
+    let mut current_url = url.trim().to_string();
+    let initial = parse_url(&current_url)?;
+    if !initial.secure {
+        bail!("updater refuses non-HTTPS URL");
+    }
+    let initial_host = initial.host;
+    let op_timeout = timeout_ms.max(1_000);
+
+    for hop in 0..=UPDATER_MAX_REDIRECTS {
+        if cancel.load(Ordering::Acquire) {
+            bail!("request cancelled");
+        }
+        let parsed = parse_url(&current_url)?;
+        if !parsed.secure {
+            bail!("refusing HTTPS->HTTP redirect downgrade");
+        }
+
+        // SAFETY: `session.0` is a valid open WinHTTP session handle.
+        unsafe {
+            WinHttpSetTimeouts(session.0, op_timeout, op_timeout, op_timeout, op_timeout)
+                .context("WinHttpSetTimeouts")?;
+        }
+
+        let host_w = HSTRING::from(parsed.host.clone());
+        let path_w = HSTRING::from(parsed.path_and_query.clone());
+        // SAFETY: handle immediately owned by `OwnedHInternet`.
+        let connect =
+            OwnedHInternet(unsafe { WinHttpConnect(session.0, &host_w, parsed.port, 0) });
+        if connect.0.is_null() {
+            bail!("WinHttpConnect failed: {}", std::io::Error::last_os_error());
+        }
+
+        // SAFETY: handle immediately owned by `OwnedHInternet` (dropped before `connect`).
+        let request = OwnedHInternet(unsafe {
+            WinHttpOpenRequest(
+                connect.0,
+                w!("GET"),
+                &path_w,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        });
+        if request.0.is_null() {
+            bail!(
+                "WinHttpOpenRequest failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        // SAFETY: `request.0` is valid for the duration of option/header/send/receive calls.
+        unsafe {
+            WinHttpSetOption(
+                Some(request.0),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(&redirect_policy.to_ne_bytes()),
+            )
+            .context("disable WinHTTP redirects")?;
+        }
+
+        if !extra_headers.is_empty() && parsed.host.eq_ignore_ascii_case(&initial_host) {
+            let mut hdr_block = String::new();
+            for (name, value) in extra_headers {
+                hdr_block.push_str(name);
+                hdr_block.push_str(": ");
+                hdr_block.push_str(value);
+                hdr_block.push_str("\r\n");
+            }
+            let hdr_u16: Vec<u16> = hdr_block.encode_utf16().collect();
+            // SAFETY: `hdr_u16` slice length is passed to `WinHttpAddRequestHeaders`.
+            unsafe {
+                WinHttpAddRequestHeaders(request.0, &hdr_u16, WINHTTP_ADDREQ_FLAG_ADD)
+                    .context("WinHttpAddRequestHeaders")?;
+            }
+        }
+
+        if cancel.load(Ordering::Acquire) {
+            bail!("request cancelled");
+        }
+
+        // SAFETY: `request.0` is valid; synchronous WinHTTP GET with no body.
+        unsafe {
+            WinHttpSendRequest(request.0, None, None, 0, 0, 0).context("WinHttpSendRequest")?;
+            WinHttpReceiveResponse(request.0, std::ptr::null_mut())
+                .context("WinHttpReceiveResponse")?;
+        }
+
+        let mut status_code = 0u32;
+        let mut status_size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: `status_code` is a valid stack `u32`.
+        unsafe {
+            WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some((&raw mut status_code).cast()),
+                &mut status_size,
+                std::ptr::null_mut(),
+            )
+            .context("WinHttpQueryHeaders status")?;
+        }
+
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            if hop >= UPDATER_MAX_REDIRECTS {
+                bail!("exceeded max redirects ({UPDATER_MAX_REDIRECTS})");
+            }
+            let loc = query_location_header(request.0)?;
+            let next_url = resolve_redirect(&parsed, &loc)?;
+            let next_parsed = parse_url(&next_url)?;
+            if !next_parsed.secure {
+                bail!("refusing HTTPS->HTTP redirect downgrade");
+            }
+            current_url = next_url;
+            continue;
+        }
+
+        if matches!(status_code, 403 | 429) {
+            return Err(anyhow::Error::new(RateLimitError { status_code }));
+        }
+
+        if !(200..300).contains(&status_code) {
+            bail!("HTTP status {status_code}");
+        }
+
+        let content_length = query_content_length(request.0);
+        return Ok(OpenHttpsResponse {
+            request,
+            _connect: connect,
+            content_length,
+        });
+    }
+
+    bail!("exceeded max redirects ({UPDATER_MAX_REDIRECTS})")
+}
+
+/// Performs a strict HTTPS-only GET request (auto-proxy with direct fallback, up to 5 redirects,
+/// no HTTPS->HTTP downgrade, cancellation, and byte cap) returning UTF-8 text.
+/// Surfaces HTTP `403`/`429` as [`RateLimitError`].
+pub(crate) fn http_get_text_with_headers(
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    timeout_ms: i32,
+    max_bytes: usize,
+    cancel: &AtomicBool,
+) -> Result<String> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1_000) as u64);
+    let session = open_updater_session()?;
+    let resp = open_updater_https_request(&session, url, extra_headers, timeout_ms, cancel)?;
+
+    if resp.content_length.is_some_and(|n| n > max_bytes as u64) {
+        bail!("HTTP response exceeded {max_bytes} byte cap");
+    }
+
+    let mut body = Vec::new();
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            bail!("request cancelled");
+        }
+        if Instant::now() >= deadline {
+            bail!("HTTP body read timed out");
+        }
+        let mut avail = 0u32;
+        // SAFETY: `resp.request.0` is an active received WinHTTP request handle.
+        unsafe {
+            WinHttpQueryDataAvailable(resp.request.0, &mut avail)
+                .context("WinHttpQueryDataAvailable")?;
+        }
+        if avail == 0 {
+            break;
+        }
+        let chunk_len = (avail as usize).min(STREAM_CHUNK_BYTES);
+        if body.len().saturating_add(chunk_len) > max_bytes {
+            bail!("HTTP response exceeded {max_bytes} byte cap");
+        }
+        let start = body.len();
+        body.resize(start + chunk_len, 0);
+        let mut read = 0u32;
+        // SAFETY: `body[start..]` has `chunk_len` writable bytes.
+        unsafe {
+            WinHttpReadData(
+                resp.request.0,
+                body[start..].as_mut_ptr().cast(),
+                chunk_len as u32,
+                &mut read,
+            )
+            .context("WinHttpReadData")?;
+        }
+        body.truncate(start + read as usize);
+        if read == 0 {
+            break;
+        }
+    }
+
+    String::from_utf8(body).context("decoding UTF-8 HTTP response")
+}
+
+struct PartFileCleanup<'a> {
+    path: &'a Path,
+    keep: bool,
+}
+
+impl Drop for PartFileCleanup<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
+/// Streams an HTTPS response directly to `dest_part_path` in 64 KiB chunks while incrementally
+/// computing its SHA-256 digest (`sha2::Sha256`, zero large RAM buffer).
+///
+/// - Enforces strict HTTPS-only (no HTTPS->HTTP redirect downgrade, up to 5 redirects).
+/// - Checks `cancel` before request open and on every 64 KiB chunk.
+/// - Throttles `on_progress(downloaded, total)` to ~1% or 128 KiB steps plus completion.
+/// - Calls `sync_all()` on completion and always removes `dest_part_path` on error or cancel.
+/// - Returns lowercase 64-character hex SHA-256 on success.
+pub(crate) fn http_download_file_sha256<F>(
+    url: &str,
+    dest_part_path: &Path,
+    timeout_ms: i32,
+    max_bytes: u64,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    if cancel.load(Ordering::Acquire) {
+        bail!("download cancelled");
+    }
+
+    // Declared BEFORE `file` so `file` closes first and `cleanup` removes `.part` cleanly on error.
+    let mut cleanup = PartFileCleanup {
+        path: dest_part_path,
+        keep: false,
+    };
+
+    let session = open_updater_session()?;
+    let resp = open_updater_https_request(&session, url, &[], timeout_ms, cancel)?;
+
+    if let Some(total) = resp.content_length
+        && total > max_bytes
+    {
+        bail!("download size ({total} bytes) exceeds {max_bytes} byte cap");
+    }
+
+    if let Some(parent) = dest_part_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating updates directory {}", parent.display()))?;
+    }
+
+    let mut file = fs::File::create(dest_part_path)
+        .with_context(|| format!("creating partial update file {}", dest_part_path.display()))?;
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut last_reported_bytes: u64 = 0;
+    let mut last_reported_pct: u64 = 0;
+
+    on_progress(0, resp.content_length);
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            bail!("download cancelled");
+        }
+        let mut avail = 0u32;
+        // SAFETY: `resp.request.0` is an active received WinHTTP request handle.
+        unsafe {
+            WinHttpQueryDataAvailable(resp.request.0, &mut avail)
+                .context("WinHttpQueryDataAvailable")?;
+        }
+        if avail == 0 {
+            break;
+        }
+        let to_read = (avail as usize).min(buf.len());
+        if downloaded.saturating_add(to_read as u64) > max_bytes {
+            bail!("download exceeded {max_bytes} byte cap");
+        }
+        let mut read = 0u32;
+        // SAFETY: `buf` has `to_read` writable bytes.
+        unsafe {
+            WinHttpReadData(
+                resp.request.0,
+                buf.as_mut_ptr().cast(),
+                to_read as u32,
+                &mut read,
+            )
+            .context("WinHttpReadData")?;
+        }
+        if read == 0 {
+            break;
+        }
+        let chunk = &buf[..read as usize];
+        file.write_all(chunk)
+            .with_context(|| format!("writing {}", dest_part_path.display()))?;
+        hasher.update(chunk);
+        downloaded = downloaded.saturating_add(read as u64);
+
+        let pct_advanced = resp
+            .content_length
+            .filter(|&t| t > 0)
+            .is_some_and(|t| (downloaded.saturating_mul(100) / t) > last_reported_pct);
+        let bytes_advanced = downloaded.saturating_sub(last_reported_bytes) >= PROGRESS_BYTE_STEP;
+        if pct_advanced || bytes_advanced {
+            last_reported_bytes = downloaded;
+            if let Some(t) = resp.content_length.filter(|&t| t > 0) {
+                last_reported_pct = downloaded.saturating_mul(100) / t;
+            }
+            on_progress(downloaded, resp.content_length);
+        }
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        bail!("download cancelled");
+    }
+    if let Some(expected_len) = resp.content_length
+        && downloaded != expected_len
+    {
+        bail!("incomplete download: received {downloaded} of {expected_len} bytes");
+    }
+
+    file.sync_all()
+        .with_context(|| format!("syncing {}", dest_part_path.display()))?;
+    drop(file);
+
+    if downloaded != last_reported_bytes {
+        on_progress(downloaded, resp.content_length);
+    }
+
+    cleanup.keep = true;
+    Ok(hex::encode(hasher.finalize()))
 }

@@ -688,17 +688,30 @@ pub fn progress_bar(
     .h(px(h))
 }
 
+/// Parameters for [`dual_sparkline`].
+pub struct DualSparklineSpec {
+    pub series_a: Vec<f32>,
+    pub series_b: Option<Vec<f32>>,
+    pub fixed_max: Option<f32>,
+    pub color_a: Hsla,
+    pub color_b: Hsla,
+    pub divider_color: Hsla,
+    pub height_px: f32,
+    pub scale: f32,
+}
+
 /// Lightweight dual-series sparkline canvas (zero allocations when empty).
-pub fn dual_sparkline(
-    series_a: Vec<f32>,
-    series_b: Option<Vec<f32>>,
-    fixed_max: Option<f32>,
-    color_a: Hsla,
-    color_b: Hsla,
-    divider_color: Hsla,
-    height_px: f32,
-    scale: f32,
-) -> impl IntoElement {
+pub fn dual_sparkline(spec: DualSparklineSpec) -> impl IntoElement {
+    let DualSparklineSpec {
+        series_a,
+        series_b,
+        fixed_max,
+        color_a,
+        color_b,
+        divider_color,
+        height_px,
+        scale,
+    } = spec;
     canvas(
         move |bounds, _, _| bounds,
         move |bounds, _, window, _| {

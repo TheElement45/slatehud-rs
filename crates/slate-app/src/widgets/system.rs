@@ -19,8 +19,9 @@ use crate::state::{
     refresh_cards_after_uncover, sync_all_viewports,
 };
 use crate::theme::{
-    CRIT_MEM_PCT, CRIT_USAGE_PCT, FONT_ICON, SmoothBarState, TextTooltip, ThemeColors,
-    WARN_MEM_PCT, WARN_USAGE_PCT, card_container, dual_sparkline, progress_bar, tabular_features,
+    CRIT_MEM_PCT, CRIT_USAGE_PCT, DualSparklineSpec, FONT_ICON, SmoothBarState, TextTooltip,
+    ThemeColors, WARN_MEM_PCT, WARN_USAGE_PCT, card_container, dual_sparkline, progress_bar,
+    tabular_features,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -837,7 +838,7 @@ impl Render for SystemCardView {
                                         .line_height(px(12.0 * scale * text_scale.clamp(0.90, 1.15)))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(colors.muted)
-                                        .mt(px(-1.0 * scale))
+                                        .mt(px(-scale))
                                         .child("Memory"),
                                 )
                             })
@@ -916,16 +917,16 @@ impl Render for SystemCardView {
                                 .text_color(colors.secondary)
                                 .child("Recent load (CPU / GPU)"),
                         )
-                        .child(dual_sparkline(
-                            cpu_hist,
-                            Some(gpu_hist),
-                            Some(100.0),
-                            colors.accent,
-                            colors.history2,
-                            colors.divider,
-                            18.0,
+                        .child(dual_sparkline(DualSparklineSpec {
+                            series_a: cpu_hist,
+                            series_b: Some(gpu_hist),
+                            fixed_max: Some(100.0),
+                            color_a: colors.accent,
+                            color_b: colors.history2,
+                            divider_color: colors.divider,
+                            height_px: 18.0,
                             scale,
-                        )),
+                        })),
                 )
             })
     }

@@ -713,6 +713,55 @@ pub const MIN_TELEMETRY_POLL_MS: u32 = 500;
 pub const MAX_TELEMETRY_POLL_MS: u32 = 5000;
 pub const MIN_BATTERY_SLOW_POLL_MS: u32 = 3000;
 pub const MAX_CONFIG_IMPORT_BYTES: u64 = 1024 * 1024; // 1 MiB
+pub const SETTINGS_DEFAULT_WIDTH: u32 = 780;
+pub const SETTINGS_DEFAULT_HEIGHT: u32 = 560;
+pub const SETTINGS_MIN_WIDTH: u32 = 640;
+pub const SETTINGS_MIN_HEIGHT: u32 = 440;
+pub const SETTINGS_MAX_WIDTH: u32 = 5120;
+pub const SETTINGS_MAX_HEIGHT: u32 = 2880;
+pub const SETTINGS_WORK_AREA_MARGIN_W: f32 = 24.0;
+pub const SETTINGS_WORK_AREA_MARGIN_H: f32 = 48.0;
+
+/// Resolves the Settings window's logical client `(width, height)` for a target monitor
+/// work area: falls back to `(SETTINGS_DEFAULT_WIDTH, SETTINGS_DEFAULT_HEIGHT)` when unset
+/// (or zero), enforces `(SETTINGS_MIN_WIDTH, SETTINGS_MIN_HEIGHT)` and sane upper caps, and
+/// clamps oversized saved dimensions to fit comfortably inside the target monitor's logical
+/// work area when valid positive dimensions are provided.
+pub fn resolve_settings_window_size(
+    saved_w: Option<u32>,
+    saved_h: Option<u32>,
+    work_area_logical_w: f32,
+    work_area_logical_h: f32,
+) -> (f32, f32) {
+    let raw_w = saved_w
+        .filter(|&w| w > 0)
+        .unwrap_or(SETTINGS_DEFAULT_WIDTH)
+        .clamp(SETTINGS_MIN_WIDTH, SETTINGS_MAX_WIDTH) as f32;
+    let raw_h = saved_h
+        .filter(|&h| h > 0)
+        .unwrap_or(SETTINGS_DEFAULT_HEIGHT)
+        .clamp(SETTINGS_MIN_HEIGHT, SETTINGS_MAX_HEIGHT) as f32;
+
+    let max_w = if work_area_logical_w.is_finite() && work_area_logical_w > 0.0 {
+        (work_area_logical_w - SETTINGS_WORK_AREA_MARGIN_W)
+            .min(SETTINGS_MAX_WIDTH as f32)
+            .max(SETTINGS_MIN_WIDTH as f32)
+    } else {
+        SETTINGS_MAX_WIDTH as f32
+    };
+    let max_h = if work_area_logical_h.is_finite() && work_area_logical_h > 0.0 {
+        (work_area_logical_h - SETTINGS_WORK_AREA_MARGIN_H)
+            .min(SETTINGS_MAX_HEIGHT as f32)
+            .max(SETTINGS_MIN_HEIGHT as f32)
+    } else {
+        SETTINGS_MAX_HEIGHT as f32
+    };
+
+    (
+        raw_w.clamp(SETTINGS_MIN_WIDTH as f32, max_w),
+        raw_h.clamp(SETTINGS_MIN_HEIGHT as f32, max_h),
+    )
+}
 
 fn default_card_corner_radius() -> u8 {
     DEFAULT_CARD_CORNER_RADIUS
@@ -862,6 +911,25 @@ impl AppsSourceMode {
     }
 }
 
+/// Release channel for automatic update checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UpdateChannel {
+    #[default]
+    #[serde(rename = "stable")]
+    Stable,
+    #[serde(rename = "prerelease")]
+    PreRelease,
+}
+
+impl UpdateChannel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::PreRelease => "Pre-release",
+        }
+    }
+}
+
 /// Root `config.toml` configuration for SlateHUD.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -906,7 +974,7 @@ pub struct Config {
     #[serde(default)]
     pub slow_poll_on_battery: bool,
 
-    // --- Global hotkeys (v1.5 Track 1; empty by default) ---
+    // --- Global hotkeys (empty by default) ---
     #[serde(default)]
     pub hotkey_toggle_hud: String,
     #[serde(default)]
@@ -915,6 +983,22 @@ pub struct Config {
     pub hotkey_reload_layout: String,
     #[serde(default)]
     pub hotkey_open_settings: String,
+    #[serde(default)]
+    pub hotkey_quick_note: String,
+
+    // --- Auto-updater (v1.6) ---
+    #[serde(default = "default_true")]
+    pub auto_update_enabled: bool,
+    #[serde(default)]
+    pub update_channel: UpdateChannel,
+
+    // --- Settings window persistence ---
+    #[serde(default)]
+    pub settings_window_width: Option<u32>,
+    #[serde(default)]
+    pub settings_window_height: Option<u32>,
+    #[serde(default)]
+    pub settings_window_maximized: bool,
 
     // --- Per-card visibility & auto-hide (v1.1) ---
     #[serde(default = "default_true")]
@@ -1041,6 +1125,12 @@ impl Default for Config {
             hotkey_toggle_privacy: String::new(),
             hotkey_reload_layout: String::new(),
             hotkey_open_settings: String::new(),
+            hotkey_quick_note: String::new(),
+            auto_update_enabled: true,
+            update_channel: UpdateChannel::Stable,
+            settings_window_width: None,
+            settings_window_height: None,
+            settings_window_maximized: false,
             show_system: true,
             show_disks: true,
             show_network: true,
@@ -1117,10 +1207,19 @@ impl Config {
         self.telemetry_poll_ms = self
             .telemetry_poll_ms
             .clamp(MIN_TELEMETRY_POLL_MS, MAX_TELEMETRY_POLL_MS);
+        self.settings_window_width = self
+            .settings_window_width
+            .filter(|&w| w > 0)
+            .map(|w| w.clamp(SETTINGS_MIN_WIDTH, SETTINGS_MAX_WIDTH));
+        self.settings_window_height = self
+            .settings_window_height
+            .filter(|&h| h > 0)
+            .map(|h| h.clamp(SETTINGS_MIN_HEIGHT, SETTINGS_MAX_HEIGHT));
         self.hotkey_toggle_hud = normalize_hotkey_string(&self.hotkey_toggle_hud);
         self.hotkey_toggle_privacy = normalize_hotkey_string(&self.hotkey_toggle_privacy);
         self.hotkey_reload_layout = normalize_hotkey_string(&self.hotkey_reload_layout);
         self.hotkey_open_settings = normalize_hotkey_string(&self.hotkey_open_settings);
+        self.hotkey_quick_note = normalize_hotkey_string(&self.hotkey_quick_note);
         self.temp_warn_c = self.temp_warn_c.clamp(50, 95);
         self.temp_crit_c = self.temp_crit_c.clamp((self.temp_warn_c + 5).max(60), 105);
         self.disk_warn_pct = self.disk_warn_pct.clamp(60, 95);
@@ -1418,6 +1517,7 @@ impl Config {
             HotkeyAction::TogglePrivacy => &self.hotkey_toggle_privacy,
             HotkeyAction::ReloadLayout => &self.hotkey_reload_layout,
             HotkeyAction::OpenSettings => &self.hotkey_open_settings,
+            HotkeyAction::QuickNote => &self.hotkey_quick_note,
         }
     }
 
@@ -1428,6 +1528,7 @@ impl Config {
             HotkeyAction::TogglePrivacy => self.hotkey_toggle_privacy = value,
             HotkeyAction::ReloadLayout => self.hotkey_reload_layout = value,
             HotkeyAction::OpenSettings => self.hotkey_open_settings = value,
+            HotkeyAction::QuickNote => self.hotkey_quick_note = value,
         }
     }
 
@@ -1447,7 +1548,7 @@ impl Config {
         self.set_hotkey_binding(action, normalized);
     }
 
-    /// Restores only App & Startup performance/power and hotkey fields to `Config::default()`.
+    /// Restores only App & Startup performance/power, hotkey, and updater fields to `Config::default()`.
     pub fn reset_app(&mut self) {
         let d = Self::default();
         self.telemetry_poll_ms = d.telemetry_poll_ms;
@@ -1456,6 +1557,12 @@ impl Config {
         self.hotkey_toggle_privacy = d.hotkey_toggle_privacy;
         self.hotkey_reload_layout = d.hotkey_reload_layout;
         self.hotkey_open_settings = d.hotkey_open_settings;
+        self.hotkey_quick_note = d.hotkey_quick_note;
+        self.auto_update_enabled = d.auto_update_enabled;
+        self.update_channel = d.update_channel;
+        self.settings_window_width = d.settings_window_width;
+        self.settings_window_height = d.settings_window_height;
+        self.settings_window_maximized = d.settings_window_maximized;
     }
 
     /// Applies one of the quick starter presets without resetting unrelated preferences.
@@ -2553,6 +2660,12 @@ privacy_mode = true
             hotkey_toggle_privacy: "Ctrl+Shift+P".to_string(),
             hotkey_reload_layout: "Ctrl+Shift+R".to_string(),
             hotkey_open_settings: "Ctrl+Shift+S".to_string(),
+            hotkey_quick_note: "Ctrl+Shift+N".to_string(),
+            auto_update_enabled: false,
+            update_channel: UpdateChannel::PreRelease,
+            settings_window_width: Some(1120),
+            settings_window_height: Some(740),
+            settings_window_maximized: true,
             show_system: false,
             show_disks: false,
             show_network: false,
@@ -2713,13 +2826,15 @@ layout_target_id = "  \\\\?\\DISPLAY#GIG2414#0  "
         assert!(def.hotkey_toggle_privacy.is_empty());
         assert!(def.hotkey_reload_layout.is_empty());
         assert!(def.hotkey_open_settings.is_empty());
+        assert!(def.hotkey_quick_note.is_empty());
 
-        // Legacy TOML missing hotkey fields defaults all 4 to empty.
+        // Legacy v1.5.1 TOML missing hotkey fields defaults all 5 to empty.
         let legacy = Config::from_toml_str(r#"theme = "TokyoNight""#).unwrap();
         assert!(legacy.hotkey_toggle_hud.is_empty());
         assert!(legacy.hotkey_toggle_privacy.is_empty());
         assert!(legacy.hotkey_reload_layout.is_empty());
         assert!(legacy.hotkey_open_settings.is_empty());
+        assert!(legacy.hotkey_quick_note.is_empty());
 
         // Normalization canonicalizes valid chords and preserves trimmed invalid strings.
         let toml_in = r#"
@@ -2727,12 +2842,15 @@ hotkey_toggle_hud = "  shift + ctrl + h  "
 hotkey_toggle_privacy = "alt+win+p"
 hotkey_reload_layout = "f15"
 hotkey_open_settings = "  not-a-valid-hotkey  "
+hotkey_quick_note = "  shift + alt + n  "
 "#;
         let cfg = Config::from_toml_str(toml_in).unwrap();
         assert_eq!(cfg.hotkey_toggle_hud, "Ctrl+Shift+H");
         assert_eq!(cfg.hotkey_toggle_privacy, "Alt+Win+P");
         assert_eq!(cfg.hotkey_reload_layout, "F15");
         assert_eq!(cfg.hotkey_open_settings, "not-a-valid-hotkey");
+        assert_eq!(cfg.hotkey_quick_note, "Alt+Shift+N");
+        assert_eq!(cfg.hotkey_binding(HotkeyAction::QuickNote), "Alt+Shift+N");
 
         let serialized = cfg.to_toml_string().unwrap();
         let reparsed = Config::from_toml_str(&serialized).unwrap();
@@ -2744,14 +2862,18 @@ hotkey_open_settings = "  not-a-valid-hotkey  "
         assert_eq!(dedup.hotkey_toggle_hud, "");
         assert_eq!(dedup.hotkey_toggle_privacy, "Ctrl+Shift+H");
         assert_eq!(dedup.hotkey_reload_layout, "F15");
+        dedup.assign_hotkey_dedup(HotkeyAction::QuickNote, "ctrl+shift+h".to_string());
+        assert_eq!(dedup.hotkey_toggle_privacy, "");
+        assert_eq!(dedup.hotkey_quick_note, "Ctrl+Shift+H");
 
-        // reset_app clears all 4 hotkey fields without disturbing other sections.
+        // reset_app clears all 5 hotkey fields without disturbing other sections.
         dedup.theme = ThemeId::Cyberpunk;
         dedup.reset_app();
         assert!(dedup.hotkey_toggle_hud.is_empty());
         assert!(dedup.hotkey_toggle_privacy.is_empty());
         assert!(dedup.hotkey_reload_layout.is_empty());
         assert!(dedup.hotkey_open_settings.is_empty());
+        assert!(dedup.hotkey_quick_note.is_empty());
         assert_eq!(dedup.theme, ThemeId::Cyberpunk);
     }
 
@@ -2779,5 +2901,172 @@ hotkey_open_settings = "  not-a-valid-hotkey  "
         let mut cfg = disabled;
         cfg.reset_apps_games_notes();
         assert!(cfg.apps_include_store);
+    }
+
+    #[test]
+    fn updater_config_defaults_serde_legacy_toml_and_reset() {
+        let def = Config::default();
+        assert!(def.auto_update_enabled);
+        assert_eq!(def.update_channel, UpdateChannel::Stable);
+
+        // Legacy v1.5.1 TOML and JSON missing updater fields default to enabled + Stable.
+        let legacy_toml = Config::from_toml_str("theme = \"Default\"\n").unwrap();
+        assert!(legacy_toml.auto_update_enabled);
+        assert_eq!(legacy_toml.update_channel, UpdateChannel::Stable);
+
+        let legacy_json = Config::from_json_bytes(br#"{"theme":"TokyoNight"}"#).unwrap();
+        assert!(legacy_json.auto_update_enabled);
+        assert_eq!(legacy_json.update_channel, UpdateChannel::Stable);
+
+        // Serde rename `"stable"` / `"prerelease"` round-trips through TOML and JSON.
+        for (channel, expected_token) in [
+            (UpdateChannel::Stable, "\"stable\""),
+            (UpdateChannel::PreRelease, "\"prerelease\""),
+        ] {
+            let cfg = Config {
+                auto_update_enabled: false,
+                update_channel: channel,
+                ..Config::default()
+            };
+            let toml_out = cfg.to_toml_string().unwrap();
+            assert!(toml_out.contains(&format!("update_channel = {expected_token}")));
+            assert!(toml_out.contains("auto_update_enabled = false"));
+            let parsed_toml = Config::from_toml_str(&toml_out).unwrap();
+            assert_eq!(parsed_toml.update_channel, channel);
+            assert!(!parsed_toml.auto_update_enabled);
+
+            let json_out = cfg.to_json_string().unwrap();
+            assert!(json_out.contains(&format!("\"update_channel\": {expected_token}")));
+            let parsed_json = Config::from_json_bytes(json_out.as_bytes()).unwrap();
+            assert_eq!(parsed_json.update_channel, channel);
+            assert!(!parsed_json.auto_update_enabled);
+        }
+
+        // Visual QuickPresets preserve updater preferences.
+        let mut preset_cfg = Config {
+            auto_update_enabled: false,
+            update_channel: UpdateChannel::PreRelease,
+            ..Config::default()
+        };
+        for &preset in QuickPreset::ALL {
+            preset_cfg.apply_preset(preset);
+            assert!(!preset_cfg.auto_update_enabled);
+            assert_eq!(preset_cfg.update_channel, UpdateChannel::PreRelease);
+        }
+
+        // `reset_app` restores updater preferences without disturbing other sections.
+        let mut reset_cfg = heavily_modified_config();
+        reset_cfg.auto_update_enabled = false;
+        reset_cfg.update_channel = UpdateChannel::PreRelease;
+        reset_cfg.reset_app();
+        assert!(reset_cfg.auto_update_enabled);
+        assert_eq!(reset_cfg.update_channel, UpdateChannel::Stable);
+        assert_eq!(reset_cfg.theme, ThemeId::Cyberpunk);
+    }
+
+    #[test]
+    fn settings_window_size_resolution_clamping_legacy_toml_and_reset() {
+        // Default fallback when `None` (or zero) on a standard 1080p work area.
+        assert_eq!(
+            resolve_settings_window_size(None, None, 1920.0, 1040.0),
+            (SETTINGS_DEFAULT_WIDTH as f32, SETTINGS_DEFAULT_HEIGHT as f32)
+        );
+        assert_eq!(
+            resolve_settings_window_size(Some(0), Some(0), 1920.0, 1040.0),
+            (SETTINGS_DEFAULT_WIDTH as f32, SETTINGS_DEFAULT_HEIGHT as f32)
+        );
+
+        // Preserves valid saved size that fits comfortably inside the target work area.
+        assert_eq!(
+            resolve_settings_window_size(Some(1040), Some(720), 1920.0, 1040.0),
+            (1040.0, 720.0)
+        );
+
+        // Clamps oversized saved dimensions to fit comfortably inside a smaller monitor work area.
+        assert_eq!(
+            resolve_settings_window_size(Some(1600), Some(1100), 1280.0, 680.0),
+            (
+                1280.0 - SETTINGS_WORK_AREA_MARGIN_W,
+                680.0 - SETTINGS_WORK_AREA_MARGIN_H
+            )
+        );
+
+        // Enforces minimum size when saved dimensions are below minimum (even on large displays).
+        assert_eq!(
+            resolve_settings_window_size(Some(320), Some(200), 1920.0, 1040.0),
+            (SETTINGS_MIN_WIDTH as f32, SETTINGS_MIN_HEIGHT as f32)
+        );
+
+        // Enforces upper cap when work area is unknown (0.0) or non-finite.
+        assert_eq!(
+            resolve_settings_window_size(Some(99_999), Some(99_999), 0.0, f32::NAN),
+            (SETTINGS_MAX_WIDTH as f32, SETTINGS_MAX_HEIGHT as f32)
+        );
+
+        // Backward-compatible v1.5.1 TOML/JSON without settings_window_* defaults cleanly.
+        let legacy_toml = Config::from_toml_str("theme = \"NordFrost\"\n").unwrap();
+        assert_eq!(legacy_toml.settings_window_width, None);
+        assert_eq!(legacy_toml.settings_window_height, None);
+        assert!(!legacy_toml.settings_window_maximized);
+
+        let legacy_json = Config::from_json_bytes(br#"{"theme":"TokyoNight"}"#).unwrap();
+        assert_eq!(legacy_json.settings_window_width, None);
+        assert_eq!(legacy_json.settings_window_height, None);
+        assert!(!legacy_json.settings_window_maximized);
+
+        // Normalization clamps saved bounds and turns 0 into None.
+        let clamped = Config::from_toml_str(
+            r#"
+settings_window_width = 200
+settings_window_height = 99999
+settings_window_maximized = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(clamped.settings_window_width, Some(SETTINGS_MIN_WIDTH));
+        assert_eq!(clamped.settings_window_height, Some(SETTINGS_MAX_HEIGHT));
+        assert!(clamped.settings_window_maximized);
+
+        let zeroed = Config {
+            settings_window_width: Some(0),
+            settings_window_height: Some(700),
+            settings_window_maximized: false,
+            ..Config::default()
+        }
+        .normalized();
+        assert_eq!(zeroed.settings_window_width, None);
+        assert_eq!(zeroed.settings_window_height, Some(700));
+
+        // Round-trip through TOML and JSON preserves saved size and maximized state.
+        let custom = Config {
+            settings_window_width: Some(1120),
+            settings_window_height: Some(760),
+            settings_window_maximized: true,
+            ..Config::default()
+        };
+        let toml_out = custom.to_toml_string().unwrap();
+        assert_eq!(Config::from_toml_str(&toml_out).unwrap(), custom);
+        let json_out = custom.to_json_string().unwrap();
+        assert_eq!(Config::from_json_bytes(json_out.as_bytes()).unwrap(), custom);
+
+        // Visual QuickPresets preserve persisted Settings window size & maximized state.
+        let mut preset_cfg = custom.clone();
+        for &preset in QuickPreset::ALL {
+            preset_cfg.apply_preset(preset);
+            assert_eq!(preset_cfg.settings_window_width, Some(1120));
+            assert_eq!(preset_cfg.settings_window_height, Some(760));
+            assert!(preset_cfg.settings_window_maximized);
+        }
+
+        // `reset_app` clears persisted Settings window bounds without disturbing other sections.
+        let mut reset_cfg = heavily_modified_config();
+        reset_cfg.settings_window_width = Some(1120);
+        reset_cfg.settings_window_height = Some(760);
+        reset_cfg.settings_window_maximized = true;
+        reset_cfg.reset_app();
+        assert_eq!(reset_cfg.settings_window_width, None);
+        assert_eq!(reset_cfg.settings_window_height, None);
+        assert!(!reset_cfg.settings_window_maximized);
+        assert_eq!(reset_cfg.theme, ThemeId::Cyberpunk);
     }
 }

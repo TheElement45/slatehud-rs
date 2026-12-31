@@ -8,21 +8,22 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use gpui::{
-    App, Context, Entity, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, Render, ScrollDelta, ScrollEvent, Window, div, img, prelude::*, px,
+    App, AsyncApp, Context, Entity, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Render, ScrollDelta, ScrollEvent, Window, div, img, prelude::*, px,
 };
 use slate_core::{
-    CardId, GameCategory, GameRecord, PinnedGameItem, PlatformEntry, clamp_favorite_limit,
-    resolve_pinned_favorites,
+    CardId, GameCategory, GameRecord, PageTurnDirection, PinnedGameItem, PlatformEntry,
+    clamp_favorite_limit, pagination_drop_target, resolve_pinned_favorites,
 };
 use slate_win32::{launch_app_or_uri, open_folder};
 
 use crate::menu::MenuItem;
 use crate::state::{
     AppState, dismiss_menu, notify_card, open_suite_menu, reorder_game_tile,
-    reset_games_custom_order, set_card_keyboard_focus,
+    reorder_game_tile_to_index, reset_games_custom_order, set_card_keyboard_focus,
 };
 use crate::text_input::{InlineTextInput, TextInputOptions};
 use crate::theme::{FONT_ICON, TextTooltip, ThemeColors, card_container, with_alpha};
@@ -49,6 +50,7 @@ const GAMES_RAIL_EMPTY_H: f32 = 44.0;
 const GAMES_GRID_GAP: f32 = 6.0;
 const GAMES_SHELF_ROW_H: f32 = 81.5;
 const GAMES_CLASSIC_ROW_H: f32 = 34.0;
+const DRAG_PAGE_FLIP_DELAY: Duration = Duration::from_millis(450);
 
 fn games_rail_h(platform_count: usize) -> f32 {
     if platform_count == 0 {
@@ -148,6 +150,9 @@ pub struct GamesCardView {
     search_query: String,
     search_input: Entity<InlineTextInput>,
     drag: Option<TileDragState>,
+    drag_source_title: Option<String>,
+    drag_hover_page_btn: Option<PageTurnDirection>,
+    page_flip_gen: u64,
 }
 
 impl GamesCardView {
@@ -181,7 +186,7 @@ impl GamesCardView {
                     let _ = view_chg.update(cx, |v, cx| {
                         v.search_query = query;
                         v.page = 0;
-                        v.drag = None;
+                        v.reset_drag_state();
                         cx.notify();
                     });
                 })),
@@ -202,18 +207,33 @@ impl GamesCardView {
             search_query: String::new(),
             search_input,
             drag: None,
+            drag_source_title: None,
+            drag_hover_page_btn: None,
+            page_flip_gen: 0,
         }
+    }
+
+    fn cancel_page_flip_timer(&mut self) {
+        self.page_flip_gen = self.page_flip_gen.wrapping_add(1);
+    }
+
+    fn reset_drag_state(&mut self) {
+        self.drag = None;
+        self.drag_source_title = None;
+        self.drag_hover_page_btn = None;
+        self.cancel_page_flip_timer();
     }
 
     /// Defensively clears any active/pending pointer drag (called on `GamesScanned` refreshes).
     pub fn clear_drag(&mut self) {
-        self.drag = None;
+        self.reset_drag_state();
     }
 
     fn cancel_drag_and_notify(&mut self, cx: &mut Context<Self>) {
-        if let Some(drag) = self.drag.take()
-            && drag.active
-        {
+        let was_active = self.drag.as_ref().is_some_and(|d| d.active);
+        let had_page_hover = self.drag_hover_page_btn.is_some();
+        self.reset_drag_state();
+        if was_active || had_page_hover {
             cx.notify();
         }
     }
@@ -222,11 +242,76 @@ impl GamesCardView {
         &mut self,
         zone: TileDragZone,
         id: String,
+        title: String,
         ev: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
         dismiss_menu(&self.state, cx);
+        self.drag_hover_page_btn = None;
+        self.cancel_page_flip_timer();
         self.drag = Some(TileDragState::new(zone, id, ev.position));
+        self.drag_source_title = Some(title);
+    }
+
+    fn schedule_page_flip_timer(
+        &mut self,
+        dir: PageTurnDirection,
+        page_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.page_flip_gen = self.page_flip_gen.wrapping_add(1);
+        let generation = self.page_flip_gen;
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            cx.background_executor().timer(DRAG_PAGE_FLIP_DELAY).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.page_flip_gen != generation {
+                    return;
+                }
+                let still_dragging_grid = v
+                    .drag
+                    .as_ref()
+                    .is_some_and(|d| d.active && d.zone == TileDragZone::Grid);
+                if !still_dragging_grid || v.drag_hover_page_btn != Some(dir) {
+                    return;
+                }
+                let flipped = match dir {
+                    PageTurnDirection::Prev => {
+                        if v.page > 0 {
+                            v.page -= 1;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    PageTurnDirection::Next => {
+                        if v.page + 1 < page_count {
+                            v.page += 1;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if !flipped {
+                    return;
+                }
+                if let Some(drag) = v.drag.as_mut() {
+                    drag.hover_target_key = None;
+                }
+                let can_continue = match dir {
+                    PageTurnDirection::Prev => v.page > 0,
+                    PageTurnDirection::Next => v.page + 1 < page_count,
+                };
+                if can_continue {
+                    v.schedule_page_flip_timer(dir, page_count, cx);
+                } else {
+                    v.drag_hover_page_btn = None;
+                    v.cancel_page_flip_timer();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn handle_tile_mouse_move(
@@ -236,33 +321,36 @@ impl GamesCardView {
         id: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some(drag) = self.drag.as_mut() else {
+        if self.drag.is_none() {
             return;
-        };
+        }
         cx.stop_propagation();
         if ev.pressed_button != Some(MouseButton::Left) {
-            let was_active = drag.active;
-            self.drag = None;
-            if was_active {
-                cx.notify();
-            }
+            self.cancel_drag_and_notify(cx);
             return;
         }
-        drag.last_tile_move_pos = Some(ev.position);
         let mut changed = false;
-        if !drag.active && drag.crossed_threshold(ev.position) {
-            drag.active = true;
+        if self.drag_hover_page_btn.take().is_some() {
+            self.cancel_page_flip_timer();
             changed = true;
         }
-        if drag.active {
-            let next_hover = if drag.zone == zone && !drag_keys_match(&drag.source_key, id, true) {
-                Some(id.to_string())
-            } else {
-                None
-            };
-            if drag.hover_target_key != next_hover {
-                drag.hover_target_key = next_hover;
+        if let Some(drag) = self.drag.as_mut() {
+            drag.last_tile_move_pos = Some(ev.position);
+            if !drag.active && drag.crossed_threshold(ev.position) {
+                drag.active = true;
                 changed = true;
+            }
+            if drag.active {
+                let next_hover = if drag.zone == zone && !drag_keys_match(&drag.source_key, id, true)
+                {
+                    Some(id.to_string())
+                } else {
+                    None
+                };
+                if drag.hover_target_key != next_hover {
+                    drag.hover_target_key = next_hover;
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -270,30 +358,126 @@ impl GamesCardView {
         }
     }
 
-    fn handle_card_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(drag) = self.drag.as_mut() else {
+    fn handle_page_btn_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        dir: PageTurnDirection,
+        can_step: bool,
+        page_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drag.is_none() {
             return;
-        };
+        }
+        cx.stop_propagation();
         if ev.pressed_button != Some(MouseButton::Left) {
-            let was_active = drag.active;
-            self.drag = None;
-            if was_active {
-                cx.notify();
-            }
+            self.cancel_drag_and_notify(cx);
             return;
         }
         let mut changed = false;
-        if !drag.active && drag.crossed_threshold(ev.position) {
-            drag.active = true;
-            changed = true;
-        }
-        if drag.last_tile_move_pos == Some(ev.position) {
-            drag.last_tile_move_pos = None;
-        } else {
-            drag.last_tile_move_pos = None;
-            if drag.hover_target_key.take().is_some() {
+        let is_grid_drag = if let Some(drag) = self.drag.as_mut() {
+            drag.last_tile_move_pos = Some(ev.position);
+            if !drag.active && drag.crossed_threshold(ev.position) {
+                drag.active = true;
                 changed = true;
             }
+            let grid_active = drag.active && drag.zone == TileDragZone::Grid;
+            if grid_active && can_step && drag.hover_target_key.take().is_some() {
+                changed = true;
+            }
+            grid_active
+        } else {
+            false
+        };
+
+        if is_grid_drag && can_step {
+            if self.drag_hover_page_btn != Some(dir) {
+                self.drag_hover_page_btn = Some(dir);
+                self.schedule_page_flip_timer(dir, page_count, cx);
+                changed = true;
+            }
+        } else if self.drag_hover_page_btn.take().is_some() {
+            self.cancel_page_flip_timer();
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn handle_page_btn_hover(
+        &mut self,
+        hovered: bool,
+        dir: PageTurnDirection,
+        cx: &mut Context<Self>,
+    ) {
+        if !hovered && self.drag_hover_page_btn == Some(dir) {
+            self.drag_hover_page_btn = None;
+            self.cancel_page_flip_timer();
+            cx.notify();
+        }
+    }
+
+    fn handle_page_btn_mouse_up(
+        &mut self,
+        dir: PageTurnDirection,
+        page_size: usize,
+        visible_ids: &Rc<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        self.drag_source_title = None;
+        self.drag_hover_page_btn = None;
+        self.cancel_page_flip_timer();
+        if !drag.active {
+            return;
+        }
+        if drag.zone == TileDragZone::Grid
+            && let Some((target_index, next_page)) =
+                pagination_drop_target(dir, self.page, page_size, visible_ids.len())
+        {
+            self.page = next_page;
+            let st = Rc::clone(&self.state);
+            let visible = (**visible_ids).clone();
+            let from = drag.source_key;
+            cx.defer(move |cx| {
+                reorder_game_tile_to_index(&st, cx, &visible, &from, target_index);
+            });
+        }
+        cx.notify();
+    }
+
+    fn handle_card_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.drag.is_none() {
+            return;
+        }
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.cancel_drag_and_notify(cx);
+            return;
+        }
+        let mut changed = false;
+        let mut moved_outside_targets = false;
+        if let Some(drag) = self.drag.as_mut() {
+            if !drag.active && drag.crossed_threshold(ev.position) {
+                drag.active = true;
+                changed = true;
+            }
+            if drag.last_tile_move_pos == Some(ev.position) {
+                drag.last_tile_move_pos = None;
+            } else {
+                drag.last_tile_move_pos = None;
+                moved_outside_targets = true;
+                if drag.hover_target_key.take().is_some() {
+                    changed = true;
+                }
+            }
+        }
+        if moved_outside_targets && self.drag_hover_page_btn.take().is_some() {
+            self.cancel_page_flip_timer();
+            changed = true;
         }
         if changed {
             cx.notify();
@@ -311,6 +495,9 @@ impl GamesCardView {
         let Some(drag) = self.drag.take() else {
             return;
         };
+        self.drag_source_title = None;
+        self.drag_hover_page_btn = None;
+        self.cancel_page_flip_timer();
         if drag.active {
             cx.notify();
             if drag.zone == zone && !drag_keys_match(&drag.source_key, &game.id, true) {
@@ -339,6 +526,9 @@ impl GamesCardView {
         let Some(drag) = self.drag.take() else {
             return;
         };
+        self.drag_source_title = None;
+        self.drag_hover_page_btn = None;
+        self.cancel_page_flip_timer();
         if drag.active {
             cx.notify();
             if drag.zone == TileDragZone::Pinned
@@ -932,6 +1122,7 @@ impl Render for GamesCardView {
                                 let g_up = fav.clone();
                                 let g_menu = fav.clone();
                                 let id_down = fav.id.clone();
+                                let title_down = fav.title.clone();
                                 let id_move = fav.id.clone();
                                 let vis_ids = Rc::clone(&pinned_ids);
                                 let tip = fav.title.clone();
@@ -976,6 +1167,7 @@ impl Render for GamesCardView {
                                                 this.begin_tile_drag(
                                                     TileDragZone::Pinned,
                                                     id_down.clone(),
+                                                    title_down.clone(),
                                                     ev,
                                                     cx,
                                                 );
@@ -1024,6 +1216,7 @@ impl Render for GamesCardView {
                                 let p_up = plat.clone();
                                 let p_menu = plat.clone();
                                 let id_down = plat.id.clone();
+                                let title_down = plat.title.clone();
                                 let id_move = plat.id.clone();
                                 let vis_ids = Rc::clone(&pinned_ids);
                                 let tip = if available {
@@ -1075,6 +1268,7 @@ impl Render for GamesCardView {
                                                 this.begin_tile_drag(
                                                     TileDragZone::Pinned,
                                                     id_down.clone(),
+                                                    title_down.clone(),
                                                     ev,
                                                     cx,
                                                 );
@@ -1175,7 +1369,7 @@ impl Render for GamesCardView {
                             this.show_hidden = false;
                             this.active_tab = tab;
                             this.page = 0;
-                            this.drag = None;
+                            this.reset_drag_state();
                             cx.notify();
                         }),
                     )
@@ -1201,13 +1395,25 @@ impl Render for GamesCardView {
                     return;
                 }
                 cx.stop_propagation();
-                if dy < 0.0 && this.page + 1 < page_count {
-                    this.page += 1;
-                    this.drag = None;
-                    cx.notify();
+                let next_page = if dy < 0.0 && this.page + 1 < page_count {
+                    Some(this.page + 1)
                 } else if dy > 0.0 && this.page > 0 {
-                    this.page -= 1;
-                    this.drag = None;
+                    Some(this.page - 1)
+                } else {
+                    None
+                };
+                if let Some(p) = next_page {
+                    this.page = p;
+                    if let Some(drag) = this.drag.as_mut()
+                        && drag.active
+                        && drag.zone == TileDragZone::Grid
+                    {
+                        drag.hover_target_key = None;
+                        this.drag_hover_page_btn = None;
+                        this.cancel_page_flip_timer();
+                    } else {
+                        this.reset_drag_state();
+                    }
                     cx.notify();
                 }
             }));
@@ -1252,6 +1458,7 @@ impl Render for GamesCardView {
                         let g_launch = game.clone();
                         let g_menu = game.clone();
                         let id_down = game.id.clone();
+                        let title_down = game.title.clone();
                         let id_move = game.id.clone();
                         let vis_ids = Rc::clone(&grid_ids);
                         let tip = format!(
@@ -1313,6 +1520,7 @@ impl Render for GamesCardView {
                                             this.begin_tile_drag(
                                                 TileDragZone::Grid,
                                                 id_down.clone(),
+                                                title_down.clone(),
                                                 ev,
                                                 cx,
                                             );
@@ -1344,7 +1552,7 @@ impl Render for GamesCardView {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.drag = None;
+                                        this.reset_drag_state();
                                         dismiss_menu(&this.state, cx);
                                         Self::launch_game(&this.state, &g_launch, cx);
                                         cx.notify();
@@ -1425,6 +1633,7 @@ impl Render for GamesCardView {
                                             this.begin_tile_drag(
                                                 TileDragZone::Grid,
                                                 id_down.clone(),
+                                                title_down.clone(),
                                                 ev,
                                                 cx,
                                             );
@@ -1456,7 +1665,7 @@ impl Render for GamesCardView {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.drag = None;
+                                        this.reset_drag_state();
                                         dismiss_menu(&this.state, cx);
                                         Self::launch_game(&this.state, &g_launch, cx);
                                         cx.notify();
@@ -1575,6 +1784,40 @@ impl Render for GamesCardView {
             self.active_tab.section_title()
         };
         let cur_page = self.page;
+        let grid_drag_active = can_drag_grid
+            && self
+                .drag
+                .as_ref()
+                .is_some_and(|d| d.active && d.zone == TileDragZone::Grid);
+        let drag_source_on_page = grid_drag_active
+            && self.drag.as_ref().is_some_and(|d| {
+                page_items
+                    .iter()
+                    .any(|g| drag_keys_match(&d.source_key, &g.id, true))
+            });
+        let drag_title_opt = grid_drag_active.then(|| {
+            self.drag_source_title
+                .clone()
+                .or_else(|| {
+                    self.drag.as_ref().and_then(|d| {
+                        filtered
+                            .iter()
+                            .find(|g| drag_keys_match(&d.source_key, &g.id, true))
+                            .map(|g| g.title.clone())
+                    })
+                })
+                .unwrap_or_else(|| "Game".to_string())
+        });
+        let prev_enabled = cur_page > 0;
+        let next_enabled = cur_page + 1 < page_count;
+        let prev_drop_ready = grid_drag_active && prev_enabled;
+        let next_drop_ready = grid_drag_active && next_enabled;
+        let prev_drop_hover =
+            prev_drop_ready && self.drag_hover_page_btn == Some(PageTurnDirection::Prev);
+        let next_drop_hover =
+            next_drop_ready && self.drag_hover_page_btn == Some(PageTurnDirection::Next);
+        let prev_vis_ids = Rc::clone(&grid_ids);
+        let next_vis_ids = Rc::clone(&grid_ids);
         card_container(colors, scale)
             .px(px(12.0 * scale))
             .pt(px(11.0 * scale))
@@ -1669,7 +1912,7 @@ impl Render for GamesCardView {
                                         cx.stop_propagation();
                                         this.show_hidden = !this.show_hidden;
                                         this.page = 0;
-                                        this.drag = None;
+                                        this.reset_drag_state();
                                         cx.notify();
                                     }),
                                 ),
@@ -1694,7 +1937,7 @@ impl Render for GamesCardView {
                                     cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.classic_view = !this.classic_view;
-                                        this.drag = None;
+                                        this.reset_drag_state();
                                         cx.notify();
                                     }),
                                 ),
@@ -1813,7 +2056,7 @@ impl Render for GamesCardView {
             .when(!searching && !self.show_hidden, |d| {
                 d.child(div().w_full().mb(px(8.0 * scale)).child(cat_tabs))
             })
-            // Section subheader: <Category Name> <count> left, < 1/N > right
+            // Section subheader: <Category Name> <count> (or active drag pill) left, < 1/N > right
             .child(
                 div()
                     .w_full()
@@ -1823,7 +2066,54 @@ impl Render for GamesCardView {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(
+                    .gap(px(6.0 * scale))
+                    .child(if let Some(moving_title) = drag_title_opt {
+                        div()
+                            .id("games-drag-pill")
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(17.0 * scale))
+                            .px(px(6.0 * scale))
+                            .rounded(px(99.0))
+                            .bg(with_alpha(
+                                colors.accent,
+                                if drag_source_on_page { 0.14 } else { 0.22 },
+                            ))
+                            .border_1()
+                            .border_color(with_alpha(
+                                colors.accent,
+                                if drag_source_on_page { 0.55 } else { 0.85 },
+                            ))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(3.0 * scale))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(9.6 * scale))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors.primary)
+                                    .child(format!("Moving: {moving_title}")),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(9.2 * scale))
+                                    .text_color(colors.secondary)
+                                    .child(if page_count > 1 {
+                                        "\u{2014} slot or < / >"
+                                    } else {
+                                        "\u{2014} drop on slot"
+                                    }),
+                            )
+                            .into_any_element()
+                    } else {
                         div()
                             .flex()
                             .flex_row()
@@ -1841,10 +2131,12 @@ impl Render for GamesCardView {
                                     .text_size(px(10.3 * scale))
                                     .text_color(colors.muted)
                                     .child(format!("{}", filtered.len())),
-                            ),
-                    )
+                            )
+                            .into_any_element()
+                    })
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -1854,25 +2146,76 @@ impl Render for GamesCardView {
                             .child(
                                 div()
                                     .id("games-prev-page")
-                                    .px(px(4.0 * scale))
-                                    .text_color(if cur_page > 0 {
+                                    .px(px(if grid_drag_active { 6.0 } else { 4.0 } * scale))
+                                    .h(px(17.0 * scale))
+                                    .rounded(px(colors.inner_radius(4.0, 6.0) * scale))
+                                    .border_1()
+                                    .border_color(if prev_drop_hover {
+                                        colors.accent
+                                    } else if prev_drop_ready {
+                                        with_alpha(colors.accent, 0.55)
+                                    } else {
+                                        gpui::Hsla::transparent_black()
+                                    })
+                                    .when(prev_drop_hover, |d| {
+                                        d.bg(with_alpha(colors.accent, 0.24))
+                                    })
+                                    .when(prev_drop_ready && !prev_drop_hover, |d| {
+                                        d.bg(with_alpha(colors.accent, 0.10))
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(if prev_drop_hover {
+                                        colors.accent
+                                    } else if prev_enabled {
                                         colors.secondary
                                     } else {
                                         with_alpha(colors.muted, 0.4)
                                     })
-                                    .when(cur_page > 0, |d| {
+                                    .when(drag_active, |d| d.cursor_grabbing())
+                                    .when(!drag_active && prev_enabled, |d| {
                                         d.cursor_pointer()
                                             .hover(move |s| s.text_color(colors.accent))
                                     })
+                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                        this.handle_page_btn_hover(
+                                            *hovered,
+                                            PageTurnDirection::Prev,
+                                            cx,
+                                        );
+                                    }))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             if this.page > 0 {
                                                 this.page -= 1;
-                                                this.drag = None;
+                                                this.reset_drag_state();
                                                 cx.notify();
                                             }
+                                        }),
+                                    )
+                                    .on_mouse_move(cx.listener(
+                                        move |this, ev: &MouseMoveEvent, _, cx| {
+                                            this.handle_page_btn_mouse_move(
+                                                ev,
+                                                PageTurnDirection::Prev,
+                                                prev_enabled,
+                                                page_count,
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev: &MouseUpEvent, _, cx| {
+                                            this.handle_page_btn_mouse_up(
+                                                PageTurnDirection::Prev,
+                                                page_size,
+                                                &prev_vis_ids,
+                                                cx,
+                                            );
                                         }),
                                     )
                                     .child("<"),
@@ -1881,25 +2224,76 @@ impl Render for GamesCardView {
                             .child(
                                 div()
                                     .id("games-next-page")
-                                    .px(px(4.0 * scale))
-                                    .text_color(if cur_page + 1 < page_count {
+                                    .px(px(if grid_drag_active { 6.0 } else { 4.0 } * scale))
+                                    .h(px(17.0 * scale))
+                                    .rounded(px(colors.inner_radius(4.0, 6.0) * scale))
+                                    .border_1()
+                                    .border_color(if next_drop_hover {
+                                        colors.accent
+                                    } else if next_drop_ready {
+                                        with_alpha(colors.accent, 0.55)
+                                    } else {
+                                        gpui::Hsla::transparent_black()
+                                    })
+                                    .when(next_drop_hover, |d| {
+                                        d.bg(with_alpha(colors.accent, 0.24))
+                                    })
+                                    .when(next_drop_ready && !next_drop_hover, |d| {
+                                        d.bg(with_alpha(colors.accent, 0.10))
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(if next_drop_hover {
+                                        colors.accent
+                                    } else if next_enabled {
                                         colors.secondary
                                     } else {
                                         with_alpha(colors.muted, 0.4)
                                     })
-                                    .when(cur_page + 1 < page_count, |d| {
+                                    .when(drag_active, |d| d.cursor_grabbing())
+                                    .when(!drag_active && next_enabled, |d| {
                                         d.cursor_pointer()
                                             .hover(move |s| s.text_color(colors.accent))
                                     })
+                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                        this.handle_page_btn_hover(
+                                            *hovered,
+                                            PageTurnDirection::Next,
+                                            cx,
+                                        );
+                                    }))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             if this.page + 1 < page_count {
                                                 this.page += 1;
-                                                this.drag = None;
+                                                this.reset_drag_state();
                                                 cx.notify();
                                             }
+                                        }),
+                                    )
+                                    .on_mouse_move(cx.listener(
+                                        move |this, ev: &MouseMoveEvent, _, cx| {
+                                            this.handle_page_btn_mouse_move(
+                                                ev,
+                                                PageTurnDirection::Next,
+                                                next_enabled,
+                                                page_count,
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev: &MouseUpEvent, _, cx| {
+                                            this.handle_page_btn_mouse_up(
+                                                PageTurnDirection::Next,
+                                                page_size,
+                                                &next_vis_ids,
+                                                cx,
+                                            );
                                         }),
                                     )
                                     .child(">"),
@@ -1933,8 +2327,18 @@ impl Render for GamesCardView {
                             .items_center()
                             .justify_center()
                             .text_size(px(9.7 * scale))
-                            .text_color(colors.muted)
-                            .child("Right-click a game for options"),
+                            .text_color(if grid_drag_active {
+                                colors.accent
+                            } else {
+                                colors.muted
+                            })
+                            .child(if grid_drag_active && page_count > 1 {
+                                "Drop on slot or < / > \u{00B7} hold < / > or scroll to flip"
+                            } else if grid_drag_active {
+                                "Drop on another game tile to reorder"
+                            } else {
+                                "Right-click a game for options"
+                            }),
                     ),
             )
     }

@@ -521,21 +521,20 @@ pub fn choose_session_index(
     if candidates.is_empty() {
         return None;
     }
-    if pref.locked && !pref.id.is_empty() {
-        if let Some(idx) = candidates
+    if pref.locked
+        && !pref.id.is_empty()
+        && let Some(idx) = candidates
             .iter()
             .position(|c| c.id.eq_ignore_ascii_case(&pref.id))
-        {
-            return Some(idx);
-        }
+    {
+        return Some(idx);
     }
-    if !pref.id.is_empty() {
-        if let Some(idx) = candidates
+    if !pref.id.is_empty()
+        && let Some(idx) = candidates
             .iter()
             .position(|c| c.playing && c.id.eq_ignore_ascii_case(&pref.id))
-        {
-            return Some(idx);
-        }
+    {
+        return Some(idx);
     }
     if let Some(idx) = candidates.iter().position(|c| c.playing && c.is_music) {
         return Some(idx);
@@ -543,13 +542,12 @@ pub fn choose_session_index(
     if let Some(idx) = candidates.iter().position(|c| c.playing) {
         return Some(idx);
     }
-    if !pref.id.is_empty() {
-        if let Some(idx) = candidates
+    if !pref.id.is_empty()
+        && let Some(idx) = candidates
             .iter()
             .position(|c| c.id.eq_ignore_ascii_case(&pref.id))
-        {
-            return Some(idx);
-        }
+    {
+        return Some(idx);
     }
     if let Some(idx) = candidates.iter().position(|c| c.is_music) {
         return Some(idx);
@@ -966,9 +964,9 @@ fn finalize_dominant_bin(
 ) -> Option<[u8; 3]> {
     let mut best_bin = 0usize;
     let mut best_weight = weights[0];
-    for b in 1..12 {
-        if weights[b] > best_weight {
-            best_weight = weights[b];
+    for (b, &w) in weights.iter().enumerate().skip(1) {
+        if w > best_weight {
+            best_weight = w;
             best_bin = b;
         }
     }

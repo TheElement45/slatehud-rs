@@ -23,15 +23,17 @@ use slate_core::{
     AppsSourceMode, CardId, Config, DiskDisplayMode, DiskIoScale, FullscreenState, HotkeyAction,
     HotkeyRegState, HotkeySpec, LayoutPlacement, MAX_CARD_CORNER_RADIUS, MAX_CARD_OPACITY_PCT,
     MIN_CARD_OPACITY_PCT, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MonitorInfo, OpacityPreset,
-    PixelRect, QuickPreset, Rgba as CoreRgba, SecondaryContrast, SensorProvider, StatCardStyle,
-    ThemeId, TrafficScale, UiScale, VisualizerDecay, VisualizerStyle, find_monitor_by_id,
-    format_hotkey, is_f13_to_f24, monitor_dpi_scale, normalize_accent_hex, parse_accent_hex,
-    parse_custom_dns_input, parse_key_token,
+    PixelRect, QuickPreset, Rgba as CoreRgba, SETTINGS_MAX_HEIGHT, SETTINGS_MAX_WIDTH,
+    SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH, SecondaryContrast, SensorProvider, StatCardStyle,
+    ThemeId, TrafficScale, UiScale, UpdateChannel, VisualizerDecay, VisualizerStyle,
+    find_monitor_by_id, format_hotkey, is_f13_to_f24, monitor_dpi_scale, normalize_accent_hex,
+    parse_accent_hex, parse_custom_dns_input, parse_key_token, resolve_settings_window_size,
 };
 use slate_win32::{
     SystemTray, WindowIconGuard, apply_window_icon, bring_window_to_foreground,
     center_window_on_work_area, is_autostart_enabled, is_start_menu_shortcut_installed,
-    open_folder, set_autostart_enabled, set_window_immersive_dark_mode, start_menu_shortcut_path,
+    launch_app_or_uri, open_folder, set_autostart_enabled, set_window_immersive_dark_mode,
+    start_menu_shortcut_path,
 };
 
 use crate::state::{
@@ -42,11 +44,10 @@ use crate::state::{
 };
 use crate::text_input::{InlineTextInput, TextInputOptions};
 use crate::theme::{FONT_ICON, FONT_TEXT, TextTooltip, ThemeColors, to_hsla, with_alpha};
+use crate::updater::{UpdaterPhase, format_updater_status};
 
 const APP_ICON_64_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app_icon_64.png"));
 
-const SETTINGS_WIDTH_PX: f32 = 780.0;
-const SETTINGS_HEIGHT_PX: f32 = 560.0;
 const SIDEBAR_WIDTH_PX: f32 = 214.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +92,7 @@ impl SettingsSection {
             Self::NetworkDns => "Traffic scale, ICMP ping, DNS presets, and custom servers.",
             Self::MediaVisualizer => "Idle card sizing, album-art sync, and battery saver.",
             Self::AppsGamesNotes => "Desktop tidy, import rules, game folders, and reset hour.",
-            Self::AppStartup => "Windows startup, global hotkeys, shortcut, and config files.",
+            Self::AppStartup => "Windows startup, global hotkeys, config files, and updates.",
         }
     }
 
@@ -112,11 +113,172 @@ impl SettingsSection {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SettingsOpenedBounds {
+    width: u32,
+    height: u32,
+    maximized: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CapturedSettingsBounds {
+    width: Option<u32>,
+    height: Option<u32>,
+    maximized: bool,
+}
+
+fn sanitize_settings_dim(raw: f32, min: u32, max: u32) -> Option<u32> {
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
+    }
+    Some((raw.round() as u32).clamp(min, max))
+}
+
+fn extract_settings_bounds(
+    window_bounds: WindowBounds,
+    viewport_size: gpui::Size<Pixels>,
+    bounds_size: gpui::Size<Pixels>,
+) -> CapturedSettingsBounds {
+    match window_bounds {
+        WindowBounds::Maximized(restored) => CapturedSettingsBounds {
+            width: sanitize_settings_dim(
+                restored.size.width.as_f32(),
+                SETTINGS_MIN_WIDTH,
+                SETTINGS_MAX_WIDTH,
+            ),
+            height: sanitize_settings_dim(
+                restored.size.height.as_f32(),
+                SETTINGS_MIN_HEIGHT,
+                SETTINGS_MAX_HEIGHT,
+            ),
+            maximized: true,
+        },
+        WindowBounds::Windowed(bounds) => {
+            let w = sanitize_settings_dim(
+                bounds.size.width.as_f32(),
+                SETTINGS_MIN_WIDTH,
+                SETTINGS_MAX_WIDTH,
+            )
+            .or_else(|| {
+                sanitize_settings_dim(
+                    viewport_size.width.as_f32(),
+                    SETTINGS_MIN_WIDTH,
+                    SETTINGS_MAX_WIDTH,
+                )
+            })
+            .or_else(|| {
+                sanitize_settings_dim(
+                    bounds_size.width.as_f32(),
+                    SETTINGS_MIN_WIDTH,
+                    SETTINGS_MAX_WIDTH,
+                )
+            });
+            let h = sanitize_settings_dim(
+                bounds.size.height.as_f32(),
+                SETTINGS_MIN_HEIGHT,
+                SETTINGS_MAX_HEIGHT,
+            )
+            .or_else(|| {
+                sanitize_settings_dim(
+                    viewport_size.height.as_f32(),
+                    SETTINGS_MIN_HEIGHT,
+                    SETTINGS_MAX_HEIGHT,
+                )
+            })
+            .or_else(|| {
+                sanitize_settings_dim(
+                    bounds_size.height.as_f32(),
+                    SETTINGS_MIN_HEIGHT,
+                    SETTINGS_MAX_HEIGHT,
+                )
+            });
+            CapturedSettingsBounds {
+                width: w,
+                height: h,
+                maximized: false,
+            }
+        }
+        WindowBounds::Fullscreen(restored) => CapturedSettingsBounds {
+            width: sanitize_settings_dim(
+                restored.size.width.as_f32(),
+                SETTINGS_MIN_WIDTH,
+                SETTINGS_MAX_WIDTH,
+            ),
+            height: sanitize_settings_dim(
+                restored.size.height.as_f32(),
+                SETTINGS_MIN_HEIGHT,
+                SETTINGS_MAX_HEIGHT,
+            ),
+            maximized: false,
+        },
+    }
+}
+
+fn apply_captured_settings_bounds(
+    cfg: &mut Config,
+    opened: SettingsOpenedBounds,
+    captured: CapturedSettingsBounds,
+) -> bool {
+    let size_unchanged_from_open = match (captured.width, captured.height) {
+        (Some(w), Some(h)) => w.abs_diff(opened.width) <= 1 && h.abs_diff(opened.height) <= 1,
+        (None, None) => true,
+        _ => false,
+    };
+    if size_unchanged_from_open && captured.maximized == opened.maximized {
+        return false;
+    }
+
+    let next_w = if size_unchanged_from_open {
+        cfg.settings_window_width
+    } else {
+        captured.width.or(cfg.settings_window_width)
+    };
+    let next_h = if size_unchanged_from_open {
+        cfg.settings_window_height
+    } else {
+        captured.height.or(cfg.settings_window_height)
+    };
+    let next_max = captured.maximized;
+
+    if cfg.settings_window_width == next_w
+        && cfg.settings_window_height == next_h
+        && cfg.settings_window_maximized == next_max
+    {
+        return false;
+    }
+
+    cfg.settings_window_width = next_w;
+    cfg.settings_window_height = next_h;
+    cfg.settings_window_maximized = next_max;
+    true
+}
+
+fn read_settings_window_bounds(window: &Window) -> CapturedSettingsBounds {
+    extract_settings_bounds(
+        window.window_bounds(),
+        window.viewport_size(),
+        window.bounds().size,
+    )
+}
+
+fn persist_settings_window_bounds(
+    state: &Rc<RefCell<AppState>>,
+    opened: SettingsOpenedBounds,
+    captured: CapturedSettingsBounds,
+    cx: &App,
+) {
+    let mut st = state.borrow_mut();
+    if apply_captured_settings_bounds(&mut st.cfg, opened, captured) {
+        st.spawn_save_config_async(cx);
+    }
+}
+
 struct OpenSettingsState {
     window: AnyWindowHandle,
     view: Entity<SettingsView>,
     hwnd: Option<isize>,
     last_is_dark: bool,
+    opened_bounds: SettingsOpenedBounds,
     _icon_guard: Option<WindowIconGuard>,
 }
 
@@ -161,26 +323,26 @@ fn composite_rgb(base: CoreRgba, over: CoreRgba) -> CoreRgba {
 }
 
 #[derive(Clone, Copy)]
-struct SettingsPalette {
-    colors: ThemeColors,
-    window_bg: Hsla,
-    sidebar_bg: Hsla,
-    section_bg: Hsla,
-    control_bg: Hsla,
-    control_hover: Hsla,
-    border: Hsla,
-    accent: Hsla,
-    accent_soft: Hsla,
-    accent_fg: Hsla,
-    text_primary: Hsla,
-    text_body: Hsla,
-    text_muted: Hsla,
-    crit: Hsla,
-    crit_fg: Hsla,
+pub(crate) struct SettingsPalette {
+    pub(crate) colors: ThemeColors,
+    pub(crate) window_bg: Hsla,
+    pub(crate) sidebar_bg: Hsla,
+    pub(crate) section_bg: Hsla,
+    pub(crate) control_bg: Hsla,
+    pub(crate) control_hover: Hsla,
+    pub(crate) border: Hsla,
+    pub(crate) accent: Hsla,
+    pub(crate) accent_soft: Hsla,
+    pub(crate) accent_fg: Hsla,
+    pub(crate) text_primary: Hsla,
+    pub(crate) text_body: Hsla,
+    pub(crate) text_muted: Hsla,
+    pub(crate) crit: Hsla,
+    pub(crate) crit_fg: Hsla,
 }
 
 impl SettingsPalette {
-    fn from_state(st: &AppState) -> Self {
+    pub(crate) fn from_state(st: &AppState) -> Self {
         let is_dark = st.cfg.theme != ThemeId::Daylight;
         let custom_rgb = st.cfg.custom_accent_rgb();
         let mut pal = st
@@ -410,7 +572,7 @@ fn match_display_id_from_candidates(
         .map(|(id, _, _)| id)
 }
 
-fn match_gpui_display_id(
+pub(crate) fn match_gpui_display_id(
     displays: &[Rc<dyn PlatformDisplay>],
     mon_bounds: PixelRect,
     mon_work_area: PixelRect,
@@ -451,7 +613,7 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
     }
     let opening_guard = SettingsOpeningGuard(Rc::clone(&controller.opening));
 
-    let (is_dark, target_monitor) = {
+    let (is_dark, saved_w, saved_h, saved_maximized, target_monitor) = {
         let st = state.borrow();
         let is_dark = st.cfg.theme != ThemeId::Daylight;
         let target = st
@@ -465,7 +627,30 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
                 };
                 (m.bounds, m.work_area, dpi.max(96))
             });
-        (is_dark, target)
+        (
+            is_dark,
+            st.cfg.settings_window_width,
+            st.cfg.settings_window_height,
+            st.cfg.settings_window_maximized,
+            target,
+        )
+    };
+    let (wa_logical_w, wa_logical_h) = match target_monitor {
+        Some((_, work_area, target_dpi)) => {
+            let scale = (target_dpi.max(96) as f32) / 96.0;
+            (
+                work_area.width().max(0) as f32 / scale,
+                work_area.height().max(0) as f32 / scale,
+            )
+        }
+        None => (0.0, 0.0),
+    };
+    let (target_w, target_h) =
+        resolve_settings_window_size(saved_w, saved_h, wa_logical_w, wa_logical_h);
+    let opened_bounds = SettingsOpenedBounds {
+        width: target_w.round() as u32,
+        height: target_h.round() as u32,
+        maximized: saved_maximized,
     };
     // Match the HUD's active monitor to GPUI's `DisplayId` and keep `show: true`.
     // In `gpui_platform_windows v0.3.0`, `show: false` stashes `initial_placement` in
@@ -477,7 +662,7 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
     });
     let window_bounds = Some(WindowBounds::centered(
         target_display_id,
-        size(px(SETTINGS_WIDTH_PX), px(SETTINGS_HEIGHT_PX)),
+        size(px(target_w), px(target_h)),
         cx,
     ));
     let opts = WindowOptions {
@@ -494,7 +679,10 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
         is_resizable: true,
         is_minimizable: true,
         display_id: target_display_id,
-        window_min_size: Some(size(px(640.0), px(440.0))),
+        window_min_size: Some(size(
+            px(SETTINGS_MIN_WIDTH as f32),
+            px(SETTINGS_MIN_HEIGHT as f32),
+        )),
         window_background: WindowBackgroundAppearance::Opaque,
         ..Default::default()
     };
@@ -505,8 +693,13 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
     let this_handle_close = Rc::clone(&this_handle_cell);
     let closed_early = Rc::new(Cell::new(false));
     let closed_early_close = Rc::clone(&closed_early);
-    let meta_cell: Rc<RefCell<Option<(Option<isize>, Option<WindowIconGuard>, Entity<SettingsView>)>>> =
-        Rc::new(RefCell::new(None));
+    struct SettingsWindowMeta {
+        hwnd: Option<isize>,
+        icon_guard: Option<WindowIconGuard>,
+        view: Entity<SettingsView>,
+    }
+
+    let meta_cell: Rc<RefCell<Option<SettingsWindowMeta>>> = Rc::new(RefCell::new(None));
     let meta_cell_inner = Rc::clone(&meta_cell);
 
     let open_task = cx.open_window(opts, move |window, cx| {
@@ -519,10 +712,12 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
 
         let active_close = Rc::clone(&active_slot_init);
         let st_close = Rc::clone(&st_open);
-        window.on_window_should_close(cx, move |_window, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             closed_early_close.set(true);
             // Never leave global hotkeys suspended if the window closes mid-recording.
             st_close.borrow().tray.set_hotkeys_suspended(false);
+            let captured = read_settings_window_bounds(window);
+            persist_settings_window_bounds(&st_close, opened_bounds, captured, cx);
             // Flush any pending debounced slider save and release window state (0% idle).
             flush_pending_config_save(&st_close, cx);
             let mut slot = active_close.borrow_mut();
@@ -535,7 +730,11 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
         });
 
         let view = cx.new(|cx| SettingsView::new(Rc::clone(&st_open), cx));
-        *meta_cell_inner.borrow_mut() = Some((hwnd, icon_guard, view.clone()));
+        *meta_cell_inner.borrow_mut() = Some(SettingsWindowMeta {
+            hwnd,
+            icon_guard,
+            view: view.clone(),
+        });
         view
     });
 
@@ -550,7 +749,12 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
         }
         let any_handle: AnyWindowHandle = handle.into();
         let meta = meta_cell.borrow_mut().take();
-        let Some((hwnd, icon_guard, view)) = meta else {
+        let Some(SettingsWindowMeta {
+            hwnd,
+            icon_guard,
+            view,
+        }) = meta
+        else {
             let _ = any_handle.update(cx, |_, window, _| {
                 window.remove_window();
             });
@@ -562,26 +766,27 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
             view,
             hwnd,
             last_is_dark: is_dark,
+            opened_bounds,
             _icon_guard: icon_guard,
         });
         if let (Some(h), Some((_, work_area, target_dpi))) = (hwnd, target_monitor) {
             // Refine to exact physical-pixel centering on the HUD's active monitor outside any
             // RefCell/GPUI borrow so cross-monitor WM_DPICHANGED handling cannot re-enter borrowed
             // state (corrects mixed-DPI frames, top/left taskbar offsets, and fallback displays).
-            center_window_on_work_area(
-                h,
-                work_area,
-                SETTINGS_WIDTH_PX,
-                SETTINGS_HEIGHT_PX,
-                target_dpi,
-            );
+            center_window_on_work_area(h, work_area, target_w, target_h, target_dpi);
             let _ = any_handle.update(cx, |_, window, cx| {
                 window.bounds_changed(cx);
                 window.activate_window();
+                if saved_maximized {
+                    window.zoom_window();
+                }
             });
         } else {
             let _ = any_handle.update(cx, |_, window, _| {
                 window.activate_window();
+                if saved_maximized {
+                    window.zoom_window();
+                }
             });
         }
         if let Some(h) = hwnd {
@@ -594,18 +799,25 @@ pub fn open_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
 /// Cleanly closes and destroys the Settings window if open.
 pub fn close_settings_window(state: &Rc<RefCell<AppState>>, cx: &mut App) {
     state.borrow().tray.set_hotkeys_suspended(false);
-    flush_pending_config_save(state, cx);
     let controller = state.borrow().settings.clone();
     let open_opt = controller.active.borrow_mut().take();
     if let Some(open) = open_opt {
         let handle = open.window;
+        let opened_bounds = open.opened_bounds;
         let icon_guard = open._icon_guard;
+        if let Ok(captured) = handle.update(cx, |_, window, _| read_settings_window_bounds(window))
+        {
+            persist_settings_window_bounds(state, opened_bounds, captured, cx);
+        }
+        flush_pending_config_save(state, cx);
         cx.defer(move |cx| {
             drop(icon_guard);
             let _ = handle.update(cx, |_, window, _| {
                 window.remove_window();
             });
         });
+    } else {
+        flush_pending_config_save(state, cx);
     }
 }
 
@@ -716,6 +928,7 @@ pub struct SettingsView {
     games_folder_note: Option<String>,
     shortcut_status_note: Option<(String, bool)>,
     reset_confirm_pending: bool,
+    updates_notes_expanded: bool,
     autostart_cached: bool,
     shortcut_installed_cached: bool,
     exe_path_display: String,
@@ -1072,6 +1285,7 @@ impl SettingsView {
             games_folder_note: None,
             shortcut_status_note: None,
             reset_confirm_pending: false,
+            updates_notes_expanded: false,
             autostart_cached: is_autostart_enabled(),
             shortcut_installed_cached: is_start_menu_shortcut_installed(),
             exe_path_display,
@@ -3515,6 +3729,12 @@ impl SettingsView {
             shortcut_busy,
             backup_status,
             hotkey_rows,
+            auto_update_enabled,
+            update_channel,
+            updater_phase,
+            updater_current_ver,
+            updater_install_label,
+            updater_notes,
         ) = {
             let st = self.state.borrow();
             let on_batt = st.battery.has_battery && !st.battery.on_ac;
@@ -3539,11 +3759,20 @@ impl SettingsView {
                 st.shortcut_busy.load(Ordering::Acquire),
                 st.config_backup_status.clone(),
                 hk_rows,
+                st.cfg.auto_update_enabled,
+                st.cfg.update_channel,
+                st.updater.phase.clone(),
+                st.updater.current_version.clone(),
+                st.updater.install_kind_label(),
+                st.updater.release_notes_summary(),
             )
         };
         let st_pv = Rc::clone(&self.state);
         let st_poll = Rc::clone(&self.state);
         let st_slow = Rc::clone(&self.state);
+        let st_auto_upd = Rc::clone(&self.state);
+        let st_upd_chan = Rc::clone(&self.state);
+        let st_upd_act = Rc::clone(&self.state);
         let cfg_folder = cfg_path
             .parent()
             .map(PathBuf::from)
@@ -4024,6 +4253,291 @@ impl SettingsView {
             );
         }
 
+        let channel_seg = segmented_control(
+            "settings-update-channel",
+            &[
+                (
+                    "Stable",
+                    update_channel == UpdateChannel::Stable,
+                    UpdateChannel::Stable,
+                ),
+                (
+                    "Pre-release",
+                    update_channel == UpdateChannel::PreRelease,
+                    UpdateChannel::PreRelease,
+                ),
+            ],
+            pal,
+            move |val, cx| {
+                mutate_config(&st_upd_chan, cx, |c| c.update_channel = val);
+            },
+        );
+
+        let updater_status_text = format_updater_status(
+            &updater_phase,
+            &updater_current_ver,
+            auto_update_enabled,
+        );
+        let updater_status_color = match &updater_phase {
+            UpdaterPhase::Error(_) => pal.crit,
+            UpdaterPhase::Ready(_) | UpdaterPhase::Available(_) => pal.accent,
+            _ => pal.text_muted,
+        };
+        let download_progress_frac = match &updater_phase {
+            UpdaterPhase::Downloading {
+                downloaded,
+                total: Some(total),
+                ..
+            } if *total > 0 => Some((*downloaded as f32 / *total as f32).clamp(0.0, 1.0)),
+            _ => None,
+        };
+        let updater_action_btn: gpui::AnyElement = match &updater_phase {
+            UpdaterPhase::Idle | UpdaterPhase::Error(_) => action_button(
+                "settings-update-check",
+                "Check now",
+                false,
+                pal,
+                move |_, _, cx| {
+                    let st = Rc::clone(&st_upd_act);
+                    cx.defer(move |cx| {
+                        let (auto_dl, chan) = {
+                            let s = st.borrow();
+                            (s.cfg.auto_update_enabled, s.cfg.update_channel)
+                        };
+                        st.borrow_mut().updater.start_check(chan, auto_dl);
+                        notify_settings(&st, cx);
+                    });
+                },
+            )
+            .into_any_element(),
+            UpdaterPhase::Checking => action_button_disabled(
+                "settings-update-checking",
+                "Checking...",
+                true,
+                pal,
+                |_, _, _| {},
+            )
+            .into_any_element(),
+            UpdaterPhase::Available(_) => action_button(
+                "settings-update-download",
+                "Download update",
+                true,
+                pal,
+                move |_, _, cx| {
+                    let st = Rc::clone(&st_upd_act);
+                    cx.defer(move |cx| {
+                        st.borrow_mut().updater.start_download_available();
+                        notify_settings(&st, cx);
+                    });
+                },
+            )
+            .into_any_element(),
+            UpdaterPhase::Downloading { .. } => action_button(
+                "settings-update-cancel",
+                "Cancel",
+                false,
+                pal,
+                move |_, _, cx| {
+                    let st = Rc::clone(&st_upd_act);
+                    cx.defer(move |cx| {
+                        st.borrow().updater.cancel_active();
+                        notify_settings(&st, cx);
+                    });
+                },
+            )
+            .into_any_element(),
+            UpdaterPhase::Ready(_) => action_button(
+                "settings-update-restart",
+                "Restart to update",
+                true,
+                pal,
+                move |_, _, cx| {
+                    let st = Rc::clone(&st_upd_act);
+                    cx.defer(move |cx| {
+                        let armed = st.borrow_mut().updater.request_restart_to_update();
+                        if armed {
+                            cx.quit();
+                        }
+                    });
+                },
+            )
+            .into_any_element(),
+        };
+
+        let install_tag = div()
+            .flex_shrink_0()
+            .px(px(6.0))
+            .py(px(1.0))
+            .rounded(px(4.0))
+            .bg(pal.control_bg)
+            .border_1()
+            .border_color(pal.border)
+            .text_size(px(9.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(pal.text_muted)
+            .whitespace_nowrap()
+            .child(updater_install_label);
+
+        let updater_status_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text_body)
+                                    .child("Status"),
+                            )
+                            .child(install_tag),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(updater_status_color)
+                            .child(updater_status_text),
+                    )
+                    .when_some(download_progress_frac, |d, frac| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .max_w(px(260.0))
+                                .h(px(3.5))
+                                .mt(px(2.0))
+                                .rounded(px(99.0))
+                                .bg(pal.border)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(frac))
+                                        .rounded(px(99.0))
+                                        .bg(pal.accent),
+                                ),
+                        )
+                    }),
+            )
+            .child(div().flex_shrink_0().child(updater_action_btn));
+
+        let mut updates_card = section_card(pal, "Updates")
+            .child(setting_row(
+                pal,
+                "Automatic updates",
+                "Download new versions in the background and install them when you close the app.",
+                toggle_switch("settings-auto-update", auto_update_enabled, pal, move |cx| {
+                    mutate_config(&st_auto_upd, cx, |c| {
+                        c.auto_update_enabled = !c.auto_update_enabled;
+                    });
+                }),
+            ))
+            .child(hairline(pal))
+            .child(setting_row(
+                pal,
+                "Update channel",
+                "Stable receives tested releases; Pre-release includes -beta and -rc builds.",
+                channel_seg,
+            ))
+            .child(hairline(pal))
+            .child(updater_status_row);
+
+        if let Some(notes) = updater_notes {
+            let expanded = self.updates_notes_expanded;
+            let chevron = if expanded { "\u{25BE}" } else { "\u{25B8}" };
+            let notes_header = div()
+                .id("settings-updates-notes-toggle")
+                .w_full()
+                .px(px(6.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.control_hover))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.updates_notes_expanded = !this.updates_notes_expanded;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(12.0))
+                        .text_size(px(11.0))
+                        .text_color(pal.text_muted)
+                        .child(chevron),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text_body)
+                        .child(format!("What's new in v{}", notes.version)),
+                );
+
+            updates_card = updates_card.child(hairline(pal)).child(notes_header);
+
+            if expanded {
+                let mut body = div()
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(7.0))
+                    .bg(pal.control_bg)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0));
+                for line in notes.lines {
+                    body = body.child(
+                        div()
+                            .w_full()
+                            .text_size(px(11.0))
+                            .text_color(pal.text_body)
+                            .child(line),
+                    );
+                }
+                if let Some(github_url) = notes.github_url {
+                    body = body.child(
+                        div()
+                            .pt(px(6.0))
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .child(action_button(
+                                "settings-updates-view-github",
+                                "View on GitHub",
+                                false,
+                                pal,
+                                move |_, _, _| {
+                                    let _ = launch_app_or_uri(&github_url, None, None);
+                                },
+                            )),
+                    );
+                }
+                updates_card = updates_card.child(body);
+            }
+        }
+
         div()
             .flex()
             .flex_col()
@@ -4032,6 +4546,7 @@ impl SettingsView {
             .child(hotkeys_card)
             .child(perf_card)
             .child(config_card)
+            .child(updates_card)
             .child(
                 section_card(pal, "About")
                     .child(info_row(pal, "Application", "SlateHUD Native Desktop Suite"))
@@ -5063,5 +5578,99 @@ mod tests {
             match_display_id_from_candidates(&candidates, disconnected, disconnected, 96),
             None
         );
+    }
+
+    #[test]
+    fn settings_window_bounds_capture_handles_noop_resize_maximize_and_reset() {
+        let opened_default = SettingsOpenedBounds {
+            width: 780,
+            height: 560,
+            maximized: false,
+        };
+        let zero_size = size(px(0.0), px(0.0));
+
+        // Immediate open-and-close without resizing causes 0 config writes (including ±1 px DPI jitter).
+        let mut cfg = Config::default();
+        let cap_same = extract_settings_bounds(
+            WindowBounds::Windowed(Bounds::new(point(px(100.0), px(100.0)), size(px(781.0), px(559.0)))),
+            zero_size,
+            zero_size,
+        );
+        assert!(!apply_captured_settings_bounds(&mut cfg, opened_default, cap_same));
+        assert_eq!(cfg.settings_window_width, None);
+        assert_eq!(cfg.settings_window_height, None);
+        assert!(!cfg.settings_window_maximized);
+
+        // Resizing saves rounded logical dimensions.
+        let cap_resized = extract_settings_bounds(
+            WindowBounds::Windowed(Bounds::new(point(px(80.0), px(80.0)), size(px(1024.4), px(719.6)))),
+            zero_size,
+            zero_size,
+        );
+        assert!(apply_captured_settings_bounds(&mut cfg, opened_default, cap_resized));
+        assert_eq!(cfg.settings_window_width, Some(1024));
+        assert_eq!(cfg.settings_window_height, Some(720));
+        assert!(!cfg.settings_window_maximized);
+
+        // Maximizing records `maximized = true` while preserving restored normal bounds.
+        let opened_saved = SettingsOpenedBounds {
+            width: 1024,
+            height: 720,
+            maximized: false,
+        };
+        let cap_max = extract_settings_bounds(
+            WindowBounds::Maximized(Bounds::new(point(px(80.0), px(80.0)), size(px(1100.0), px(760.0)))),
+            size(px(1920.0), px(1040.0)),
+            size(px(1920.0), px(1040.0)),
+        );
+        assert!(apply_captured_settings_bounds(&mut cfg, opened_saved, cap_max));
+        assert_eq!(cfg.settings_window_width, Some(1100));
+        assert_eq!(cfg.settings_window_height, Some(760));
+        assert!(cfg.settings_window_maximized);
+
+        // Reopening maximized and immediately closing causes 0 writes.
+        let opened_max = SettingsOpenedBounds {
+            width: 1100,
+            height: 760,
+            maximized: true,
+        };
+        assert!(!apply_captured_settings_bounds(&mut cfg, opened_max, cap_max));
+
+        // Un-maximizing clears `settings_window_maximized` while preserving saved normal size.
+        let cap_unmax = extract_settings_bounds(
+            WindowBounds::Windowed(Bounds::new(point(px(80.0), px(80.0)), size(px(1100.0), px(760.0)))),
+            zero_size,
+            zero_size,
+        );
+        assert!(apply_captured_settings_bounds(&mut cfg, opened_max, cap_unmax));
+        assert_eq!(cfg.settings_window_width, Some(1100));
+        assert_eq!(cfg.settings_window_height, Some(760));
+        assert!(!cfg.settings_window_maximized);
+
+        // Factory Reset while open followed by closing without resizing preserves cleared defaults.
+        cfg.reset_app();
+        let cap_unchanged_after_reset = extract_settings_bounds(
+            WindowBounds::Windowed(Bounds::new(point(px(80.0), px(80.0)), size(px(1024.0), px(720.0)))),
+            zero_size,
+            zero_size,
+        );
+        assert!(!apply_captured_settings_bounds(
+            &mut cfg,
+            opened_saved,
+            cap_unchanged_after_reset,
+        ));
+        assert_eq!(cfg.settings_window_width, None);
+        assert_eq!(cfg.settings_window_height, None);
+        assert!(!cfg.settings_window_maximized);
+
+        // Windowed fallback uses viewport_size when WindowBounds::Windowed reports 0x0.
+        let cap_fallback = extract_settings_bounds(
+            WindowBounds::Windowed(Bounds::new(point(px(0.0), px(0.0)), zero_size)),
+            size(px(900.0), px(620.0)),
+            zero_size,
+        );
+        assert_eq!(cap_fallback.width, Some(900));
+        assert_eq!(cap_fallback.height, Some(620));
+        assert!(!cap_fallback.maximized);
     }
 }

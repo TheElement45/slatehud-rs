@@ -4,17 +4,19 @@
 mod app;
 mod cli;
 mod menu;
+mod quick_note;
 mod settings;
 mod state;
 mod text_input;
 mod theme;
+mod updater;
 mod widgets;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match cli::parse_cli(&args) {
         cli::CliAction::RunGui { debug_desktop } => {
-            let _instance_guard = match slate_win32::SingleInstanceGuard::acquire(
+            let instance_guard = match slate_win32::SingleInstanceGuard::acquire(
                 slate_win32::SINGLE_INSTANCE_MUTEX_NAME,
             ) {
                 Ok(Some(guard)) => Some(guard),
@@ -28,7 +30,10 @@ fn main() {
                     None
                 }
             };
-            app::run_shell(debug_desktop);
+            if let Ok(current_exe) = std::env::current_exe() {
+                slate_win32::cleanup_stale_portable_old(&current_exe);
+            }
+            app::run_shell(debug_desktop, instance_guard);
         }
         cli::CliAction::Quit => {
             std::process::exit(cli::run_quit());

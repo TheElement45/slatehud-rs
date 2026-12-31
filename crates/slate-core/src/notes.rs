@@ -3,6 +3,7 @@
 //! atomic UTF-8 JSON persistence in `%LOCALAPPDATA%\SlateHUD\Data\notes.json`, and
 //! one-time non-destructive import from legacy Rainmeter `Notes\Data\Page{1..3}.inc`.
 
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -110,6 +111,35 @@ impl Default for NotesDocument {
     }
 }
 
+/// Typed error returned when appending a note into a fixed 5-slot page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotesAppendError {
+    EmptyText,
+    InvalidPage(u8),
+    PageFull { page: u8, title: String },
+    Storage(String),
+}
+
+impl fmt::Display for NotesAppendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyText => write!(f, "note text is empty"),
+            Self::InvalidPage(page) => {
+                write!(f, "notes page must be in 1..={NOTES_PAGE_COUNT}, got {page}")
+            }
+            Self::PageFull { page, title } => {
+                write!(
+                    f,
+                    "{title} (page {page}) is full ({NOTES_ROWS_PER_PAGE}/{NOTES_ROWS_PER_PAGE})"
+                )
+            }
+            Self::Storage(msg) => write!(f, "failed to save notes: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for NotesAppendError {}
+
 /// Summary of how a rollover check affects a `NotesDocument`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NotesRolloverReport {
@@ -200,6 +230,65 @@ impl NotesDocument {
 
     pub fn page_mut(&mut self, page: u8) -> Result<&mut NotePage> {
         Ok(&mut self.pages[page_index(page)?])
+    }
+
+    /// Counts non-empty (trimmed) items on `page` (`0` for out-of-range pages).
+    pub fn page_used_count(&self, page: u8) -> usize {
+        page_index(page)
+            .map(|idx| self.pages[idx].non_empty_count())
+            .unwrap_or(0)
+    }
+
+    /// Returns the first `1..=5` row slot on `page` whose trimmed text is empty.
+    pub fn first_empty_row(&self, page: u8) -> Option<u8> {
+        let idx = page_index(page).ok()?;
+        self.pages[idx]
+            .items
+            .iter()
+            .position(NoteItem::is_empty)
+            .map(|row_idx| (row_idx + 1) as u8)
+    }
+
+    /// Chooses the default destination page for quick-capture:
+    /// prefers `active_page` if it has a free slot; otherwise picks the first page in `1..=3`
+    /// with a free slot; if all 3 pages are `5/5`, stays on `active_page`.
+    pub fn pick_quick_capture_page(&self) -> u8 {
+        let active = self.active_page.clamp(1, NOTES_PAGE_COUNT as u8);
+        if self.first_empty_row(active).is_some() {
+            return active;
+        }
+        for page in 1..=(NOTES_PAGE_COUNT as u8) {
+            if self.first_empty_row(page).is_some() {
+                return page;
+            }
+        }
+        active
+    }
+
+    /// Appends a single-line note into the first empty `1..=5` slot on `page` with
+    /// `completed = false` and `daily = false`, returning the filled row number (`1..=5`).
+    pub fn append_to_page(
+        &mut self,
+        page: u8,
+        text: &str,
+    ) -> std::result::Result<u8, NotesAppendError> {
+        let clean = sanitize_single_line(text);
+        if clean.is_empty() {
+            return Err(NotesAppendError::EmptyText);
+        }
+        let idx = page_index(page).map_err(|_| NotesAppendError::InvalidPage(page))?;
+        let Some(row) = self.first_empty_row(page) else {
+            return Err(NotesAppendError::PageFull {
+                page,
+                title: self.pages[idx].title.clone(),
+            });
+        };
+        let item = &mut self.pages[idx].items[(row - 1) as usize];
+        item.text = clean;
+        item.completed = false;
+        item.daily = false;
+        item.daily_day.clear();
+        Ok(row)
     }
 
     /// Evaluates DST-safe daily rollover without mutating `self`.
@@ -537,6 +626,38 @@ impl NotesStore {
         self.undo_path.is_file()
     }
 
+    /// Counts non-empty (trimmed) items on `page` (`0` for out-of-range pages).
+    pub fn page_used_count(&self, page: u8) -> usize {
+        self.doc.page_used_count(page)
+    }
+
+    /// Returns the first `1..=5` row slot on `page` whose trimmed text is empty.
+    pub fn first_empty_row(&self, page: u8) -> Option<u8> {
+        self.doc.first_empty_row(page)
+    }
+
+    /// Chooses the default destination page for quick-capture (`active_page` if free,
+    /// else first non-full page in `1..=3`, else `active_page`).
+    pub fn pick_quick_capture_page(&self) -> u8 {
+        self.doc.pick_quick_capture_page()
+    }
+
+    /// Appends a note into the first empty `1..=5` slot on `page` (`completed = false`,
+    /// `daily = false`) and persists via `commit_with_undo` (`.undo` + atomic `notes.json`).
+    pub fn append_to_page(
+        &mut self,
+        page: u8,
+        text: &str,
+        _local_now: &Zoned,
+    ) -> std::result::Result<u8, NotesAppendError> {
+        let prev = self.doc.clone();
+        let mut next = prev.clone();
+        let row = next.append_to_page(page, text)?;
+        self.commit_with_undo(prev, next)
+            .map_err(|err| NotesAppendError::Storage(format!("{err:#}")))?;
+        Ok(row)
+    }
+
     /// Checks and applies daily rollover; persists atomically only when a field changed.
     pub fn rollover_if_needed(&mut self, local_now: &Zoned) -> Result<NotesRolloverReport> {
         let today = notes_day(self.reset_hour, local_now);
@@ -837,5 +958,100 @@ mod tests {
         assert!(new_json.is_file());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_to_page_fills_gaps_sequentially_rejects_full_and_empty_and_supports_undo() {
+        let dir = temp_dir("append");
+        let path = dir.join("notes.json");
+        let t = zoned_utc("2026-12-25T10:00:00");
+        let mut store = NotesStore::load_or_import(path.clone(), None, 4, &t).unwrap();
+
+        // Rejects empty/whitespace-only text without modifying disk or undo state.
+        assert_eq!(
+            store.append_to_page(1, "   \t\r\n  ", &t),
+            Err(NotesAppendError::EmptyText)
+        );
+        assert_eq!(store.page_used_count(1), 0);
+        assert_eq!(store.first_empty_row(1), Some(1));
+        assert!(!store.has_undo());
+
+        // Rejects out-of-range pages.
+        assert_eq!(
+            store.append_to_page(0, "Bad page", &t),
+            Err(NotesAppendError::InvalidPage(0))
+        );
+        assert_eq!(
+            store.append_to_page(4, "Bad page", &t),
+            Err(NotesAppendError::InvalidPage(4))
+        );
+
+        // Pre-populate rows 1 and 3 so row 2 is an empty gap.
+        store.edit(1, 1, "First", &t).unwrap();
+        store.edit(1, 3, "Third", &t).unwrap();
+        assert_eq!(store.page_used_count(1), 2);
+        assert_eq!(store.first_empty_row(1), Some(2));
+
+        // First append fills the gap at row 2 (sanitized, completed = false, daily = false).
+        let r_gap = store.append_to_page(1, "  Second\tline\n ", &t).unwrap();
+        assert_eq!(r_gap, 2);
+        let row2 = &store.document().pages[0].items[1];
+        assert_eq!(row2.text, "Second line");
+        assert!(!row2.completed);
+        assert!(!row2.daily);
+        assert!(row2.daily_day.is_empty());
+
+        // Subsequent appends fill rows 4 and 5 sequentially.
+        assert_eq!(store.append_to_page(1, "Fourth", &t), Ok(4));
+        assert_eq!(store.append_to_page(1, "Fifth", &t), Ok(5));
+        assert_eq!(store.page_used_count(1), 5);
+        assert_eq!(store.first_empty_row(1), None);
+
+        // 6th item is rejected with PageFull carrying page number & page title.
+        assert_eq!(
+            store.append_to_page(1, "Sixth overflow", &t),
+            Err(NotesAppendError::PageFull {
+                page: 1,
+                title: "TASKS".to_string(),
+            })
+        );
+        assert_eq!(store.page_used_count(1), 5);
+
+        // `.undo` restores prior state (before "Fifth" was appended).
+        assert!(store.has_undo());
+        assert!(store.undo().unwrap());
+        assert_eq!(store.page_used_count(1), 4);
+        assert_eq!(store.first_empty_row(1), Some(5));
+        assert!(store.document().pages[0].items[4].is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pick_quick_capture_page_prefers_active_then_first_free_then_active_if_all_full() {
+        let mut doc = NotesDocument::default();
+        doc.set_active_page(2).unwrap();
+
+        // Active page (2) has room -> returns 2.
+        assert_eq!(doc.pick_quick_capture_page(), 2);
+
+        // Fill page 2 (5/5): falls back to first page with a free slot (page 1).
+        for i in 1..=NOTES_ROWS_PER_PAGE {
+            assert_eq!(doc.append_to_page(2, &format!("Note {i}")), Ok(i as u8));
+        }
+        assert_eq!(doc.page_used_count(2), 5);
+        assert_eq!(doc.pick_quick_capture_page(), 1);
+
+        // Also fill page 1 (5/5): falls back to page 3.
+        for i in 1..=NOTES_ROWS_PER_PAGE {
+            assert_eq!(doc.append_to_page(1, &format!("Task {i}")), Ok(i as u8));
+        }
+        assert_eq!(doc.pick_quick_capture_page(), 3);
+
+        // Fill page 3 (5/5) too: all 3 full -> stays on active_page (2).
+        for i in 1..=NOTES_ROWS_PER_PAGE {
+            assert_eq!(doc.append_to_page(3, &format!("Idea {i}")), Ok(i as u8));
+        }
+        assert_eq!(doc.pick_quick_capture_page(), 2);
     }
 }

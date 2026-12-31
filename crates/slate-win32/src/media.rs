@@ -487,7 +487,7 @@ fn fetch_itunes_artwork(title: &str, artist: &str, cancel: &AtomicBool) -> Optio
     None
 }
 
-fn spawn_online_artwork_lookup(
+struct OnlineArtworkRequest {
     title: String,
     artist: String,
     track_key: String,
@@ -496,7 +496,19 @@ fn spawn_online_artwork_lookup(
     artwork: Arc<Mutex<ArtworkState>>,
     wake: Arc<WakeSignal>,
     cover_written_since_gc: Arc<AtomicBool>,
-) {
+}
+
+fn spawn_online_artwork_lookup(req: OnlineArtworkRequest) {
+    let OnlineArtworkRequest {
+        title,
+        artist,
+        track_key,
+        request_gen,
+        cover_dir,
+        artwork,
+        wake,
+        cover_written_since_gc,
+    } = req;
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut guard = artwork.lock().unwrap_or_else(|e| e.into_inner());
@@ -1088,17 +1100,30 @@ fn execute_media_command(
     poll_state_change
 }
 
+#[derive(Clone, Copy)]
+struct SnapshotContext<'a> {
+    artwork: &'a Arc<Mutex<ArtworkState>>,
+    artwork_version: &'a Arc<AtomicU64>,
+    cover_dir: &'a Path,
+    wake: &'a Arc<WakeSignal>,
+    cover_written_since_gc: &'a Arc<AtomicBool>,
+    clock_start: Instant,
+}
+
 fn build_snapshot(
     mgr: &GlobalSystemMediaTransportControlsSessionManager,
     pref: &PlayerPreference,
     session_guard: &mut Option<SessionEventGuard>,
-    artwork: &Arc<Mutex<ArtworkState>>,
-    artwork_version: &Arc<AtomicU64>,
-    cover_dir: &Path,
-    wake: &Arc<WakeSignal>,
-    cover_written_since_gc: &Arc<AtomicBool>,
-    clock_start: Instant,
+    ctx: SnapshotContext<'_>,
 ) -> Result<MediaSnapshot> {
+    let SnapshotContext {
+        artwork,
+        artwork_version,
+        cover_dir,
+        wake,
+        cover_written_since_gc,
+        clock_start,
+    } = ctx;
     let (selected, all_infos, _) = select_best_session(mgr, pref);
     let Some(session) = selected else {
         if session_guard.is_some() {
@@ -1372,16 +1397,16 @@ fn build_snapshot(
     };
 
     if trigger_online {
-        spawn_online_artwork_lookup(
-            title.clone(),
-            artist.clone(),
+        spawn_online_artwork_lookup(OnlineArtworkRequest {
+            title: title.clone(),
+            artist: artist.clone(),
             track_key,
-            online_gen,
-            cover_dir.to_path_buf(),
-            Arc::clone(artwork),
-            Arc::clone(wake),
-            Arc::clone(cover_written_since_gc),
-        );
+            request_gen: online_gen,
+            cover_dir: cover_dir.to_path_buf(),
+            artwork: Arc::clone(artwork),
+            wake: Arc::clone(wake),
+            cover_written_since_gc: Arc::clone(cover_written_since_gc),
+        });
     }
 
     let locked = pref.locked && !pref.id.is_empty() && pref.id.eq_ignore_ascii_case(&player_id);
@@ -1491,17 +1516,15 @@ fn media_worker(
         }
 
         let snap = if let Some(ref mg) = mgr_guard {
-            match build_snapshot(
-                &mg.mgr,
-                &pref,
-                &mut session_guard,
-                &artwork,
-                &artwork_version,
-                &cover_dir,
-                &wake,
-                &cover_written_since_gc,
+            let snapshot_ctx = SnapshotContext {
+                artwork: &artwork,
+                artwork_version: &artwork_version,
+                cover_dir: &cover_dir,
+                wake: &wake,
+                cover_written_since_gc: &cover_written_since_gc,
                 clock_start,
-            ) {
+            };
+            match build_snapshot(&mg.mgr, &pref, &mut session_guard, snapshot_ctx) {
                 Ok(s) => s,
                 Err(_) => {
                     session_guard = None;

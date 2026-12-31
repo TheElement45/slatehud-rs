@@ -696,8 +696,8 @@ fn apply_device_deltas(
 
     for (key, &[a, b]) in raw_now {
         let (da, db) = if let Some(&[prev_a, prev_b]) = raw_prev.get(key) {
-            let cand_a = if a >= prev_a { a - prev_a } else { 0 };
-            let cand_b = if b >= prev_b { b - prev_b } else { 0 };
+            let cand_a = a.saturating_sub(prev_a);
+            let cand_b = b.saturating_sub(prev_b);
             (
                 if cand_a <= max_delta { cand_a } else { 0 },
                 if cand_b <= max_delta { cand_b } else { 0 },

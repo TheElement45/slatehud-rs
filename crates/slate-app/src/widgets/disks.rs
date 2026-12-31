@@ -665,7 +665,7 @@ impl Render for DisksCardView {
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .mt(px(-1.0 * scale))
+                                .mt(px(-scale))
                                 .child(
                                     div()
                                         .text_size(px(10.7 * t_scale))

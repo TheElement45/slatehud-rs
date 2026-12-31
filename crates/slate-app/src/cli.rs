@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{self, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -528,7 +528,7 @@ pub fn run_apply_dns(
     }
 }
 
-pub fn run_dry_run_migrate(skin_dir: &PathBuf) -> i32 {
+pub fn run_dry_run_migrate(skin_dir: &Path) -> i32 {
     let report = inspect_rainmeter_dir(skin_dir);
     println!("=== Dry-Run Migration Report (Read-Only) ===");
     println!("Skin dir: {}", report.skin_dir);
@@ -854,8 +854,10 @@ pub fn run_scan_apps(auto_import: bool) -> i32 {
 }
 
 pub fn run_scan_games(no_network: bool) -> i32 {
-    let mut opts = GameScanOptions::default();
-    opts.no_network = no_network;
+    let mut opts = GameScanOptions {
+        no_network,
+        ..Default::default()
+    };
 
     if let Some(skin_dir) = default_legacy_rainmeter_skin_dir() {
         let settings = read_legacy_scan_settings(&skin_dir.join("@Resources"));

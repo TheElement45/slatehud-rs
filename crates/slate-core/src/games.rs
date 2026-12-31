@@ -2088,7 +2088,7 @@ pub fn choose_game_target(
             .iter()
             .filter(|e| e.file_name.eq_ignore_ascii_case(known))
             .collect();
-        matches.sort_by(|a, b| a.path.to_ascii_lowercase().cmp(&b.path.to_ascii_lowercase()));
+        matches.sort_by_key(|a| a.path.to_ascii_lowercase());
         if let Some(first) = matches.first() {
             return Some(GameTargetChoice {
                 path: first.path.clone(),
@@ -2377,7 +2377,7 @@ pub fn merge_game_sources(
                 if !game.path.is_empty() {
                     existing.aliases.push(game.path.clone());
                 }
-                existing.aliases.extend(game.aliases.into_iter());
+                existing.aliases.extend(game.aliases);
             }
             continue;
         }
@@ -2898,6 +2898,129 @@ pub fn apply_custom_game_order(games: &mut [GameRecord], custom_order: &[String]
             g.id.clone(),
         )
     });
+}
+
+/// Direction for Game Hub pagination drop targets (`<` previous page / `>` next page).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageTurnDirection {
+    Prev,
+    Next,
+}
+
+/// Computes `(target_visible_index, next_page)` when dropping a dragged game onto the
+/// Prev (`<`) or Next (`>`) pagination button.
+///
+/// - `Next`: first slot of the next page (`((current_page + 1) * page_size).min(visible_len - 1)`)
+/// - `Prev`: last slot of the previous page (`(current_page * page_size).saturating_sub(1)`)
+///
+/// Returns `None` if `page_size == 0`, `visible_len == 0`, or the requested page turn is out of range.
+pub fn pagination_drop_target(
+    direction: PageTurnDirection,
+    current_page: usize,
+    page_size: usize,
+    visible_len: usize,
+) -> Option<(usize, usize)> {
+    if page_size == 0 || visible_len == 0 {
+        return None;
+    }
+    let page_count = visible_len.div_ceil(page_size).max(1);
+    let cur = current_page.min(page_count - 1);
+    match direction {
+        PageTurnDirection::Next => {
+            let next_page = cur.checked_add(1)?;
+            if next_page >= page_count {
+                return None;
+            }
+            let target_index = next_page
+                .saturating_mul(page_size)
+                .min(visible_len.saturating_sub(1));
+            Some((target_index, next_page))
+        }
+        PageTurnDirection::Prev => {
+            if cur == 0 {
+                return None;
+            }
+            let prev_page = cur - 1;
+            let target_index = cur
+                .saturating_mul(page_size)
+                .saturating_sub(1)
+                .min(visible_len.saturating_sub(1));
+            Some((target_index, prev_page))
+        }
+    }
+}
+
+/// Moves `dragged_id` to `target_visible_index` inside the active category's ordered slice
+/// (`visible_ids`), then maps the updated `visible_ids` order back into the exact slot positions
+/// those IDs occupy in `global_order` (case-insensitive ID matching).
+///
+/// - Preserves the exact global slot positions and relative order of all games not in `visible_ids`
+///   (other categories, hidden games, or offline entries in `games-order.txt`).
+/// - Ensures every game in `visible_ids` appears in the returned global order even if it was not
+///   previously listed in `global_order`.
+/// - Returns `global_order` unchanged if `dragged_id` is empty, missing from `visible_ids`, or
+///   already at the clamped `target_visible_index`.
+pub fn reorder_games_within_visible_subset(
+    global_order: &[String],
+    visible_ids: &[String],
+    dragged_id: &str,
+    target_visible_index: usize,
+) -> Vec<String> {
+    let dragged_trimmed = dragged_id.trim();
+    if dragged_trimmed.is_empty() || visible_ids.is_empty() {
+        return global_order.to_vec();
+    }
+
+    let mut visible: Vec<String> = Vec::with_capacity(visible_ids.len());
+    let mut visible_set: BTreeSet<String> = BTreeSet::new();
+    for raw in visible_ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if visible_set.insert(trimmed.to_ascii_lowercase()) {
+            visible.push(trimmed.to_string());
+        }
+    }
+    if visible.is_empty() {
+        return global_order.to_vec();
+    }
+
+    let Some(from_vis) = visible
+        .iter()
+        .position(|id| id.eq_ignore_ascii_case(dragged_trimmed))
+    else {
+        return global_order.to_vec();
+    };
+    let clamped_target = target_visible_index.min(visible.len() - 1);
+    if from_vis == clamped_target {
+        return global_order.to_vec();
+    }
+
+    let mut merged: Vec<String> = Vec::with_capacity(global_order.len() + visible.len());
+    let mut merged_seen: BTreeSet<String> = BTreeSet::new();
+    for raw in global_order.iter().chain(visible.iter()) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if merged_seen.insert(trimmed.to_ascii_lowercase()) {
+            merged.push(trimmed.to_string());
+        }
+    }
+
+    let moved = visible.remove(from_vis);
+    visible.insert(clamped_target, moved);
+
+    let mut reordered_iter = visible.into_iter();
+    for slot in &mut merged {
+        if visible_set.contains(&slot.to_ascii_lowercase())
+            && let Some(next_id) = reordered_iter.next()
+        {
+            *slot = next_id;
+        }
+    }
+    merged
 }
 
 /// Case-insensitively reorders `favorites` (`GameRecord::id` and `PlatformEntry::id`)
@@ -3813,5 +3936,170 @@ steam:730 | CS2 Bare ID | ACTION |
         assert_eq!(favs, vec!["steam:10", "platform:steam", "hoyo:genshin"]);
         assert!(!reorder_game_favorites(&mut favs, "steam:10", "STEAM:10"));
         assert!(!reorder_game_favorites(&mut favs, "steam:10", "steam:999"));
+    }
+
+    #[test]
+    fn reorder_games_within_visible_subset_handles_all_tab_cross_page_moves() {
+        let all: Vec<String> = vec![
+            "steam:0",
+            "steam:1",
+            "steam:2",
+            "steam:3",
+            "steam:palworld", // index 4 (page 1, slot 4)
+            "steam:5",
+            "steam:6",
+            "steam:7",
+            "steam:8",        // index 8 (page 2, slot 0)
+            "steam:9",
+            "steam:10",
+            "steam:11",       // index 11 (page 2, slot 3)
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        // Forward: index 4 (Palworld, page 1) -> index 8 (page 2, slot 0).
+        let to_p2_slot0 =
+            reorder_games_within_visible_subset(&all, &all, "STEAM:PALWORLD", 8);
+        assert_eq!(to_p2_slot0.len(), 12);
+        assert_eq!(to_p2_slot0[8], "steam:palworld");
+        assert_eq!(to_p2_slot0[7], "steam:8");
+        assert_eq!(to_p2_slot0[9], "steam:9");
+
+        // Forward: index 4 (Palworld, page 1) -> index 11 (page 2, slot 3).
+        let to_p2_slot3 =
+            reorder_games_within_visible_subset(&all, &all, "steam:palworld", 11);
+        assert_eq!(to_p2_slot3.len(), 12);
+        assert_eq!(to_p2_slot3[11], "steam:palworld");
+        assert_eq!(to_p2_slot3[10], "steam:11");
+
+        // Backward: index 11 (page 2, slot 3) -> index 7 (page 1, last slot) & index 2 (page 1, slot 2).
+        let back_to_p1_end =
+            reorder_games_within_visible_subset(&to_p2_slot3, &to_p2_slot3, "steam:palworld", 7);
+        assert_eq!(back_to_p1_end[7], "steam:palworld");
+        assert_eq!(back_to_p1_end[8], "steam:8");
+        assert_eq!(back_to_p1_end[9], "steam:9");
+
+        let back_to_p1_mid =
+            reorder_games_within_visible_subset(&all, &all, "steam:10", 2);
+        assert_eq!(back_to_p1_mid[2], "steam:10");
+        assert_eq!(back_to_p1_mid[3], "steam:2");
+        assert_eq!(back_to_p1_mid[10], "steam:9");
+        assert_eq!(back_to_p1_mid[11], "steam:11");
+
+        // Out-of-bounds target clamps cleanly to last slot; missing/no-op returns unchanged.
+        let clamped = reorder_games_within_visible_subset(&all, &all, "steam:0", 999);
+        assert_eq!(clamped.last().map(String::as_str), Some("steam:0"));
+        assert_eq!(
+            reorder_games_within_visible_subset(&all, &all, "steam:404", 0),
+            all
+        );
+        assert_eq!(
+            reorder_games_within_visible_subset(&all, &all, "steam:4", 4),
+            all
+        );
+    }
+
+    #[test]
+    fn reorder_games_within_visible_subset_preserves_other_categories_exact_global_slots() {
+        // Interleaved global order containing 10 RPG games (spanning 2 pages of 8) plus
+        // Action, Strategy, and Other games at fixed positions.
+        let global: Vec<String> = vec![
+            "rpg:0", "act:0", "rpg:1", "strat:0", "rpg:2", "other:0",
+            "rpg:3", "rpg:4", "act:1", "rpg:5", "rpg:6", "strat:1",
+            "rpg:7", "other:1", "rpg:8", "act:2", "rpg:9",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let rpg_visible: Vec<String> = global
+            .iter()
+            .filter(|id| id.starts_with("rpg:"))
+            .cloned()
+            .collect();
+        assert_eq!(rpg_visible.len(), 10);
+
+        // Move RPG page 1 item `rpg:2` (visible index 2) -> RPG page 2 slot 0 (visible index 8).
+        let updated = reorder_games_within_visible_subset(&global, &rpg_visible, "RPG:2", 8);
+        assert_eq!(updated.len(), global.len());
+
+        // Every unrelated Action / Strategy / Other game MUST stay at its exact original global index!
+        for (idx, orig) in global.iter().enumerate() {
+            if !orig.starts_with("rpg:") {
+                assert_eq!(
+                    &updated[idx], orig,
+                    "unrelated category item moved at global index {idx}"
+                );
+            }
+        }
+
+        // Filtered RPG view now shows `rpg:2` at visible index 8 (page 2, slot 0).
+        let rpg_after: Vec<&str> = updated
+            .iter()
+            .filter(|id| id.starts_with("rpg:"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            rpg_after,
+            vec![
+                "rpg:0", "rpg:1", "rpg:3", "rpg:4", "rpg:5", "rpg:6", "rpg:7", "rpg:8",
+                "rpg:2", "rpg:9",
+            ]
+        );
+
+        // Partial global order (some category items not yet in games-order.txt): ensures all
+        // visible_ids appear in persisted global order while preserving unrelated entries.
+        let partial_global = vec![
+            "act:0".to_string(),
+            "rpg:0".to_string(),
+            "strat:0".to_string(),
+        ];
+        let small_rpg = vec!["rpg:0".to_string(), "rpg:1".to_string(), "rpg:2".to_string()];
+        let appended =
+            reorder_games_within_visible_subset(&partial_global, &small_rpg, "rpg:2", 0);
+        assert_eq!(appended, vec!["act:0", "rpg:2", "strat:0", "rpg:0", "rpg:1"]);
+    }
+
+    #[test]
+    fn pagination_drop_target_computes_exact_boundaries_without_panicking() {
+        // 3 pages of 8 (20 items: p0 = 0..8, p1 = 8..16, p2 = 16..20).
+        assert_eq!(pagination_drop_target(PageTurnDirection::Prev, 0, 8, 20), None);
+        assert_eq!(
+            pagination_drop_target(PageTurnDirection::Next, 0, 8, 20),
+            Some((8, 1))
+        );
+        assert_eq!(
+            pagination_drop_target(PageTurnDirection::Prev, 1, 8, 20),
+            Some((7, 0))
+        );
+        assert_eq!(
+            pagination_drop_target(PageTurnDirection::Next, 1, 8, 20),
+            Some((16, 2))
+        );
+        assert_eq!(
+            pagination_drop_target(PageTurnDirection::Prev, 2, 8, 20),
+            Some((15, 1))
+        );
+        assert_eq!(pagination_drop_target(PageTurnDirection::Next, 2, 8, 20), None);
+
+        // Partial 2nd page with only 1 item (9 items total, page_size 8).
+        assert_eq!(
+            pagination_drop_target(PageTurnDirection::Next, 0, 8, 9),
+            Some((8, 1))
+        );
+        assert_eq!(
+            pagination_drop_target(PageTurnDirection::Prev, 1, 8, 9),
+            Some((7, 0))
+        );
+
+        // Single-page, empty, zero page_size, and out-of-range page inputs never panic.
+        assert_eq!(pagination_drop_target(PageTurnDirection::Next, 0, 8, 8), None);
+        assert_eq!(pagination_drop_target(PageTurnDirection::Prev, 0, 8, 8), None);
+        assert_eq!(pagination_drop_target(PageTurnDirection::Next, 0, 8, 0), None);
+        assert_eq!(pagination_drop_target(PageTurnDirection::Prev, 0, 0, 12), None);
+        assert_eq!(
+            pagination_drop_target(PageTurnDirection::Prev, 99, 8, 20),
+            Some((15, 1))
+        );
     }
 }

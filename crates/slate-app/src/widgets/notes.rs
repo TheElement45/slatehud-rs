@@ -340,9 +340,8 @@ impl Render for NotesCardView {
             .justify_between()
             .gap(px(2.0 * scale));
 
-        for idx in 0..NOTES_ROWS_PER_PAGE {
+        for (idx, item) in items.iter().enumerate().take(NOTES_ROWS_PER_PAGE) {
             let row_num = (idx + 1) as u8;
-            let item = &items[idx];
             let is_empty = item.is_empty();
             let is_editing = self.editing == Some(EditTarget::Row(row_num));
             let row_text = item.text.clone();

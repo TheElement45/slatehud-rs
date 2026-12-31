@@ -18,6 +18,7 @@ pub mod network;
 pub mod scanners;
 pub mod telemetry;
 pub mod tray;
+pub mod updater;
 
 pub use accent::{AccentWatcher, read_windows_accent_color};
 pub use audio::AudioController;
@@ -31,6 +32,7 @@ pub use desktop::{
 };
 pub use display::{DisplayProbe, ensure_per_monitor_dpi_v2};
 pub use elevated::{DnsApplyError, apply_dns_command, apply_dns_direct, is_process_elevated};
+pub use http::RateLimitError;
 pub use icons::{
     APP_ICON_RESOURCE_ID, ICON_CACHE_GC_MAX_AGE_SECS, ICON_SIZE_PX, OwnedHIcon, WindowIconGuard,
     apply_window_icon, bring_window_to_foreground, ensure_fallback_icon, extract_icon_png_atomic,
@@ -59,6 +61,11 @@ pub use scanners::{
 };
 pub use telemetry::{TelemetryEngine, TelemetryPollOptions, system_boot_unix_secs};
 pub use tray::{SystemTray, TrayEvent};
+pub use updater::{
+    INNO_UNINSTALL_SUBKEY, StagedUpdate, apply_portable_update, cleanup_stale_portable_old,
+    detect_install_kind, download_and_verify_release, fetch_latest_release,
+    launch_verified_installer, match_install_location, verify_file_sha256,
+};
 
 use std::ffi::c_void;
 

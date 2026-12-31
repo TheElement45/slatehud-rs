@@ -45,6 +45,9 @@ const VK_OEM_5: u32 = 0xDC;
 const VK_OEM_6: u32 = 0xDD;
 const VK_OEM_7: u32 = 0xDE;
 
+/// Total number of global hotkey actions supported by SlateHUD.
+pub const HOTKEY_ACTION_COUNT: usize = 5;
+
 /// Actions that can be bound to global Windows hotkeys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,23 +56,26 @@ pub enum HotkeyAction {
     TogglePrivacy,
     ReloadLayout,
     OpenSettings,
+    QuickNote,
 }
 
 impl HotkeyAction {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; HOTKEY_ACTION_COUNT] = [
         Self::ToggleHud,
         Self::TogglePrivacy,
         Self::ReloadLayout,
         Self::OpenSettings,
+        Self::QuickNote,
     ];
 
-    /// Stable Win32 `RegisterHotKey` integer ID (`1..=4`).
+    /// Stable Win32 `RegisterHotKey` integer ID (`1..=5`).
     pub const fn id(self) -> i32 {
         match self {
             Self::ToggleHud => 1,
             Self::TogglePrivacy => 2,
             Self::ReloadLayout => 3,
             Self::OpenSettings => 4,
+            Self::QuickNote => 5,
         }
     }
 
@@ -80,17 +86,19 @@ impl HotkeyAction {
             2 => Some(Self::TogglePrivacy),
             3 => Some(Self::ReloadLayout),
             4 => Some(Self::OpenSettings),
+            5 => Some(Self::QuickNote),
             _ => None,
         }
     }
 
-    /// Zero-based index into fixed 4-slot hotkey state arrays.
+    /// Zero-based index into fixed `HOTKEY_ACTION_COUNT`-slot hotkey state arrays.
     pub const fn index(self) -> usize {
         match self {
             Self::ToggleHud => 0,
             Self::TogglePrivacy => 1,
             Self::ReloadLayout => 2,
             Self::OpenSettings => 3,
+            Self::QuickNote => 4,
         }
     }
 
@@ -101,6 +109,7 @@ impl HotkeyAction {
             Self::TogglePrivacy => "Toggle Privacy Mode",
             Self::ReloadLayout => "Reload Layout",
             Self::OpenSettings => "Open Settings",
+            Self::QuickNote => "Quick-capture note",
         }
     }
 }
@@ -121,13 +130,14 @@ pub enum HotkeyRegState {
     Invalid(String),
 }
 
-/// Returns the default 4-slot `Unset` hotkey registration state array.
-pub fn default_hotkey_states() -> [(HotkeyAction, HotkeyRegState); 4] {
+/// Returns the default `HOTKEY_ACTION_COUNT`-slot `Unset` hotkey registration state array.
+pub fn default_hotkey_states() -> [(HotkeyAction, HotkeyRegState); HOTKEY_ACTION_COUNT] {
     [
         (HotkeyAction::ToggleHud, HotkeyRegState::Unset),
         (HotkeyAction::TogglePrivacy, HotkeyRegState::Unset),
         (HotkeyAction::ReloadLayout, HotkeyRegState::Unset),
         (HotkeyAction::OpenSettings, HotkeyRegState::Unset),
+        (HotkeyAction::QuickNote, HotkeyRegState::Unset),
     ]
 }
 
@@ -326,16 +336,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn action_ids_are_stable_one_through_four() {
+    fn action_ids_are_stable_one_through_five() {
+        assert_eq!(HOTKEY_ACTION_COUNT, 5);
+        assert_eq!(HotkeyAction::ALL.len(), HOTKEY_ACTION_COUNT);
         assert_eq!(HotkeyAction::ToggleHud.id(), 1);
         assert_eq!(HotkeyAction::TogglePrivacy.id(), 2);
         assert_eq!(HotkeyAction::ReloadLayout.id(), 3);
         assert_eq!(HotkeyAction::OpenSettings.id(), 4);
-        for action in HotkeyAction::ALL {
+        assert_eq!(HotkeyAction::QuickNote.id(), 5);
+        assert_eq!(HotkeyAction::QuickNote.index(), 4);
+        assert_eq!(HotkeyAction::QuickNote.label(), "Quick-capture note");
+        for (idx, action) in HotkeyAction::ALL.iter().copied().enumerate() {
+            assert_eq!(action.index(), idx);
             assert_eq!(HotkeyAction::from_id(action.id()), Some(action));
         }
+        let defaults = default_hotkey_states();
+        assert_eq!(defaults.len(), HOTKEY_ACTION_COUNT);
+        for (idx, (action, state)) in defaults.iter().enumerate() {
+            assert_eq!(*action, HotkeyAction::ALL[idx]);
+            assert_eq!(*state, HotkeyRegState::Unset);
+        }
         assert_eq!(HotkeyAction::from_id(0), None);
-        assert_eq!(HotkeyAction::from_id(5), None);
+        assert_eq!(HotkeyAction::from_id(6), None);
     }
 
     #[test]

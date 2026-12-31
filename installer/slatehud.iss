@@ -74,6 +74,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\SlateHUD.exe"; Description: "Launch SlateHUD"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\SlateHUD.exe"; Flags: nowait postinstall skipifnotsilent; Check: ShouldSilentRelaunch
 
 [Code]
 const
@@ -91,6 +92,21 @@ function FindWindowW(lpClassName: String; lpWindowName: INT_PTR): HWND;
 
 function PostMessageW(hWnd: HWND; Msg: UINT; wParam: UINT_PTR; lParam: INT_PTR): BOOL;
   external 'PostMessageW@user32.dll stdcall';
+
+function ShouldSilentRelaunch: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), '/RELAUNCH') = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
 
 function GracefulStopSlateHUD(): Boolean;
 var

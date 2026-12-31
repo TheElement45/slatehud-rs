@@ -641,7 +641,7 @@ pub fn is_start_menu_noise_name(base_name: &str, rel_dir: &str) -> bool {
     let rel_lower = rel_dir.replace('/', "\\").to_ascii_lowercase();
     rel_lower
         .split('\\')
-        .any(|seg| is_excluded_start_menu_subdir(seg))
+        .any(is_excluded_start_menu_subdir)
 }
 
 /// Extends `is_excluded_app_target_exe` with Windows help/script/installer hosts found in Start Menu.
@@ -1728,7 +1728,7 @@ mod tests {
             rank: 1,
         }];
 
-        merge_extra_app_entries(&mut entries, &sm_links, &[manual.clone()], &prefs);
+        merge_extra_app_entries(&mut entries, &sm_links, std::slice::from_ref(&manual), &prefs);
         assert_eq!(entries.len(), 3);
         let brave = entries.iter().find(|e| e.name == "Brave").unwrap();
         assert_eq!(brave.path, apps_dir.join("Brave.lnk"));

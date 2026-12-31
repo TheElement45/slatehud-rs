@@ -84,24 +84,20 @@ pub struct MigrationReport {
 pub(crate) fn decode_text_bytes(bytes: &[u8]) -> Result<(String, &'static str), String> {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         let rest = &bytes[2..];
-        if rest.len() % 2 != 0 {
+        if !rest.len().is_multiple_of(2) {
             return Err("odd byte count in UTF-16LE file".to_string());
         }
-        let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
+        let (chunks, _) = rest.as_chunks::<2>();
+        let units: Vec<u16> = chunks.iter().map(|&c| u16::from_le_bytes(c)).collect();
         return Ok((String::from_utf16_lossy(&units), "utf-16le"));
     }
     if bytes.starts_with(&[0xFE, 0xFF]) {
         let rest = &bytes[2..];
-        if rest.len() % 2 != 0 {
+        if !rest.len().is_multiple_of(2) {
             return Err("odd byte count in UTF-16BE file".to_string());
         }
-        let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
+        let (chunks, _) = rest.as_chunks::<2>();
+        let units: Vec<u16> = chunks.iter().map(|&c| u16::from_be_bytes(c)).collect();
         return Ok((String::from_utf16_lossy(&units), "utf-16be"));
     }
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {

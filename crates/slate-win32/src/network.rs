@@ -43,6 +43,11 @@ const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 const IF_TYPE_TUNNEL: u32 = 131;
 const IF_TYPE_UNKNOWN: u32 = 0;
 
+/// `MIB_IF_ROW2.InterfaceAndOperStatusFlags` bit 0 (`HardwareInterface : 1` in `netioapi.h`).
+const MIB_IF_FLAG_HARDWARE_INTERFACE: u8 = 0x01;
+/// `MIB_IF_ROW2.InterfaceAndOperStatusFlags` bit 1 (`FilterInterface : 1` in `netioapi.h`).
+const MIB_IF_FLAG_FILTER_INTERFACE: u8 = 0x02;
+
 const WAN_SUCCESS_CADENCE: Duration = Duration::from_secs(900);
 const WAN_BACKOFF_BASE_SECS: u64 = 60;
 const WAN_BACKOFF_MAX_SECS: u64 = 900;
@@ -235,6 +240,15 @@ unsafe fn sockaddr_to_ip(ptr: *const windows::Win32::Networking::WinSock::SOCKAD
     }
 }
 
+/// Returns `true` only when `MIB_IF_ROW2.InterfaceAndOperStatusFlags._bitfield` marks a
+/// hardware miniport (`HardwareInterface == 1`) and not a stacked NDIS Lightweight Filter
+/// (`FilterInterface == 0`).
+#[inline]
+pub(crate) const fn is_hardware_non_filter_flags(flags_bitfield: u8) -> bool {
+    (flags_bitfield & MIB_IF_FLAG_HARDWARE_INTERFACE) != 0
+        && (flags_bitfield & MIB_IF_FLAG_FILTER_INTERFACE) == 0
+}
+
 /// Reads cumulative physical NIC byte counters via `GetIfTable2`.
 pub fn read_physical_nic_counters() -> BTreeMap<String, [u64; 2]> {
     let mut map = BTreeMap::new();
@@ -251,6 +265,9 @@ pub fn read_physical_nic_counters() -> BTreeMap<String, [u64; 2]> {
         let rows_ptr = std::ptr::addr_of!((*table.0).Table).cast::<MIB_IF_ROW2>();
         let rows = std::slice::from_raw_parts(rows_ptr, count);
         for row in rows {
+            if !is_hardware_non_filter_flags(row.InterfaceAndOperStatusFlags._bitfield) {
+                continue;
+            }
             let alias = utf16_nul_to_string(&row.Alias);
             let desc = utf16_nul_to_string(&row.Description);
             let skip_type = matches!(
@@ -1386,5 +1403,46 @@ mod tests {
 
         assert!(icmp_echo2_reply_buf_len(32) > icmp_echo2_reply_buf_len(8));
         assert!(icmp_echo2_reply_buf_len(8) > icmp_echo2_reply_buf_len(0));
+    }
+
+    #[test]
+    fn mib_if_flags_accept_hardware_non_filter_nic() {
+        // HardwareInterface = 1, FilterInterface = 0 (with or without upper status bits like ConnectorPresent).
+        let mut row = MIB_IF_ROW2::default();
+        row.InterfaceAndOperStatusFlags._bitfield = MIB_IF_FLAG_HARDWARE_INTERFACE;
+        assert!(is_hardware_non_filter_flags(
+            row.InterfaceAndOperStatusFlags._bitfield
+        ));
+
+        // ConnectorPresent (bit 2) and EndPointInterface (bit 7) set alongside HardwareInterface.
+        assert!(is_hardware_non_filter_flags(0x01 | 0x04));
+        assert!(is_hardware_non_filter_flags(0x01 | 0x04 | 0x80));
+        assert!(is_hardware_non_filter_flags(0xFD));
+    }
+
+    #[test]
+    fn mib_if_flags_reject_ndis_lwf_filter_interface() {
+        // NDIS LWF: HardwareInterface = 0, FilterInterface = 1 (with or without upper bits).
+        let mut row = MIB_IF_ROW2::default();
+        row.InterfaceAndOperStatusFlags._bitfield = MIB_IF_FLAG_FILTER_INTERFACE;
+        assert!(!is_hardware_non_filter_flags(
+            row.InterfaceAndOperStatusFlags._bitfield
+        ));
+
+        assert!(!is_hardware_non_filter_flags(0x02 | 0x04));
+        assert!(!is_hardware_non_filter_flags(0xFE));
+    }
+
+    #[test]
+    fn mib_if_flags_reject_zero_and_dual_bit_anomalies() {
+        // Zero-bit / software-only interfaces (HardwareInterface = 0, FilterInterface = 0).
+        assert!(!is_hardware_non_filter_flags(0x00));
+        assert!(!is_hardware_non_filter_flags(0x04));
+        assert!(!is_hardware_non_filter_flags(0xFC));
+
+        // Dual-bit anomaly (both HardwareInterface = 1 and FilterInterface = 1).
+        assert!(!is_hardware_non_filter_flags(0x03));
+        assert!(!is_hardware_non_filter_flags(0x07));
+        assert!(!is_hardware_non_filter_flags(0xFF));
     }
 }

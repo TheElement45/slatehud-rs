@@ -60,12 +60,17 @@ jobs:
 
       - name: Install Rust toolchain (stable MSVC)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo dependencies and build outputs
         uses: Swatinem/rust-cache@v2
 
       - name: Configure MSVC developer environment
         uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run unit tests
         run: cargo test --workspace --locked

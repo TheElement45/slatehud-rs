@@ -12,6 +12,7 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use slate_core::{HotkeyAction, HotkeyRegState, HotkeySpec};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
@@ -19,15 +20,15 @@ use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, HMENU, IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SM_CXSMICON, SM_CYSMICON, SPI_SETWORKAREA, SetForegroundWindow, SetMenuDefaultItem,
-    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnregisterClassW, WM_APP, WM_CLOSE,
-    WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_TOOLWINDOW,
+    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, HMENU, IDI_APPLICATION, LoadIconW, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SPI_SETWORKAREA, SetForegroundWindow,
+    SetMenuDefaultItem, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnregisterClassW, WM_APP,
+    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -70,6 +71,7 @@ pub enum TrayEvent {
     Hotkey(HotkeyAction),
     HotkeysSynced(Vec<(HotkeyAction, HotkeyRegState)>),
     Quit,
+    ExternalQuit,
 }
 
 struct OwnedMenu(HMENU);
@@ -181,7 +183,7 @@ pub struct SystemTray {
     autostart_enabled: Arc<AtomicBool>,
     hotkey_payload: Arc<Mutex<HotkeySyncPayload>>,
     events_rx: Receiver<TrayEvent>,
-    thread: Option<JoinHandle<()>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl SystemTray {
@@ -226,7 +228,7 @@ impl SystemTray {
             autostart_enabled,
             hotkey_payload,
             events_rx,
-            thread: Some(thread),
+            thread: Mutex::new(Some(thread)),
         }
     }
 
@@ -287,10 +289,11 @@ impl SystemTray {
     pub fn events(&self) -> &Receiver<TrayEvent> {
         &self.events_rx
     }
-}
 
-impl Drop for SystemTray {
-    fn drop(&mut self) {
+    /// Idempotently shuts down the tray HWND, unregisters global hotkeys, deletes the
+    /// notification icon, and joins the tray thread synchronously so callers (e.g.
+    /// `cx.on_app_quit`) do not rely on `Rc<SystemTray>` drop timing.
+    pub fn shutdown(&self) {
         let raw = self.hwnd_raw.swap(0, Ordering::AcqRel);
         if raw != 0 {
             let hwnd = HWND(raw as *mut std::ffi::c_void);
@@ -300,9 +303,20 @@ impl Drop for SystemTray {
                 let _ = PostMessageW(Some(hwnd), WM_APP_SHUTDOWN_TRAY, WPARAM(0), LPARAM(0));
             }
         }
-        if let Some(handle) = self.thread.take() {
+        let handle = self
+            .thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(handle) = handle {
             let _ = handle.join();
         }
+    }
+}
+
+impl Drop for SystemTray {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -622,7 +636,7 @@ unsafe extern "system" fn tray_wnd_proc(
     let quit_msg = QUIT_MSG.load(Ordering::Relaxed);
     if quit_msg != 0 && msg == quit_msg && !ctx_ptr.is_null() {
         let ctx = unsafe { &*ctx_ptr };
-        let _ = ctx.tx.try_send(TrayEvent::Quit);
+        let _ = ctx.tx.try_send(TrayEvent::ExternalQuit);
         return LRESULT(0);
     }
 
@@ -641,6 +655,12 @@ unsafe extern "system" fn tray_wnd_proc(
                 && let Ok(id) = i32::try_from(wparam.0)
                 && let Some(action) = HotkeyAction::from_id(id)
             {
+                // SAFETY: grant our own process foreground-activation permission during the
+                // Win32 `WM_HOTKEY` event so the GPUI UI thread's `bring_window_to_foreground`
+                // succeeds reliably even when another application currently owns focus.
+                unsafe {
+                    let _ = AllowSetForegroundWindow(GetCurrentProcessId());
+                }
                 let ctx = unsafe { &*ctx_ptr };
                 let _ = ctx.tx.try_send(TrayEvent::Hotkey(action));
             }
@@ -665,7 +685,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 // External close requests (e.g. Restart Manager / taskkill) must shut down the
                 // GPUI app cleanly rather than destroying the tray HWND and stranding the shell.
                 let ctx = unsafe { &*ctx_ptr };
-                let _ = ctx.tx.try_send(TrayEvent::Quit);
+                let _ = ctx.tx.try_send(TrayEvent::ExternalQuit);
             }
             LRESULT(0)
         }
