@@ -2930,7 +2930,7 @@ impl SettingsView {
         );
         let units_seg = segmented_control(
             "settings-disk-units",
-            &[("Binary GiB", binary, true), ("Decimal GB", !binary, false)],
+            &[("Binary (1024)", binary, true), ("Decimal (1000)", !binary, false)],
             pal,
             move |val, cx| mutate_config(&st_bin, cx, |c| c.disk_binary_units = val),
         );
@@ -3020,7 +3020,7 @@ impl SettingsView {
 
         disks_card = disks_card
             .child(hairline(pal))
-            .child(setting_row(pal, "Capacity units", "IEC binary (1024) or SI decimal (1000).", units_seg))
+            .child(setting_row(pal, "Capacity units", "Windows Explorer binary (1024) or SI decimal (1000).", units_seg))
             .child(hairline(pal))
             .child(setting_row(pal, "Disk display", "Show used percent + free space, or free space only.", display_seg))
             .child(hairline(pal))

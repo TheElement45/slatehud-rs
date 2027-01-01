@@ -26,13 +26,13 @@ use slate_core::{
     classify_monitor_roles, default_hotkey_states, enforce_app_favorite_cap,
     format_apps_preferences, format_game_favorites, format_game_override_rule,
     format_game_preferences, is_target_monitor_fullscreen_covered, load_manual_apps,
-    load_manual_games, monitor_dpi_scale, ordered_app_favorites, parse_hotkey, parse_order_file,
-    push_recent_game, remove_manual_app as remove_manual_entry,
+    load_manual_games, lookup_game_launch_args, monitor_dpi_scale, ordered_app_favorites,
+    parse_hotkey, parse_order_file, push_recent_game, remove_manual_app as remove_manual_entry,
     remove_manual_game as remove_manual_game_entry, reorder_app_favorites, reorder_game_favorites,
     reorder_games_within_visible_subset, reorder_order_list, resolve_monitor_layout,
-    save_manual_apps, save_manual_games,
-    select_target_monitor, serialize_app_catalog_json, serialize_game_catalog_json,
-    serialize_order_file, should_relocate_for_fullscreen, upsert_manual_app, upsert_manual_game,
+    save_manual_apps, save_manual_games, select_target_monitor, serialize_app_catalog_json,
+    serialize_game_args_json, serialize_game_catalog_json, serialize_order_file,
+    set_game_launch_args, should_relocate_for_fullscreen, upsert_manual_app, upsert_manual_game,
     write_bytes_atomic,
 };
 use slate_win32::{
@@ -874,6 +874,7 @@ pub struct AppState {
     pub apps_rescan_pending: bool,
     pub games_catalog: GameCatalog,
     pub games_custom_order: Vec<String>,
+    pub games_launch_args: BTreeMap<String, String>,
     pub games_scanning: bool,
     pub games_rescan_pending: bool,
 
@@ -1030,6 +1031,31 @@ impl AppState {
 
     pub fn games_order_path(&self) -> PathBuf {
         self.data_dir.join("games-order.txt")
+    }
+
+    pub fn games_args_path(&self) -> PathBuf {
+        self.data_dir.join("games-args.json")
+    }
+
+    /// Returns any persisted custom CLI launch arguments for `game_id` (case-insensitive).
+    pub fn game_launch_args(&self, game_id: &str) -> Option<&str> {
+        lookup_game_launch_args(&self.games_launch_args, game_id)
+    }
+
+    /// Validates, updates (or clears when blank), and persists per-game launch arguments
+    /// off-thread via `AsyncFileSaver` into `Data\games-args.json`.
+    pub fn set_game_launch_args_for(
+        &mut self,
+        game_id: &str,
+        raw_args: &str,
+        cx: &App,
+    ) -> Result<bool, String> {
+        let changed = set_game_launch_args(&mut self.games_launch_args, game_id, raw_args)?;
+        if changed && let Ok(bytes) = serialize_game_args_json(&self.games_launch_args) {
+            self.tile_saver
+                .enqueue_and_spawn(vec![(self.games_args_path(), Some(bytes))], cx);
+        }
+        Ok(changed)
     }
 
     pub fn effective_media_accent(&self) -> Option<[u8; 3]> {
@@ -2165,6 +2191,12 @@ impl AppState {
         self.games_catalog
             .recents
             .retain(|r| !r.eq_ignore_ascii_case(id));
+        if set_game_launch_args(&mut self.games_launch_args, id, "").unwrap_or(false)
+            && let Ok(bytes) = serialize_game_args_json(&self.games_launch_args)
+        {
+            self.tile_saver
+                .write_sync_batch(vec![(self.games_args_path(), Some(bytes))]);
+        }
         self.persist_games_state();
     }
 
@@ -4455,5 +4487,90 @@ hotkey_toggle_hud = "Ctrl+Shift+H"
         cfg.show_disks = true;
         cfg.sync_active_profile_match();
         assert!(build_tray_profiles(&cfg).iter().all(|(_, active)| !active));
+    }
+
+    #[test]
+    fn games_rescan_and_reorder_preserve_custom_launch_args_by_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "slatehud_games_args_state_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let args_path = dir.join("games-args.json");
+
+        let mut zzz = test_game_record("hoyo:zenless", "Zenless Zone Zero", GameCategory::Rpg);
+        zzz.path = r"D:\Games\HoYoPlay\games\ZenlessZoneZero Game\ZenlessZoneZero.exe".to_string();
+        zzz.source_kind = slate_core::GameSourceKind::HoYo;
+        zzz.folder = r"D:\Games\HoYoPlay\games\ZenlessZoneZero Game".to_string();
+        zzz.working_directory = r"D:\Games\HoYoPlay\games\ZenlessZoneZero Game".to_string();
+
+        let mut catalog = GameCatalog {
+            version: GAME_CATALOG_VERSION,
+            games: vec![
+                test_game_record("steam:10", "Alpha RPG", GameCategory::Rpg),
+                zzz.clone(),
+            ],
+            platforms: Vec::new(),
+            favorites: vec!["hoyo:zenless".to_string()],
+            recents: vec!["hoyo:zenless".to_string()],
+            warnings: Vec::new(),
+        };
+        let mut custom_order = Vec::new();
+        let mut launch_args: BTreeMap<String, String> = BTreeMap::new();
+
+        // Save custom launch args and persist via AsyncFileSaver (matching AppState).
+        assert!(set_game_launch_args(&mut launch_args, "hoyo:zenless", "  -use-d3d12  ").unwrap());
+        let saver = AsyncFileSaver::default();
+        saver.enqueue_batch_only(vec![(
+            args_path.clone(),
+            Some(serialize_game_args_json(&launch_args).unwrap()),
+        )]);
+        saver.flush_sync();
+
+        // Reorder tiles and simulate a full GamesScanned catalog replacement.
+        let visible: Vec<String> = catalog.games.iter().map(|g| g.id.clone()).collect();
+        assert!(apply_game_tile_reorder(
+            &mut catalog,
+            &mut custom_order,
+            false,
+            &visible,
+            "hoyo:zenless",
+            "steam:10",
+        ));
+
+        let mut zzz_rescanned = zzz.clone();
+        zzz_rescanned.arguments.clear();
+        apply_games_scan_entries(
+            &mut catalog,
+            &custom_order,
+            vec![
+                test_game_record("steam:10", "Alpha RPG", GameCategory::Rpg),
+                zzz_rescanned,
+            ],
+            Vec::new(),
+            vec!["hoyo:zenless".to_string()],
+            vec!["hoyo:zenless".to_string()],
+            Vec::new(),
+        );
+
+        // Reload from disk and resolve launch spec after rescan + reorder: args preserved by ID!
+        let reloaded_args = slate_core::load_game_args(&args_path).unwrap();
+        let found = catalog
+            .games
+            .iter()
+            .find(|g| g.id.eq_ignore_ascii_case("hoyo:zenless"))
+            .unwrap();
+        let spec = slate_core::resolve_game_launch_spec(
+            found,
+            lookup_game_launch_args(&reloaded_args, &found.id),
+        );
+        assert_eq!(spec.arguments, "-use-d3d12");
+        assert_eq!(
+            spec.working_directory,
+            r"D:\Games\HoYoPlay\games\ZenlessZoneZero Game"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

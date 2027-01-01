@@ -177,14 +177,13 @@ pub fn read_fixed_drives_raw() -> Vec<DiskDriveSnapshot> {
 
         let mut free_avail = 0u64;
         let mut total = 0u64;
-        let mut total_free = 0u64;
-        // SAFETY: valid output pointers for fixed drive root.
+        // SAFETY: valid output pointers for fixed drive root (`lpTotalNumberOfFreeBytes` may be NULL).
         let space_ok = unsafe {
             GetDiskFreeSpaceExW(
                 &root_w,
                 Some(&mut free_avail),
                 Some(&mut total),
-                Some(&mut total_free),
+                None,
             )
         }
         .is_ok();
@@ -235,7 +234,7 @@ pub fn read_fixed_drives_raw() -> Vec<DiskDriveSnapshot> {
 
         drives.push(DiskDriveSnapshot {
             letter,
-            free_bytes: total_free,
+            free_bytes: free_avail,
             total_bytes: total,
             read_bytes_raw: read_raw,
             write_bytes_raw: write_raw,

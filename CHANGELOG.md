@@ -4,6 +4,18 @@ All notable changes to **SlateHUD (`slatehud-rs`)** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.1] - 2027-01-01
+
+### Added
+- **Game Hub Per-Game Launch Options (`slate-core`, `slate-win32`, `slate-app`):**
+  - Added per-game custom CLI launch arguments (e.g., `-use-d3d12`, `-dx12 -windowed`) persisted off-thread in `Data\games-args.json` via `AsyncFileSaver`, keyed by stable `GameRecord::id` and preserved across rescans and tile reordering.
+  - Added `launch_executable_with_args` / `launch_executable_with_args_in_dir` in `slate-win32` passing `lpParameters` and defaulting `lpDirectory` to the executable's parent directory via `ShellExecuteW` (ignoring raw CLI args on `shell:AppsFolder\` / `appsfolder|` and launcher URIs).
+  - Added **`Launch Options...`** to the Game Hub tile right-click menu opening a compact inline `InlineTextInput` editor row (`Enter` saves & closes, `Esc` cancels, plus **`Save`** and **`Clear`** buttons).
+
+### Fixed
+- **DISKS Binary Unit Consistency (`slate-app`, `slate-win32`):**
+  - Unified `format_disk_size` and `format_usage_bytes` to follow Windows Explorer convention when `disk_binary_units == true` (`1024^n` divisors with `GB`/`TB`/`MB`/`KB` labels matching `This PC` identically across free space, throughput, and `Written S/D`) and SI decimal (`1000^n`) when `false`, using `GetDiskFreeSpaceExW`'s caller-available free bytes and syncing `--dump-telemetry` `S/D` formatting to `disk_binary_units`.
+
 ## [1.6.0] - 2026-12-31
 
 ### Added

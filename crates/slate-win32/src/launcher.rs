@@ -92,6 +92,67 @@ pub fn launch_app_or_uri(
     })
 }
 
+fn resolve_executable_launch(
+    path: &str,
+    args: &str,
+    working_dir: Option<&str>,
+) -> Result<(String, Option<String>, Option<String>)> {
+    let trimmed_path = path.trim();
+    if trimmed_path.is_empty() {
+        bail!("launch target cannot be empty");
+    }
+    let explicit_dir = working_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let trimmed_args = args.trim();
+    if trimmed_args.is_empty() {
+        return Ok((trimmed_path.to_string(), None, explicit_dir));
+    }
+    if !slate_core::classify_game_launch_target(trimmed_path).supports_launch_args() {
+        return Ok((trimmed_path.to_string(), None, explicit_dir));
+    }
+    let resolved_dir = explicit_dir.or_else(|| {
+        slate_core::should_default_parent_working_dir(trimmed_path)
+            .then(|| {
+                Path::new(trimmed_path)
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .flatten()
+    });
+    Ok((
+        trimmed_path.to_string(),
+        Some(trimmed_args.to_string()),
+        resolved_dir,
+    ))
+}
+
+/// Launches a local executable with optional CLI arguments via `ShellExecuteW("open", ...)` on
+/// a background STA thread, passing `args` via `lpParameters` and defaulting `lpDirectory` to
+/// the executable's parent directory (matching games like `ZenlessZoneZero.exe` that load assets
+/// relative to their install directory).
+///
+/// Never invokes `cmd.exe`, `powershell.exe`, or `wmic.exe`. When `args` is empty, behaves
+/// identically to `launch_app_or_uri(path, None, None)`. For `shell:AppsFolder\` / `appsfolder|`
+/// and launcher URIs (`steam://`, etc.), ignores raw CLI arguments cleanly.
+pub fn launch_executable_with_args(path: &str, args: &str) -> Result<()> {
+    launch_executable_with_args_in_dir(path, args, None)
+}
+
+/// Like [`launch_executable_with_args`], honoring an explicit `working_dir` override when set
+/// (and falling back to the executable's parent directory when `working_dir` is `None`/empty).
+pub fn launch_executable_with_args_in_dir(
+    path: &str,
+    args: &str,
+    working_dir: Option<&str>,
+) -> Result<()> {
+    let (target, resolved_args, resolved_dir) =
+        resolve_executable_launch(path, args, working_dir)?;
+    launch_app_or_uri(&target, resolved_args.as_deref(), resolved_dir.as_deref())
+}
+
 /// Opens a folder directly in Windows Explorer via `ShellExecuteW` on a background STA thread.
 pub fn open_folder(path: &Path) -> Result<()> {
     launch_app_or_uri(&path.to_string_lossy(), None, None)
@@ -367,4 +428,53 @@ pub fn pick_manual_game_target() -> Result<Option<PathBuf>> {
 
     let item = unsafe { dialog.GetResult() }.context("IFileOpenDialog::GetResult failed")?;
     shell_item_to_path(&item)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_executable_launch_sets_parent_working_dir_and_preserves_empty_args() {
+        let exe = r"D:\Games\HoYoPlay\games\ZenlessZoneZero Game\ZenlessZoneZero.exe";
+
+        // With custom args: passes lpParameters and defaults lpDirectory to executable parent folder.
+        let (target, args, dir) = resolve_executable_launch(exe, "  -use-d3d12  ", None).unwrap();
+        assert_eq!(target, exe);
+        assert_eq!(args.as_deref(), Some("-use-d3d12"));
+        assert_eq!(
+            dir.as_deref(),
+            Some(r"D:\Games\HoYoPlay\games\ZenlessZoneZero Game")
+        );
+
+        // Explicit working_dir override wins over parent directory.
+        let (_, args_ov, dir_ov) =
+            resolve_executable_launch(exe, "-dx12", Some(r"D:\CustomDir")).unwrap();
+        assert_eq!(args_ov.as_deref(), Some("-dx12"));
+        assert_eq!(dir_ov.as_deref(), Some(r"D:\CustomDir"));
+
+        // Empty args preserves 100% identical launch_app_or_uri behavior.
+        let (target_e, args_e, dir_e) = resolve_executable_launch(exe, "   ", None).unwrap();
+        assert_eq!(target_e, exe);
+        assert_eq!(args_e, None);
+        assert_eq!(dir_e, None);
+
+        // Store/AppsFolder and Steam URIs ignore raw CLI parameters cleanly.
+        let (_, xbox_args, xbox_dir) = resolve_executable_launch(
+            r"shell:AppsFolder\Microsoft.SeaofThieves_8wekyb3d8bbwe!App",
+            "-use-d3d12",
+            None,
+        )
+        .unwrap();
+        assert_eq!(xbox_args, None);
+        assert_eq!(xbox_dir, None);
+
+        let (_, steam_args, steam_dir) =
+            resolve_executable_launch("steam://rungameid/730", "-dx12", None).unwrap();
+        assert_eq!(steam_args, None);
+        assert_eq!(steam_dir, None);
+
+        // Empty path errors cleanly.
+        assert!(resolve_executable_launch("   ", "-dx12", None).is_err());
+    }
 }

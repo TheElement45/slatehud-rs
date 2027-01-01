@@ -29,7 +29,7 @@ use slate_core::{
     PlaybackState, ThemeId, UsageTracker, VIS_BAND_COUNT, VisualizerMode, apply_custom_app_order,
     apply_custom_game_order, default_cache_dir, default_config_path, default_data_dir,
     default_hotkey_states, default_notes_path, default_update_state_path, default_updates_dir,
-    load_app_catalog, load_game_catalog, plan_layout,
+    load_app_catalog, load_game_args, load_game_catalog, plan_layout,
 };
 use slate_win32::{
     AccentWatcher, AppScanReport, AudioController, BatteryMonitor, DesktopWidgetPin, DisplayProbe,
@@ -547,6 +547,10 @@ pub fn run_shell(debug_desktop: bool, instance_guard: Option<SingleInstanceGuard
 
     let games_catalog_path = data_dir.join("games-catalog.json");
     let games_custom_order = load_order_file(&data_dir.join("games-order.txt"));
+    let games_launch_args = load_game_args(&data_dir.join("games-args.json")).unwrap_or_else(|err| {
+        eprintln!("[games] failed to load games-args.json: {err:#}");
+        BTreeMap::new()
+    });
     let mut games_catalog = load_game_catalog(&games_catalog_path)
         .ok()
         .flatten()
@@ -883,6 +887,7 @@ pub fn run_shell(debug_desktop: bool, instance_guard: Option<SingleInstanceGuard
                 apps_rescan_pending: false,
                 games_catalog,
                 games_custom_order,
+                games_launch_args,
                 games_scanning: false,
                 games_rescan_pending: false,
                 cpu_history: Default::default(),

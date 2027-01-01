@@ -220,29 +220,31 @@ pub fn parse_cli(args: &[String]) -> CliAction {
 }
 
 fn fmt_bytes(bytes: u64, binary: bool) -> String {
-    let (unit_base, units): (f64, &[&str]) = if binary {
-        (1024.0, &["B", "KiB", "MiB", "GiB", "TiB"])
-    } else {
-        (1000.0, &["B", "KB", "MB", "GB", "TB"])
-    };
+    let unit_base: f64 = if binary { 1024.0 } else { 1000.0 };
+    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
     let mut val = bytes as f64;
     let mut idx = 0usize;
-    while val >= unit_base && idx + 1 < units.len() {
+    while val >= unit_base && idx + 1 < UNITS.len() {
         val /= unit_base;
         idx += 1;
     }
     if idx == 0 {
         format!("{bytes} B")
     } else {
-        format!("{val:.2} {}", units[idx])
+        format!("{val:.2} {}", UNITS[idx])
     }
 }
 
-fn fmt_rate(bps: f64) -> String {
-    if bps >= 1_048_576.0 {
-        format!("{:.2} MiB/s", bps / 1_048_576.0)
-    } else if bps >= 1024.0 {
-        format!("{:.1} KiB/s", bps / 1024.0)
+fn fmt_rate(bps: f64, binary: bool) -> String {
+    let k = if binary { 1024.0 } else { 1000.0 };
+    let m = k * k;
+    let g = m * k;
+    if bps >= g {
+        format!("{:.2} GB/s", bps / g)
+    } else if bps >= m {
+        format!("{:.2} MB/s", bps / m)
+    } else if bps >= k {
+        format!("{:.1} {}", bps / k, if binary { "KB/s" } else { "kB/s" })
     } else {
         format!("{:.0} B/s", bps)
     }
@@ -407,20 +409,20 @@ pub fn run_dump_telemetry(
                     d.letter,
                     fmt_bytes(d.free_bytes, cfg.disk_binary_units),
                     fmt_bytes(d.total_bytes, cfg.disk_binary_units),
-                    fmt_rate(d.read_rate_bps),
-                    fmt_rate(d.write_rate_bps)
+                    fmt_rate(d.read_rate_bps, cfg.disk_binary_units),
+                    fmt_rate(d.write_rate_bps, cfg.disk_binary_units)
                 )
             })
             .collect();
         println!(
             "Disks: {} | Total R {} W {} | S: {}/{} | D: {}/{}",
             drive_parts.join(" ; "),
-            fmt_rate(reading.disks.total_read_rate_bps),
-            fmt_rate(reading.disks.total_write_rate_bps),
-            fmt_bytes(u.session_disk_read, true),
-            fmt_bytes(u.session_disk_write, true),
-            fmt_bytes(u.day_disk_read, true),
-            fmt_bytes(u.day_disk_write, true)
+            fmt_rate(reading.disks.total_read_rate_bps, cfg.disk_binary_units),
+            fmt_rate(reading.disks.total_write_rate_bps, cfg.disk_binary_units),
+            fmt_bytes(u.session_disk_read, cfg.disk_binary_units),
+            fmt_bytes(u.session_disk_write, cfg.disk_binary_units),
+            fmt_bytes(u.day_disk_read, cfg.disk_binary_units),
+            fmt_bytes(u.day_disk_write, cfg.disk_binary_units)
         );
 
         let wan_v4 = net
@@ -444,8 +446,8 @@ pub fn run_dump_telemetry(
             } else {
                 &net.adapter_alias
             },
-            fmt_rate(net.down_rate_bps),
-            fmt_rate(net.up_rate_bps),
+            fmt_rate(net.down_rate_bps, cfg.disk_binary_units),
+            fmt_rate(net.up_rate_bps, cfg.disk_binary_units),
             net.lan_ipv4.as_deref().unwrap_or("n/a"),
             net.lan_ipv6.as_deref().unwrap_or("n/a"),
             wan_v4,
@@ -461,10 +463,10 @@ pub fn run_dump_telemetry(
             },
             net.dns.mode.as_str(),
             ping_text,
-            fmt_bytes(u.session_net_rx, true),
-            fmt_bytes(u.session_net_tx, true),
-            fmt_bytes(u.day_net_rx, true),
-            fmt_bytes(u.day_net_tx, true)
+            fmt_bytes(u.session_net_rx, cfg.disk_binary_units),
+            fmt_bytes(u.session_net_tx, cfg.disk_binary_units),
+            fmt_bytes(u.day_net_rx, cfg.disk_binary_units),
+            fmt_bytes(u.day_net_tx, cfg.disk_binary_units)
         );
 
         if batt.has_battery {

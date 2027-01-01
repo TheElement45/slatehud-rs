@@ -15,10 +15,11 @@ use gpui::{
     MouseUpEvent, ObjectFit, Render, ScrollDelta, ScrollEvent, Window, div, img, prelude::*, px,
 };
 use slate_core::{
-    CardId, GameCategory, GameRecord, PageTurnDirection, PinnedGameItem, PlatformEntry,
-    clamp_favorite_limit, pagination_drop_target, resolve_pinned_favorites,
+    CardId, GameCategory, GameLaunchTargetKind, GameRecord, PageTurnDirection, PinnedGameItem,
+    PlatformEntry, clamp_favorite_limit, classify_game_launch_target, lookup_game_launch_args,
+    pagination_drop_target, resolve_game_launch_spec, resolve_pinned_favorites,
 };
-use slate_win32::{launch_app_or_uri, open_folder};
+use slate_win32::{launch_app_or_uri, launch_executable_with_args_in_dir, open_folder};
 
 use crate::menu::MenuItem;
 use crate::state::{
@@ -50,7 +51,20 @@ const GAMES_RAIL_EMPTY_H: f32 = 44.0;
 const GAMES_GRID_GAP: f32 = 6.0;
 const GAMES_SHELF_ROW_H: f32 = 81.5;
 const GAMES_CLASSIC_ROW_H: f32 = 34.0;
+// Compact inline Launch Options editor box height when open (plus note/error line when shown).
+const GAMES_ARGS_EDITOR_BASE_H: f32 = 58.0;
+const GAMES_ARGS_EDITOR_NOTE_H: f32 = 14.0;
 const DRAG_PAGE_FLIP_DELAY: Duration = Duration::from_millis(450);
+
+fn truncate_args_preview(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('\u{2026}');
+        out
+    }
+}
 
 fn games_rail_h(platform_count: usize) -> f32 {
     if platform_count == 0 {
@@ -71,6 +85,7 @@ fn games_pinned_tabs_chrome_h(fav_count: usize) -> f32 {
     GAMES_PINNED_TABS_OVERHEAD_H + pin_area_h
 }
 
+#[allow(dead_code)]
 fn compute_games_visible_rows(
     card_height: f32,
     scale: f32,
@@ -78,6 +93,26 @@ fn compute_games_visible_rows(
     fav_count: usize,
     platform_count: usize,
     classic_view: bool,
+) -> usize {
+    compute_games_visible_rows_with_extra(
+        card_height,
+        scale,
+        show_pinned_and_tabs,
+        fav_count,
+        platform_count,
+        classic_view,
+        0.0,
+    )
+}
+
+fn compute_games_visible_rows_with_extra(
+    card_height: f32,
+    scale: f32,
+    show_pinned_and_tabs: bool,
+    fav_count: usize,
+    platform_count: usize,
+    classic_view: bool,
+    extra_chrome_h: f32,
 ) -> usize {
     let s = scale.max(0.01);
     let unscaled_h = card_height / s;
@@ -87,7 +122,8 @@ fn compute_games_visible_rows(
     } else {
         0.0
     };
-    let chrome_h = GAMES_BASE_CHROME_H + (GAMES_BORDER_AND_DIVIDER_H / s) + rail_h + pinned_h;
+    let chrome_h =
+        GAMES_BASE_CHROME_H + (GAMES_BORDER_AND_DIVIDER_H / s) + rail_h + pinned_h + extra_chrome_h;
     let grid_h = (unscaled_h - chrome_h).max(0.0);
     let row_h = if classic_view {
         GAMES_CLASSIC_ROW_H
@@ -149,6 +185,9 @@ pub struct GamesCardView {
     classic_view: bool,
     search_query: String,
     search_input: Entity<InlineTextInput>,
+    editing_args_game: Option<(String, String, GameLaunchTargetKind)>,
+    editing_args_error: Option<String>,
+    args_input: Entity<InlineTextInput>,
     drag: Option<TileDragState>,
     drag_source_title: Option<String>,
     drag_hover_page_btn: Option<PageTurnDirection>,
@@ -198,6 +237,53 @@ impl GamesCardView {
             );
         });
 
+        let args_input = cx.new(|cx| {
+            InlineTextInput::new(
+                "games-args-input",
+                "e.g. -use-d3d12 -windowed",
+                TextInputOptions {
+                    show_clear_button: false,
+                    clear_on_right_click: false,
+                    height_px: 22.0,
+                    font_px: 10.6,
+                    leading_search_icon: false,
+                },
+                colors,
+                scale,
+                cx,
+            )
+        });
+
+        let st_args_focus = Rc::clone(&state);
+        let view_args_chg = cx.entity().downgrade();
+        let view_args_sub = cx.entity().downgrade();
+        let view_args_can = cx.entity().downgrade();
+        args_input.update(cx, |inp, _| {
+            inp.set_callbacks(
+                Some(Rc::new(move |_val, cx| {
+                    let _ = view_args_chg.update(cx, |v, cx| {
+                        if v.editing_args_error.take().is_some() {
+                            v.args_input.update(cx, |i, _| i.set_invalid(false));
+                            cx.notify();
+                        }
+                    });
+                })),
+                Some(Rc::new(move |raw, _window, cx| {
+                    let _ = view_args_sub.update(cx, |v, cx| {
+                        v.commit_launch_args(&raw, cx);
+                    });
+                })),
+                Some(Rc::new(move |_window, cx| {
+                    let _ = view_args_can.update(cx, |v, cx| {
+                        v.cancel_launch_args(cx);
+                    });
+                })),
+                Some(Rc::new(move |focused, _cx| {
+                    set_card_keyboard_focus(&st_args_focus, CardId::Games, focused);
+                })),
+            );
+        });
+
         Self {
             state,
             active_tab: GameTab::All,
@@ -206,11 +292,76 @@ impl GamesCardView {
             classic_view: false,
             search_query: String::new(),
             search_input,
+            editing_args_game: None,
+            editing_args_error: None,
+            args_input,
             drag: None,
             drag_source_title: None,
             drag_hover_page_btn: None,
             page_flip_gen: 0,
         }
+    }
+
+    pub fn open_launch_args_editor(
+        &mut self,
+        game_id: String,
+        title: String,
+        target_kind: GameLaunchTargetKind,
+        initial_args: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.reset_drag_state();
+        self.editing_args_game = Some((game_id, title, target_kind));
+        self.editing_args_error = None;
+        self.args_input.update(cx, |inp, cx| {
+            inp.set_invalid(false);
+            inp.set_text(initial_args.unwrap_or_default(), cx);
+            inp.request_focus(cx);
+        });
+        cx.notify();
+    }
+
+    fn commit_launch_args(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let Some((ref id, _, _)) = self.editing_args_game else {
+            return;
+        };
+        let res = self.state.borrow_mut().set_game_launch_args_for(id, raw, cx);
+        match res {
+            Ok(_) => {
+                self.editing_args_game = None;
+                self.editing_args_error = None;
+                self.args_input.update(cx, |inp, _| inp.set_invalid(false));
+                cx.notify();
+            }
+            Err(msg) => {
+                self.editing_args_error = Some(msg);
+                self.args_input.update(cx, |inp, cx| {
+                    inp.set_invalid(true);
+                    inp.request_focus(cx);
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    fn clear_launch_args(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((id, _, _)) = self.editing_args_game.take() {
+            let _ = self.state.borrow_mut().set_game_launch_args_for(&id, "", cx);
+        }
+        self.editing_args_error = None;
+        self.args_input.update(cx, |inp, cx| {
+            inp.set_invalid(false);
+            inp.clear(false, cx);
+            inp.blur_now(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn cancel_launch_args(&mut self, cx: &mut Context<Self>) {
+        self.editing_args_game = None;
+        self.editing_args_error = None;
+        self.args_input.update(cx, |inp, _| inp.set_invalid(false));
+        cx.notify();
     }
 
     fn cancel_page_flip_timer(&mut self) {
@@ -569,10 +720,12 @@ impl GamesCardView {
     }
 
     fn launch_game(state: &Rc<RefCell<AppState>>, game: &GameRecord, cx: &App) {
-        let args = (!game.arguments.trim().is_empty()).then_some(game.arguments.as_str());
-        let wd = (!game.working_directory.trim().is_empty())
-            .then_some(game.working_directory.as_str());
-        let _ = launch_app_or_uri(&game.path, args, wd);
+        let spec = {
+            let st = state.borrow();
+            resolve_game_launch_spec(game, st.game_launch_args(&game.id))
+        };
+        let wd = (!spec.working_directory.is_empty()).then_some(spec.working_directory.as_str());
+        let _ = launch_executable_with_args_in_dir(&spec.path, &spec.arguments, wd);
         state.borrow_mut().record_recent_game(&game.id, cx);
     }
 
@@ -673,6 +826,43 @@ impl GamesCardView {
                     notify_card(&st, CardId::Games, cx);
                 }
             }));
+        }
+
+        // Launch Options... (per-game custom CLI args in Data\games-args.json)
+        {
+            let target_kind = classify_game_launch_target(&game.path);
+            let (current_args, games_view) = {
+                let st = self.state.borrow();
+                (
+                    st.game_launch_args(&game.id).map(ToOwned::to_owned),
+                    st.games_view.clone(),
+                )
+            };
+            if target_kind == GameLaunchTargetKind::AppsFolder {
+                items.push(MenuItem::action(
+                    "Launch Options (N/A for Store app)",
+                    false,
+                    |_| {},
+                ));
+            } else {
+                let has_args = current_args.is_some();
+                let label = match current_args.as_deref() {
+                    Some(a) => format!("Launch Options... ({})", truncate_args_preview(a, 18)),
+                    None => "Launch Options...".to_string(),
+                };
+                let id = game.id.clone();
+                let title = game.title.clone();
+                items.push(MenuItem::action(label, has_args, move |cx| {
+                    if let Some(v) = &games_view {
+                        let id_c = id.clone();
+                        let title_c = title.clone();
+                        let args_c = current_args.clone();
+                        v.update(cx, |view, cx| {
+                            view.open_launch_args_editor(id_c, title_c, target_kind, args_c, cx);
+                        });
+                    }
+                }));
+            }
         }
 
         items.push(MenuItem::separator());
@@ -937,6 +1127,7 @@ impl Render for GamesCardView {
             platforms,
             favorite_ids,
             recent_ids,
+            launch_args_map,
             fav_limit,
             games_root,
             scanning,
@@ -952,6 +1143,7 @@ impl Render for GamesCardView {
                 st.games_catalog.platforms.clone(),
                 st.games_catalog.favorites.clone(),
                 st.games_catalog.recents.clone(),
+                st.games_launch_args.clone(),
                 clamp_favorite_limit(st.cfg.game_favorite_limit),
                 st.resolved_games_folder(),
                 st.games_scanning,
@@ -968,6 +1160,10 @@ impl Render for GamesCardView {
         let lh_scale = scale * text_scale.clamp(0.90, 1.15);
 
         self.search_input.update(cx, |inp, _| {
+            inp.set_theme(colors, scale);
+            inp.set_text_scale(text_scale);
+        });
+        self.args_input.update(cx, |inp, _| {
             inp.set_theme(colors, scale);
             inp.set_text_scale(text_scale);
         });
@@ -1035,13 +1231,22 @@ impl Render for GamesCardView {
 
         let show_pinned = !searching && !self.show_hidden;
         let cols = if self.classic_view { 2usize } else { 4usize };
-        let rows = compute_games_visible_rows(
+        let args_editor_extra_h = match &self.editing_args_game {
+            Some((_, _, kind)) => {
+                let has_note =
+                    self.editing_args_error.is_some() || !kind.supports_launch_args();
+                GAMES_ARGS_EDITOR_BASE_H + if has_note { GAMES_ARGS_EDITOR_NOTE_H } else { 0.0 }
+            }
+            None => 0.0,
+        };
+        let rows = compute_games_visible_rows_with_extra(
             card_height,
             scale,
             show_pinned,
             favs.len(),
             rail_platforms.len(),
             self.classic_view,
+            args_editor_extra_h,
         );
         let page_size = rows * cols;
 
@@ -1125,7 +1330,18 @@ impl Render for GamesCardView {
                                 let title_down = fav.title.clone();
                                 let id_move = fav.id.clone();
                                 let vis_ids = Rc::clone(&pinned_ids);
-                                let tip = fav.title.clone();
+                                let tip = match lookup_game_launch_args(&launch_args_map, &fav.id)
+                                    .filter(|_| {
+                                        classify_game_launch_target(&fav.path)
+                                            .supports_launch_args()
+                                    }) {
+                                    Some(args) => format!(
+                                        "{}\nArgs: {}",
+                                        fav.title,
+                                        truncate_args_preview(args, 36)
+                                    ),
+                                    None => fav.title.clone(),
+                                };
                                 let is_source = self.drag.as_ref().is_some_and(|d| {
                                     d.is_source(TileDragZone::Pinned, &fav.id, true)
                                 });
@@ -1461,12 +1677,24 @@ impl Render for GamesCardView {
                         let title_down = game.title.clone();
                         let id_move = game.id.clone();
                         let vis_ids = Rc::clone(&grid_ids);
-                        let tip = format!(
-                            "{}\n{} \u{00B7} {}",
-                            game.title,
-                            game.source_kind.as_str(),
-                            game.category.as_str()
-                        );
+                        let tip = match lookup_game_launch_args(&launch_args_map, &game.id)
+                            .filter(|_| {
+                                classify_game_launch_target(&game.path).supports_launch_args()
+                            }) {
+                            Some(args) => format!(
+                                "{}\n{} \u{00B7} {}\nArgs: {}",
+                                game.title,
+                                game.source_kind.as_str(),
+                                game.category.as_str(),
+                                truncate_args_preview(args, 36)
+                            ),
+                            None => format!(
+                                "{}\n{} \u{00B7} {}",
+                                game.title,
+                                game.source_kind.as_str(),
+                                game.category.as_str()
+                            ),
+                        };
                         let dim = !game.available;
                         let is_source = can_drag_grid
                             && self
@@ -2026,6 +2254,182 @@ impl Render for GamesCardView {
                     .mb(px(8.0 * scale))
                     .child(self.search_input.clone()),
             )
+            // Compact inline Launch Options editor row (on-demand via right-click -> Launch Options...)
+            .when_some(self.editing_args_game.clone(), |d, (_id, title, target_kind)| {
+                let note_opt = if let Some(ref err) = self.editing_args_error {
+                    Some((err.clone(), true))
+                } else if target_kind == GameLaunchTargetKind::SteamUri {
+                    Some((
+                        "Steam URIs ignore CLI args \u{2014} use Change launch target... for .exe"
+                            .to_string(),
+                        false,
+                    ))
+                } else if !target_kind.supports_launch_args() {
+                    Some((
+                        "URI targets ignore CLI args \u{2014} use Change launch target... for .exe"
+                            .to_string(),
+                        false,
+                    ))
+                } else {
+                    None
+                };
+                d.child(
+                    div()
+                        .id("games-args-editor")
+                        .w_full()
+                        .mb(px(6.0 * scale))
+                        .px(px(6.0 * scale))
+                        .py(px(5.0 * scale))
+                        .rounded(px(colors.inner_radius(6.0, 9.0) * scale))
+                        .bg(colors.tile_surface(false))
+                        .border_1()
+                        .border_color(with_alpha(colors.accent, 0.50))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0 * scale))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(14.0 * scale))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0 * scale))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(9.8 * t_scale))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors.secondary)
+                                        .child(format!("Launch Options \u{00B7} {title}")),
+                                )
+                                .child(
+                                    div()
+                                        .id("games-args-close")
+                                        .w(px(14.0 * scale))
+                                        .h(px(14.0 * scale))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(10.5 * scale))
+                                        .text_color(colors.muted)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.text_color(colors.primary))
+                                        .tooltip(TextTooltip::factory("Cancel (Esc)", colors))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.cancel_launch_args(cx);
+                                                this.args_input
+                                                    .update(cx, |inp, cx| inp.blur_now(window, cx));
+                                            }),
+                                        )
+                                        .child("\u{00D7}"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0 * scale))
+                                .child(div().flex_1().min_w_0().child(self.args_input.clone()))
+                                .child(
+                                    div()
+                                        .id("games-args-save")
+                                        .px(px(6.0 * scale))
+                                        .h(px(22.0 * scale))
+                                        .rounded(px(colors.inner_radius(4.5, 7.0) * scale))
+                                        .bg(with_alpha(colors.accent, 0.22))
+                                        .border_1()
+                                        .border_color(with_alpha(colors.accent, 0.60))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(9.6 * scale))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors.primary)
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(with_alpha(colors.accent, 0.34))
+                                                .border_color(colors.accent)
+                                        })
+                                        .tooltip(TextTooltip::factory("Save (Enter)", colors))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                let raw =
+                                                    this.args_input.read(cx).text().to_string();
+                                                this.commit_launch_args(&raw, cx);
+                                                if this.editing_args_game.is_none() {
+                                                    this.args_input.update(cx, |inp, cx| {
+                                                        inp.blur_now(window, cx);
+                                                    });
+                                                }
+                                            }),
+                                        )
+                                        .child("Save"),
+                                )
+                                .child(
+                                    div()
+                                        .id("games-args-clear")
+                                        .px(px(6.0 * scale))
+                                        .h(px(22.0 * scale))
+                                        .rounded(px(colors.inner_radius(4.5, 7.0) * scale))
+                                        .bg(colors.pill)
+                                        .border_1()
+                                        .border_color(colors.divider)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(9.6 * scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(colors.secondary)
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(colors.tile_hover_surface())
+                                                .border_color(colors.accent)
+                                                .text_color(colors.primary)
+                                        })
+                                        .tooltip(TextTooltip::factory(
+                                            "Clear saved launch arguments",
+                                            colors,
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.clear_launch_args(window, cx);
+                                            }),
+                                        )
+                                        .child("Clear"),
+                                ),
+                        )
+                        .when_some(note_opt, |d2, (msg, is_err)| {
+                            d2.child(
+                                div()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(9.2 * scale))
+                                    .text_color(if is_err { colors.crit } else { colors.muted })
+                                    .child(msg),
+                            )
+                        }),
+                )
+            })
             // Pinned 4×2 section (wraps cleanly to 3rd row if fav_count > 8)
             .when(show_pinned, |d| {
                 d.child(
@@ -2391,6 +2795,24 @@ mod tests {
         assert_eq!(
             compute_games_visible_rows(220.0, 1.0, true, 12, 6, true),
             1
+        );
+        // Opening the inline Launch Options editor reserves chrome cleanly without clipping.
+        assert_eq!(
+            compute_games_visible_rows_with_extra(
+                603.0,
+                1.125,
+                true,
+                8,
+                6,
+                false,
+                GAMES_ARGS_EDITOR_BASE_H,
+            ),
+            1
+        );
+        assert_eq!(truncate_args_preview("-use-d3d12", 18), "-use-d3d12");
+        assert_eq!(
+            truncate_args_preview("-use-d3d12 -windowed -popupwindow", 18),
+            "-use-d3d12 -windo\u{2026}"
         );
     }
 }

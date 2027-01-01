@@ -22,6 +22,7 @@ pub const GAME_DEFAULT_FAVORITE_LIMIT: usize = 8;
 pub const GAME_MAX_RECENT: usize = 4;
 pub const GAME_CATALOG_VERSION: u32 = 3;
 pub const MANUAL_GAMES_SCHEMA_VERSION: u32 = 1;
+pub const GAME_LAUNCH_ARGS_MAX_LEN: usize = 512;
 pub const GAME_ICON_CACHE_VERSION: &str = "v2";
 pub const GENRE_CACHE_VERSION: u32 = 3;
 pub const GENRE_TTL_CATEGORIZED_SECS: i64 = 30 * 86_400;
@@ -514,6 +515,269 @@ pub fn is_shell_apps_folder(path: &str) -> bool {
     path.trim()
         .get(..17)
         .is_some_and(|p| p.eq_ignore_ascii_case("shell:AppsFolder\\"))
+}
+
+/// Returns `true` if `path` uses a `shell:AppsFolder\` or `appsfolder|` Store/Xbox activation target.
+pub fn is_apps_folder_game_target(path: &str) -> bool {
+    let trimmed = path.trim();
+    is_shell_apps_folder(trimmed)
+        || trimmed
+            .get(..11)
+            .is_some_and(|p| p.eq_ignore_ascii_case("appsfolder|"))
+}
+
+/// Classification of a `GameRecord::path` for per-game CLI launch-argument support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameLaunchTargetKind {
+    /// Direct local executable, script, or shortcut (`.exe`, `.bat`, `.cmd`, `.lnk`) where
+    /// `ShellExecuteW` passes `lpParameters` directly. For `.exe`/`.bat`/`.cmd` targets,
+    /// `lpDirectory` defaults to the executable's parent directory so games loading relative
+    /// assets (e.g. `ZenlessZoneZero.exe -use-d3d12`) start cleanly.
+    Executable,
+    /// Steam protocol URI (`steam://rungameid/...`). Steam manages launch options internally
+    /// and ignores raw `ShellExecuteW` `lpParameters`; users can switch to the direct `.exe`
+    /// via `Change launch target...` to apply saved CLI arguments.
+    SteamUri,
+    /// Other launcher protocol URI (`com.epicgames.launcher://`, `uplay://`, `battlenet://`, `.url`)
+    /// where Win32 protocol activation does not accept arbitrary CLI parameters.
+    OtherUri,
+    /// Windows Store / Xbox / MSIX activation target (`shell:AppsFolder\...` or `appsfolder|...`).
+    /// Win32 shell activation does not accept raw CLI arguments, so custom args are disabled/ignored.
+    AppsFolder,
+}
+
+impl GameLaunchTargetKind {
+    /// Returns `true` when custom CLI launch arguments can be passed via `ShellExecuteW` `lpParameters`.
+    pub const fn supports_launch_args(self) -> bool {
+        matches!(self, Self::Executable)
+    }
+}
+
+/// Classifies a game launch target path/URI to determine whether custom CLI launch arguments apply.
+pub fn classify_game_launch_target(target: &str) -> GameLaunchTargetKind {
+    let trimmed = target.trim();
+    if is_apps_folder_game_target(trimmed) {
+        return GameLaunchTargetKind::AppsFolder;
+    }
+    if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("steam://"))
+    {
+        return GameLaunchTargetKind::SteamUri;
+    }
+    if is_game_uri(trimmed)
+        || Path::new(trimmed)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("url"))
+    {
+        return GameLaunchTargetKind::OtherUri;
+    }
+    GameLaunchTargetKind::Executable
+}
+
+/// Returns `true` when `target` is a direct executable/script (not `.lnk`, URI, or `AppsFolder`)
+/// whose working directory should default to its parent folder when no explicit working dir is set.
+pub fn should_default_parent_working_dir(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || classify_game_launch_target(trimmed) != GameLaunchTargetKind::Executable {
+        return false;
+    }
+    !Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+}
+
+/// Resolved launch target, combined arguments, and working directory for a `GameRecord`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameLaunchSpec {
+    pub target_kind: GameLaunchTargetKind,
+    pub path: String,
+    pub arguments: String,
+    pub working_directory: String,
+}
+
+/// Combines a `GameRecord`'s built-in/override launch fields with optional persisted custom
+/// launch arguments from `games-args.json`.
+///
+/// - Direct executables (`.exe`, `.bat`, `.cmd`, `.lnk`): appends normalized `custom_args`
+///   to `game.arguments` (preserving required launcher flags such as Riot's `--launch-product=...`)
+///   and defaults `working_directory` to the executable's parent directory for non-`.lnk` binaries.
+/// - `shell:AppsFolder\` / `appsfolder|` and launcher URIs (`steam://`, `com.epicgames.launcher://`,
+///   `uplay://`, `battlenet://`, `.url`): ignores `custom_args` so shell protocol activation is
+///   never disrupted.
+pub fn resolve_game_launch_spec(game: &GameRecord, custom_args: Option<&str>) -> GameLaunchSpec {
+    let path = game.path.trim().to_string();
+    let target_kind = classify_game_launch_target(&path);
+    let base_args = game.arguments.trim();
+    let custom_clean = if target_kind.supports_launch_args() {
+        custom_args
+            .and_then(|raw| normalize_game_launch_args(raw).ok().flatten())
+    } else {
+        None
+    };
+
+    let arguments = match (base_args.is_empty(), custom_clean) {
+        (true, None) => String::new(),
+        (false, None) => base_args.to_string(),
+        (true, Some(extra)) => extra,
+        (false, Some(extra)) => {
+            if base_args.eq_ignore_ascii_case(&extra) {
+                base_args.to_string()
+            } else {
+                format!("{base_args} {extra}")
+            }
+        }
+    };
+
+    let working_directory = if !game.working_directory.trim().is_empty() {
+        game.working_directory.trim().to_string()
+    } else if should_default_parent_working_dir(&path) {
+        windows_parent_dir(&path).unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    GameLaunchSpec {
+        target_kind,
+        path,
+        arguments,
+        working_directory,
+    }
+}
+
+fn windows_parent_dir(path: &str) -> Option<String> {
+    let trimmed = path.trim().trim_end_matches(['\\', '/']);
+    let idx = trimmed.rfind(['\\', '/'])?;
+    if idx == 0 {
+        return None;
+    }
+    let parent = &trimmed[..idx];
+    if parent.len() == 2 && parent.as_bytes()[1] == b':' {
+        Some(format!("{parent}\\"))
+    } else {
+        Some(parent.to_string())
+    }
+}
+
+/// Default `%LOCALAPPDATA%\SlateHUD\Data\games-args.json` path.
+pub fn default_game_args_path() -> PathBuf {
+    crate::notes::default_data_dir().join("games-args.json")
+}
+
+/// Validates and normalizes a per-game custom launch argument string:
+/// - Rejects control characters (`\0`, `\r`, `\n`, etc.).
+/// - Trims surrounding whitespace; returns `Ok(None)` when blank (caller should delete entry).
+/// - Enforces `<= GAME_LAUNCH_ARGS_MAX_LEN` (512) characters.
+pub fn normalize_game_launch_args(raw: &str) -> std::result::Result<Option<String>, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("Launch arguments cannot contain control characters".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > GAME_LAUNCH_ARGS_MAX_LEN {
+        return Err(format!(
+            "Launch arguments must be at most {GAME_LAUNCH_ARGS_MAX_LEN} characters"
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Case-insensitively looks up saved custom launch arguments for `game_id`.
+pub fn lookup_game_launch_args<'a>(
+    args_map: &'a BTreeMap<String, String>,
+    game_id: &str,
+) -> Option<&'a str> {
+    let needle = game_id.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let lower = needle.to_ascii_lowercase();
+    args_map
+        .get(&lower)
+        .map(String::as_str)
+        .or_else(|| {
+            args_map
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(needle))
+                .map(|(_, v)| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Updates or deletes the custom launch arguments entry for `game_id` (case-insensitive key).
+/// Empty/whitespace `raw_args` removes the entry so `games-args.json` stays clean.
+/// Returns `Ok(true)` if the map changed, `Ok(false)` on a no-op, or `Err(msg)` on invalid input.
+pub fn set_game_launch_args(
+    args_map: &mut BTreeMap<String, String>,
+    game_id: &str,
+    raw_args: &str,
+) -> std::result::Result<bool, String> {
+    let key = game_id.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return Err("Game ID cannot be empty".to_string());
+    }
+    let normalized = normalize_game_launch_args(raw_args)?;
+    let prev = lookup_game_launch_args(args_map, &key).map(ToOwned::to_owned);
+    let had_non_canonical = args_map
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case(&key) && k != &key);
+    args_map.retain(|k, _| !k.eq_ignore_ascii_case(&key));
+    match normalized {
+        Some(val) => {
+            let changed = prev.as_deref() != Some(val.as_str()) || had_non_canonical;
+            args_map.insert(key, val);
+            Ok(changed)
+        }
+        None => Ok(prev.is_some() || had_non_canonical),
+    }
+}
+
+/// Serializes `games-args.json` as a clean canonical `BTreeMap<String, String>` UTF-8 JSON payload.
+pub fn serialize_game_args_json(args_map: &BTreeMap<String, String>) -> Result<Vec<u8>> {
+    let mut clean: BTreeMap<String, String> = BTreeMap::new();
+    for (raw_id, raw_args) in args_map {
+        let key = raw_id.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        if let Ok(Some(val)) = normalize_game_launch_args(raw_args) {
+            clean.insert(key, val);
+        }
+    }
+    serde_json::to_vec_pretty(&clean).context("serializing games-args.json")
+}
+
+/// Loads `games-args.json` keyed by canonical lowercase `GameRecord::id`.
+/// Returns an empty map when the file does not exist (backward-compatible with `v1.6.0`).
+pub fn load_game_args(path: &Path) -> Result<BTreeMap<String, String>> {
+    if !path.is_file() {
+        return Ok(BTreeMap::new());
+    }
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let raw: BTreeMap<String, String> = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parsing {}", path.display()))?;
+    let mut clean = BTreeMap::new();
+    for (raw_id, raw_args) in raw {
+        let key = raw_id.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        if let Ok(Some(val)) = normalize_game_launch_args(&raw_args) {
+            clean.insert(key, val);
+        }
+    }
+    Ok(clean)
+}
+
+/// Atomically persists `games-args.json` via `write_bytes_atomic`.
+pub fn save_game_args(path: &Path, args_map: &BTreeMap<String, String>) -> Result<()> {
+    let bytes = serialize_game_args_json(args_map)?;
+    write_bytes_atomic(path, &bytes)
 }
 
 /// Returns `true` if `path` uses a URI scheme (`scheme://...`).
@@ -4101,5 +4365,180 @@ steam:730 | CS2 Bare ID | ACTION |
             pagination_drop_target(PageTurnDirection::Prev, 99, 8, 20),
             Some((15, 1))
         );
+    }
+
+    #[test]
+    fn game_launch_args_normalization_validation_and_map_mutations() {
+        assert_eq!(
+            normalize_game_launch_args("  -use-d3d12  ").unwrap(),
+            Some("-use-d3d12".to_string())
+        );
+        assert_eq!(
+            normalize_game_launch_args("  -dx12 -windowed  ").unwrap(),
+            Some("-dx12 -windowed".to_string())
+        );
+        assert_eq!(normalize_game_launch_args("").unwrap(), None);
+        assert_eq!(normalize_game_launch_args("    ").unwrap(), None);
+
+        // Control chars (\0, \r, \n, \x1b) are rejected cleanly.
+        assert!(normalize_game_launch_args("-use-d3d12\0").is_err());
+        assert!(normalize_game_launch_args("-use-d3d12\r\n-windowed").is_err());
+        assert!(normalize_game_launch_args("-dx12\n-novid").is_err());
+        assert!(normalize_game_launch_args("-dx12\x1b").is_err());
+
+        // Length cap at GAME_LAUNCH_ARGS_MAX_LEN (512 chars).
+        let exact_max = "a".repeat(GAME_LAUNCH_ARGS_MAX_LEN);
+        assert_eq!(
+            normalize_game_launch_args(&exact_max).unwrap(),
+            Some(exact_max)
+        );
+        let over_max = "a".repeat(GAME_LAUNCH_ARGS_MAX_LEN + 1);
+        assert!(normalize_game_launch_args(&over_max).is_err());
+
+        // Map mutations normalize keys case-insensitively and delete entries when blank.
+        let mut map = BTreeMap::new();
+        assert!(set_game_launch_args(&mut map, "HOYO:Zenless", "  -use-d3d12  ").unwrap());
+        assert_eq!(
+            lookup_game_launch_args(&map, "hoyo:zenless"),
+            Some("-use-d3d12")
+        );
+        assert!(!set_game_launch_args(&mut map, "hoyo:zenless", "-use-d3d12").unwrap());
+        assert!(set_game_launch_args(&mut map, "HOYO:ZENLESS", "   ").unwrap());
+        assert!(map.is_empty());
+        assert_eq!(lookup_game_launch_args(&map, "hoyo:zenless"), None);
+        assert!(!set_game_launch_args(&mut map, "hoyo:zenless", "").unwrap());
+        assert!(set_game_launch_args(&mut map, "", "-dx12").is_err());
+    }
+
+    #[test]
+    fn game_launch_args_json_round_trip_and_missing_file_default() {
+        let dir = std::env::temp_dir().join(format!(
+            "slatehud_games_args_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("games-args.json");
+
+        // Backward-compatible empty default when games-args.json is absent.
+        assert!(load_game_args(&path).unwrap().is_empty());
+
+        let mut map = BTreeMap::new();
+        set_game_launch_args(&mut map, "hoyo:zenless", "  -use-d3d12  ").unwrap();
+        set_game_launch_args(&mut map, "gog:1207664643", "-dx12 -skipIntro").unwrap();
+        save_game_args(&path, &map).unwrap();
+
+        let loaded = load_game_args(&path).unwrap();
+        assert_eq!(loaded, map);
+        assert_eq!(
+            lookup_game_launch_args(&loaded, "HOYO:ZENLESS"),
+            Some("-use-d3d12")
+        );
+        assert_eq!(
+            lookup_game_launch_args(&loaded, "gog:1207664643"),
+            Some("-dx12 -skipIntro")
+        );
+
+        // Clearing an entry persists cleanly without stale keys.
+        set_game_launch_args(&mut map, "hoyo:zenless", "").unwrap();
+        save_game_args(&path, &map).unwrap();
+        let reloaded = load_game_args(&path).unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(lookup_game_launch_args(&reloaded, "hoyo:zenless"), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn game_launch_target_classification_and_spec_resolution() {
+        assert_eq!(
+            classify_game_launch_target(r"D:\Games\HoYoPlay\games\ZenlessZoneZero Game\ZenlessZoneZero.exe"),
+            GameLaunchTargetKind::Executable
+        );
+        assert_eq!(
+            classify_game_launch_target("steam://rungameid/730"),
+            GameLaunchTargetKind::SteamUri
+        );
+        assert_eq!(
+            classify_game_launch_target("com.epicgames.launcher://apps/Fortnite?action=launch"),
+            GameLaunchTargetKind::OtherUri
+        );
+        assert_eq!(
+            classify_game_launch_target(r"shell:AppsFolder\Microsoft.SeaofThieves_8wekyb3d8bbwe!AppAthenaShipping"),
+            GameLaunchTargetKind::AppsFolder
+        );
+        assert_eq!(
+            classify_game_launch_target("appsfolder|Microsoft.SeaofThieves_8wekyb3d8bbwe!App"),
+            GameLaunchTargetKind::AppsFolder
+        );
+        assert!(should_default_parent_working_dir(r"D:\Games\ZZZ\ZenlessZoneZero.exe"));
+        assert!(!should_default_parent_working_dir(r"C:\Users\Me\Desktop\Games\ZZZ.lnk"));
+        assert!(!should_default_parent_working_dir("steam://rungameid/730"));
+
+        let mk_game = |path: &str, args: &str, wd: &str| GameRecord {
+            id: "hoyo:zenless".to_string(),
+            title: "Zenless Zone Zero".to_string(),
+            path: path.to_string(),
+            source: "hoyo:d".to_string(),
+            source_kind: GameSourceKind::HoYo,
+            folder: r"D:\Games\HoYoPlay\games\ZenlessZoneZero Game".to_string(),
+            category: GameCategory::Rpg,
+            arguments: args.to_string(),
+            working_directory: wd.to_string(),
+            confidence: "known".to_string(),
+            available: true,
+            aliases: Vec::new(),
+            override_applied: false,
+            steam_install_missing: false,
+            presentation_override: false,
+            hidden: false,
+            favorite: false,
+            is_manual: false,
+            icon_path: None,
+            icon_is_fallback: true,
+        };
+
+        // Direct .exe passes custom args and defaults working_directory to exe parent folder.
+        let zzz = mk_game(
+            r"D:\Games\HoYoPlay\games\ZenlessZoneZero Game\ZenlessZoneZero.exe",
+            "",
+            "",
+        );
+        let spec = resolve_game_launch_spec(&zzz, Some("  -use-d3d12  "));
+        assert_eq!(spec.target_kind, GameLaunchTargetKind::Executable);
+        assert_eq!(spec.arguments, "-use-d3d12");
+        assert_eq!(
+            spec.working_directory,
+            r"D:\Games\HoYoPlay\games\ZenlessZoneZero Game"
+        );
+
+        // Existing launcher flags (e.g. Riot) are preserved and combined with custom args.
+        let riot = mk_game(
+            r"C:\Riot Games\Riot Client\RiotClientServices.exe",
+            "--launch-product=valorant --launch-patchline=live",
+            "",
+        );
+        let riot_spec = resolve_game_launch_spec(&riot, Some("-windowed"));
+        assert_eq!(
+            riot_spec.arguments,
+            "--launch-product=valorant --launch-patchline=live -windowed"
+        );
+
+        // AppsFolder & Steam URI ignore raw CLI args cleanly.
+        let xbox = mk_game(
+            r"shell:AppsFolder\Microsoft.SeaofThieves_8wekyb3d8bbwe!AppAthenaShipping",
+            "",
+            "",
+        );
+        let xbox_spec = resolve_game_launch_spec(&xbox, Some("-use-d3d12"));
+        assert_eq!(xbox_spec.target_kind, GameLaunchTargetKind::AppsFolder);
+        assert!(xbox_spec.arguments.is_empty());
+        assert!(xbox_spec.working_directory.is_empty());
+
+        let steam = mk_game("steam://rungameid/730", "", "");
+        let steam_spec = resolve_game_launch_spec(&steam, Some("-dx12"));
+        assert_eq!(steam_spec.target_kind, GameLaunchTargetKind::SteamUri);
+        assert!(steam_spec.arguments.is_empty());
+        assert!(steam_spec.working_directory.is_empty());
     }
 }

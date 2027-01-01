@@ -47,8 +47,9 @@ pub use instance::{
     wait_for_single_instance_release,
 };
 pub use launcher::{
-    launch_app_or_uri, open_folder, pick_app_target, pick_config_export_json,
-    pick_config_import_json, pick_game_target_exe, pick_manual_game_target, reveal_in_explorer,
+    launch_app_or_uri, launch_executable_with_args, launch_executable_with_args_in_dir,
+    open_folder, pick_app_target, pick_config_export_json, pick_config_import_json,
+    pick_game_target_exe, pick_manual_game_target, reveal_in_explorer,
 };
 pub use media::MediaEngine;
 pub use network::{NetworkMonitor, PingWorker, icmp_ping_ipv4};

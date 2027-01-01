@@ -322,9 +322,9 @@ impl DisksCardView {
             ),
             MenuItem::action(
                 if binary_units {
-                    "Disk units: Binary (GiB)"
+                    "Disk units: Binary (1024)"
                 } else {
-                    "Disk units: Decimal (GB)"
+                    "Disk units: Decimal (1000)"
                 },
                 false,
                 move |cx| mutate_config(&st_u, cx, |c| c.disk_binary_units = !c.disk_binary_units),
@@ -975,5 +975,37 @@ mod tests {
             &many, &many_disks, &usage, true, true, 500_000_000, true, 85.0, 92.0,
         );
         assert_ne!(m1, m2);
+
+        // Toggling `binary` updates DisksRenderSig immediately for the same raw bytes.
+        let usage_written = UsageSnapshot {
+            session_disk_write: 2 * 1_073_741_824,
+            day_disk_write: 10 * 1_073_741_824,
+            ..Default::default()
+        };
+        let bin_sig = compute_disks_render_sig(
+            &configured,
+            &disks,
+            &usage_written,
+            true,
+            true,
+            500_000_000,
+            true,
+            85.0,
+            92.0,
+        );
+        let dec_sig = compute_disks_render_sig(
+            &configured,
+            &disks,
+            &usage_written,
+            false,
+            true,
+            500_000_000,
+            true,
+            85.0,
+            92.0,
+        );
+        assert_ne!(bin_sig, dec_sig);
+        assert_ne!(bin_sig.drives[0], dec_sig.drives[0]);
+        assert_ne!(bin_sig.sess_w, dec_sig.sess_w);
     }
 }

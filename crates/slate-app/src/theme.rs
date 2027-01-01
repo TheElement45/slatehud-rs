@@ -498,22 +498,39 @@ impl ThemeColors {
     }
 }
 
+/// Formats disk capacity or free-space bytes honoring `disk_binary_units`:
+/// - `binary == true` (Windows Explorer convention): divides by `1024^3` (`1_073_741_824.0`) for `GB`
+///   and `1024^4` (`1_099_511_627_776.0`) for `TB`.
+/// - `binary == false` (SI decimal): divides by `1000^3` (`1_000_000_000.0`) for `GB`
+///   and `1000^4` (`1_000_000_000_000.0`) for `TB`.
 pub fn format_disk_size(bytes: u64, binary: bool) -> String {
-    let base = if binary { 1_073_741_824.0 } else { 1_000_000_000.0 };
-    let step = if binary { 1024.0 } else { 1000.0 };
-    let gb = bytes as f64 / base;
-    if gb >= step {
-        let tb = gb / step;
+    let gb_base = if binary {
+        1_073_741_824.0
+    } else {
+        1_000_000_000.0
+    };
+    let tb_base = if binary {
+        1_099_511_627_776.0
+    } else {
+        1_000_000_000_000.0
+    };
+    let b = bytes as f64;
+    if b >= tb_base {
+        let tb = b / tb_base;
         if tb >= 10.0 {
-            format!("{tb:.1} {}", if binary { "TiB" } else { "TB" })
+            format!("{tb:.1} TB")
         } else {
-            format!("{tb:.2} {}", if binary { "TiB" } else { "TB" })
+            format!("{tb:.2} TB")
         }
     } else {
-        format!("{gb:.1} {}", if binary { "GiB" } else { "GB" })
+        let gb = b / gb_base;
+        format!("{gb:.1} GB")
     }
 }
 
+/// Formats cumulative disk/network usage bytes honoring `disk_binary_units`:
+/// - `binary == true` (Windows Explorer convention): divides by powers of `1024` (`KB`/`MB`/`GB`/`TB`).
+/// - `binary == false` (SI decimal): divides by powers of `1000` (`KB`/`MB`/`GB`/`TB`).
 pub fn format_usage_bytes(bytes: u64, binary: bool) -> String {
     let k = if binary { 1024.0 } else { 1000.0 };
     let m = k * k;
@@ -521,13 +538,13 @@ pub fn format_usage_bytes(bytes: u64, binary: bool) -> String {
     let t = g * k;
     let b = bytes as f64;
     if b >= t {
-        format!("{:.2} {}", b / t, if binary { "TiB" } else { "TB" })
+        format!("{:.2} TB", b / t)
     } else if b >= g {
-        format!("{:.2} {}", b / g, if binary { "GiB" } else { "GB" })
+        format!("{:.2} GB", b / g)
     } else if b >= m {
-        format!("{:.1} {}", b / m, if binary { "MiB" } else { "MB" })
+        format!("{:.1} MB", b / m)
     } else if b >= k {
-        format!("{:.0} {}", b / k, if binary { "KiB" } else { "KB" })
+        format!("{:.0} KB", b / k)
     } else if bytes > 0 {
         "< 1 KB".to_string()
     } else {
@@ -551,17 +568,26 @@ pub fn format_rate_bps(bps: f64, binary: bool) -> String {
 
 /// Zero-allocation quantization matching `format_disk_size` displayed unit & precision.
 pub fn quantize_disk_size(bytes: u64, binary: bool) -> (u8, u32) {
-    let base = if binary { 1_073_741_824.0 } else { 1_000_000_000.0 };
-    let step = if binary { 1024.0 } else { 1000.0 };
-    let gb = bytes as f64 / base;
-    if gb >= step {
-        let tb = gb / step;
+    let gb_base = if binary {
+        1_073_741_824.0
+    } else {
+        1_000_000_000.0
+    };
+    let tb_base = if binary {
+        1_099_511_627_776.0
+    } else {
+        1_000_000_000_000.0
+    };
+    let b = bytes as f64;
+    if b >= tb_base {
+        let tb = b / tb_base;
         if tb >= 10.0 {
             (2, (tb * 10.0).round() as u32)
         } else {
             (1, (tb * 100.0).round() as u32)
         }
     } else {
+        let gb = b / gb_base;
         (0, (gb * 10.0).round() as u32)
     }
 }
@@ -1172,5 +1198,44 @@ mod tests {
             wrap_tooltip_lines("Line 1\n\nLine 3", TOOLTIP_MAX_LINE_CHARS),
             vec!["Line 1", "", "Line 3"]
         );
+    }
+
+    #[test]
+    fn disk_size_usage_and_rate_honor_binary_vs_decimal_units() {
+        // Windows Explorer convention (`binary = true`, 1024^n) vs SI decimal (`binary = false`, 1000^n).
+        let free_bytes: u64 = 272_086_178_202; // ~253.4 GiB
+        assert_eq!(format_disk_size(free_bytes, true), "253.4 GB");
+        assert_eq!(format_disk_size(free_bytes, false), "272.1 GB");
+
+        // TB boundaries (`1024^4` vs `1000^4`).
+        assert_eq!(format_disk_size(1_099_511_627_776, true), "1.00 TB");
+        assert_eq!(format_disk_size(1_099_511_627_776, false), "1.10 TB");
+        assert_eq!(format_disk_size(1_000_000_000_000, true), "931.3 GB");
+        assert_eq!(format_disk_size(1_000_000_000_000, false), "1.00 TB");
+
+        // Quantization matches displayed tier & rounded digits.
+        assert_eq!(quantize_disk_size(free_bytes, true), (0, 2534));
+        assert_eq!(quantize_disk_size(free_bytes, false), (0, 2721));
+        assert_eq!(quantize_disk_size(1_099_511_627_776, true), (1, 100));
+        assert_eq!(quantize_disk_size(1_000_000_000_000, true), (0, 9313));
+        assert_eq!(quantize_disk_size(1_000_000_000_000, false), (1, 100));
+
+        // Written S/D & cumulative usage honor `binary` consistently.
+        assert_eq!(format_usage_bytes(free_bytes, true), "253.40 GB");
+        assert_eq!(format_usage_bytes(free_bytes, false), "272.09 GB");
+        assert_eq!(format_usage_bytes(1_073_741_824, true), "1.00 GB");
+        assert_eq!(format_usage_bytes(1_073_741_824, false), "1.07 GB");
+        assert_eq!(format_usage_bytes(500 * 1_048_576, true), "500.0 MB");
+        assert_eq!(format_usage_bytes(500 * 1_048_576, false), "524.3 MB");
+        assert_eq!(format_usage_bytes(512, true), "< 1 KB");
+        assert_eq!(format_usage_bytes(0, true), "0.0 MB");
+
+        // Throughput rates honor `binary` (`1024^n` vs `1000^n`).
+        assert_eq!(format_rate_bps(1_073_741_824.0, true), "1.0 GB/s");
+        assert_eq!(format_rate_bps(1_073_741_824.0, false), "1.1 GB/s");
+        assert_eq!(format_rate_bps(500.0 * 1_048_576.0, true), "500.0 MB/s");
+        assert_eq!(format_rate_bps(500.0 * 1_048_576.0, false), "524.3 MB/s");
+        assert_eq!(format_rate_bps(2048.0, true), "2.0 KB/s");
+        assert_eq!(format_rate_bps(2048.0, false), "2.0 kB/s");
     }
 }
