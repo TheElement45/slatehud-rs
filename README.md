@@ -108,6 +108,16 @@ Download either the per-user installer or the standalone portable binary alongsi
 
 > **Windows SmartScreen note:** Release binaries are currently unsigned. On first launch, Windows Defender SmartScreen may display *"Windows protected your PC"*. Click **More info → Run anyway** if you verified the checksum from this repository's official Releases page, or build directly from source below.
 
+### Migrating from Rainmeter SlateHUD (Archived)
+
+`slatehud-rs` succeeds the archived Rainmeter suite ([`TheElement45/SlateHUD`](https://github.com/TheElement45/SlateHUD)) with more refined features and matching or better runtime performance as a standalone native Windows app (no Rainmeter required).
+
+- **Automatic read-only seeding:** On first launch, if `%USERPROFILE%\Documents\Rainmeter\Skins\SlateHUD` exists, `slatehud-rs` copies `Apps\Preferences.txt`, `Games\{Overrides,Favorites,Preferences,Recent}.txt`, and `Notes\Data\Page1..3.inc` into `%LOCALAPPDATA%\SlateHUD\Data\` without modifying any legacy Rainmeter files.
+- **Dry-run inspection:** Run the following command to preview readable legacy data (including `disk-history.csv` and `net-history.csv`) before removing your Rainmeter skin folder:
+  ```powershell
+  .\SlateHUD.exe --dry-run-migrate "$env:USERPROFILE\Documents\Rainmeter\Skins\SlateHUD"
+  ```
+
 ### Diagnostic CLI Flags
 
 Release builds keep a clean GUI subsystem (`windows_subsystem = "windows"`) and attach to the parent console when invoked with diagnostic flags:
